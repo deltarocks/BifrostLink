@@ -1,21 +1,30 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
-use tokio::sync::mpsc::UnboundedSender as Sender;
+use tokio::sync::mpsc::{Sender, UnboundedSender};
 use tracing::{debug, warn};
 
-use crate::{event::RootEvent, util::AbortOnDrop, AddressT, Port};
+use crate::{event::RootEvent, outbox::Outbox, util::AbortOnDrop, AddressT, Port};
 
 #[derive(Debug)]
 pub struct Connection<Address> {
 	pub(crate) address: Address,
+	pub(crate) outbox: Arc<Outbox>,
 	/// Sender part of a deconstructed port
-	pub(crate) sender: Sender<Bytes>,
+	port_sender: Sender<Bytes>,
 	#[allow(dead_code)]
 	port_abort: AbortOnDrop,
 	#[allow(dead_code)]
 	abort: AbortOnDrop,
+	#[allow(dead_code)]
+	pump_abort: AbortOnDrop,
 }
 impl<Address: AddressT> Connection<Address> {
-	pub(crate) fn new(address: Address, port: Port, output: Sender<RootEvent<Address>>) -> Self {
+	pub(crate) fn new(
+		address: Address,
+		port: Port,
+		output: UnboundedSender<RootEvent<Address>>,
+	) -> Self {
 		let Port {
 			sender,
 			mut receiver,
@@ -48,12 +57,39 @@ impl<Address: AddressT> Connection<Address> {
 		});
 		let abort = AbortOnDrop(join_handle.abort_handle());
 
+		let outbox = Arc::new(Outbox::default());
+		let pump = tokio::task::spawn({
+			let outbox = outbox.clone();
+			let sender = sender.clone();
+			async move {
+				while let Some(message) = outbox.next().await {
+					if sender.send(message).await.is_err() {
+						break;
+					}
+				}
+				outbox.close();
+			}
+		});
+		let pump_abort = AbortOnDrop(pump.abort_handle());
+
 		Self {
 			address,
-			sender,
+			outbox,
+			port_sender: sender,
 			port_abort,
 			abort,
+			pump_abort,
 		}
+	}
+
+	pub(crate) fn is_closed(&self) -> bool {
+		self.port_sender.is_closed() || self.outbox.is_closed()
+	}
+}
+
+impl<Address> Drop for Connection<Address> {
+	fn drop(&mut self) {
+		self.outbox.close();
 	}
 }
 

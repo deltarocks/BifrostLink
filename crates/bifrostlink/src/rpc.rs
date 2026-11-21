@@ -9,6 +9,7 @@ use crate::error::{ListenerForYourRequestHasBeenDeadError, ResponseError};
 use crate::event::RootEvent;
 use crate::generated::view::Header;
 use crate::internal::{self, Incoming};
+use crate::outbox::{Lane, Outbox};
 use crate::packet::{self, OutgoingMessage, RequestId};
 use crate::pipe::{Forget, Outcome, Pipe, PipeAccept, PipeHost, PipeProvider, PipeStream};
 use crate::resource::{self, Cleanup, RegisterResources, ResourceId};
@@ -21,7 +22,6 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::Future;
 
-use tokio::sync::mpsc::error::SendError;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::mpsc::UnboundedSender as Sender;
 use tokio::sync::{broadcast, oneshot};
@@ -282,7 +282,7 @@ impl<C: Config> RpcInner<C> {
 		let Some(pos) = self
 			.connections
 			.iter()
-			.position(|conn| conn.address == to && conn.sender.is_closed())
+			.position(|conn| conn.address == to && conn.is_closed())
 		else {
 			return;
 		};
@@ -299,18 +299,18 @@ impl<C: Config> RpcInner<C> {
 		self.connection(&self.set.next_hop(address)?)
 	}
 	fn deliver(&mut self, to: C::Address, message: Bytes) {
-		let Some(sender) = self
+		let Some(outbox) = self
 			.forwarder_for(&to)
-			.map(|forwarder| forwarder.sender.clone())
+			.map(|forwarder| forwarder.outbox.clone())
 		else {
 			self.park(to, message);
 			return;
 		};
-		if !self.send_parked(&to, &sender) {
+		if !self.send_parked(&to, &outbox) {
 			self.park(to, message);
 			return;
 		}
-		if let Err(SendError(message)) = sender.send(message) {
+		if let Err(message) = outbox.push(message, Lane::Control) {
 			self.park(to, message);
 		}
 	}
@@ -318,15 +318,15 @@ impl<C: Config> RpcInner<C> {
 		if !self.parked.contains_key(&to) {
 			return;
 		}
-		let Some(sender) = self
+		let Some(outbox) = self
 			.forwarder_for(&to)
-			.map(|forwarder| forwarder.sender.clone())
+			.map(|forwarder| forwarder.outbox.clone())
 		else {
 			return;
 		};
-		self.send_parked(&to, &sender);
+		self.send_parked(&to, &outbox);
 	}
-	fn send_parked(&mut self, to: &C::Address, sender: &Sender<Bytes>) -> bool {
+	fn send_parked(&mut self, to: &C::Address, outbox: &Outbox) -> bool {
 		let Some(mut held) = self.parked.remove(to) else {
 			return true;
 		};
@@ -335,7 +335,7 @@ impl<C: Config> RpcInner<C> {
 			held.len()
 		);
 		while let Some(message) = held.pop_front() {
-			if let Err(SendError(message)) = sender.send(message) {
+			if let Err(message) = outbox.push(message, Lane::Control) {
 				held.push_front(message);
 				self.parked.insert(to.clone(), held);
 				return false;
@@ -484,7 +484,7 @@ impl<C: Config> RpcInner<C> {
 		let Some(connection) = self.connection(&message.to) else {
 			return;
 		};
-		if connection.sender.send(message.message).is_err() {
+		if connection.outbox.push(message.message, Lane::Control).is_err() {
 			debug!("route update for {:?} lost: port closed", connection.address);
 		}
 	}
@@ -637,7 +637,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 				warn!("could not forward a response to {origin:?}");
 				return;
 			};
-			if forwarder.sender.send(message.clone()).is_err() {
+			if forwarder.outbox.push(message.clone(), Lane::Control).is_err() {
 				warn!("failed to forward");
 			};
 		}
@@ -675,7 +675,8 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 					warn!("could not forward a message to {receiver:?}");
 					return;
 				};
-				if forwarder.sender.send(message.clone()).is_err() {
+				let lane = internal::forward_lane(request.service, request.method);
+				if forwarder.outbox.push(message.clone(), lane).is_err() {
 					warn!("failed to forward");
 				};
 				return;
@@ -1172,10 +1173,11 @@ mod tests {
 	use tokio::time::{sleep, timeout};
 
 	use super::{Encoded, MAX_REQUEST_ID};
+	use crate::outbox::Lane;
 	use crate::generated::view::Header;
 	use crate::packet::{self, RequestId};
 	use crate::testing::generated::test::pinger;
-	use crate::testing::{answering, connect, link, linked, Pinger, TestConfig};
+	use crate::testing::{answering, connect, connect_throttled, link, linked, Pinger, TestConfig};
 	use crate::{decode_address, pds, Port, Rpc, Rtt};
 
 	const WAIT: Duration = Duration::from_secs(5);
@@ -1440,6 +1442,7 @@ mod tests {
 		}
 		assert!(has(&r, 99));
 		n_tx.send(packet::response(&rid, &2u32, &1u32, Some("no route"), &[]).message)
+			.await
 			.expect("open");
 		let result = timeout(WAIT, pending).await.expect("completed").expect("joined");
 		assert!(result.is_err());
@@ -1461,10 +1464,12 @@ mod tests {
 		});
 		let rid = forwarded_rid(&mut n_rx, 99).await;
 		n_tx.send(packet::response(&rid, &2u32, &1u32, None, &varint(41)).message)
+			.await
 			.expect("open");
 		sleep(SETTLE).await;
 		assert!(!pending.is_finished());
 		n_tx.send(packet::response(&rid, &99u32, &1u32, None, &varint(2)).message)
+			.await
 			.expect("open");
 		let result = timeout(WAIT, pending).await.expect("completed").expect("joined");
 		assert_eq!(result.expect("response"), 2);
@@ -1490,6 +1495,42 @@ mod tests {
 		let ids: Vec<u64> = [&a, &b, &c, &d].iter().map(|g| g.rid.0).collect();
 		assert_eq!(ids, vec![MAX_REQUEST_ID, 1, 2, 3]);
 		assert_eq!(MAX_REQUEST_ID, 9_007_199_254_740_991);
+	}
+
+	#[tokio::test]
+	async fn control_overtakes_queued_bulk() {
+		let a = Rpc::<TestConfig>::new(1);
+		let b = Rpc::<TestConfig>::new(2);
+		answering(&b);
+		let (pa, pb) = connect_throttled(Duration::from_millis(2));
+		a.add_direct(2, pa, Rtt(0));
+		b.add_direct(1, pb, Rtt(0));
+		sleep(SETTLE).await;
+		let outbox = a
+			.inner
+			.read()
+			.expect("read")
+			.connection(&2)
+			.expect("connected")
+			.outbox
+			.clone();
+		let filler = packet::request(&1u32, &2u32, 0xdead_beef, 0, None, &[0; 1024]).message;
+		for _ in 0..200 {
+			outbox.push(filler.clone(), Lane::Bulk).expect("open");
+		}
+		let started = std::time::Instant::now();
+		let answer = timeout(WAIT, client(&a, 2).ping(1)).await.expect("answered");
+		assert_eq!(answer.expect("response"), 2);
+		assert!(
+			started.elapsed() < Duration::from_millis(100),
+			"ping waited {:?} behind bulk data",
+			started.elapsed()
+		);
+		assert!(
+			outbox.bulk_bytes() > 100 << 10,
+			"bulk drained before the ping: {}",
+			outbox.bulk_bytes()
+		);
 	}
 
 	#[tokio::test]

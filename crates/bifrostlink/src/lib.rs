@@ -6,6 +6,8 @@ use std::{fmt, hash::Hash};
 pub use port::Port;
 mod util;
 mod connection;
+#[cfg_attr(not(test), allow(dead_code))]
+mod outbox;
 mod route;
 pub use route::Rtt;
 

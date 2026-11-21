@@ -2,6 +2,7 @@ use crate::generated::bifrostlink::internal::{
 	add_forwarded, cancel_request, method, pipe_connected, pipe_failed, remove_forwarded,
 	resource_dropped, update_forwarded, SERVICE_ID,
 };
+use crate::outbox::Lane;
 use crate::packet::{self, OutgoingMessage, RequestId};
 use crate::resource::ResourceId;
 use crate::route::Rtt;
@@ -116,6 +117,13 @@ pub(crate) fn pipe_failed<A: AddressT>(
 		error: error.to_owned(),
 	};
 	message(me, owner, method::PIPE_FAILED, &value, pipe_failed::request::serialize)
+}
+
+pub(crate) fn forward_lane(service: u32, _method: u64) -> Lane {
+	if service != SERVICE_ID {
+		return Lane::Control;
+	}
+	Lane::Control
 }
 
 pub(crate) enum Incoming<A> {
