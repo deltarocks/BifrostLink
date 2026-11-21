@@ -40,6 +40,7 @@ struct Impair {
 	jitter_ms: u64,
 	bytes_per_ms: Option<usize>,
 	capacity: usize,
+	paced: bool,
 }
 
 impl Default for Impair {
@@ -52,6 +53,7 @@ impl Default for Impair {
 			jitter_ms: 0,
 			bytes_per_ms: None,
 			capacity: 256 << 10,
+			paced: true,
 		}
 	}
 }
@@ -70,6 +72,7 @@ struct Lane {
 	queued: usize,
 	seq: u64,
 	drop_next_data: bool,
+	waits: Vec<(Instant, Duration)>,
 }
 
 struct Link {
@@ -98,6 +101,9 @@ impl Link {
 			let transmit = impair.bytes_per_ms.map_or(Duration::ZERO, |rate| {
 				Duration::from_micros((size * 1000 / rate) as u64)
 			});
+			if matches!(frame, Frame::Data { .. }) {
+				lane.waits.push((now, start - now));
+			}
 			let busy = start + transmit;
 			lane.busy_until = Some(busy);
 			let jitter = rng.below(impair.jitter_ms + 1);
@@ -238,6 +244,7 @@ impl Net {
 	}
 
 	fn add_link(&mut self, id: CarrierId, rank: u8, impair: Impair) {
+		let paced = impair.paced;
 		self.links.push(Link {
 			id,
 			rank,
@@ -246,7 +253,7 @@ impl Net {
 			lanes: [Lane::default(), Lane::default()],
 		});
 		for end in &mut self.ends {
-			end.s.carrier_up(id, rank);
+			end.s.carrier_up(id, rank, paced);
 		}
 	}
 
@@ -267,9 +274,9 @@ impl Net {
 	fn up(&mut self, id: CarrierId) {
 		let link = self.link(id);
 		link.up = true;
-		let rank = link.rank;
+		let (rank, paced) = (link.rank, link.impair.paced);
 		for end in &mut self.ends {
-			end.s.carrier_up(id, rank);
+			end.s.carrier_up(id, rank, paced);
 		}
 	}
 
@@ -392,6 +399,9 @@ fn cfg() -> SessionConfig {
 		max_rto: Duration::from_secs(3),
 		grace: Duration::from_secs(5),
 		ack_delay: Duration::from_millis(5),
+		pacing: true,
+		target_delay: Duration::from_millis(25),
+		initial_cwnd: 16 << 10,
 	}
 }
 
@@ -728,6 +738,7 @@ fn slow_lossless_link_retransmits_nothing() {
 		max_rto: Duration::from_secs(30),
 		grace: Duration::from_secs(60),
 		ack_delay: Duration::from_millis(20),
+		..SessionConfig::default()
 	};
 	let (a, _) = payloads(14, 512 << 10, 0);
 	let mut net = Net::new(cfg, 14, a, Vec::new());
@@ -800,6 +811,174 @@ fn slow_reader_keeps_the_initial_window() {
 	assert_eq!(net.ends[1].s.recv_window, 64 << 10);
 }
 
+fn bloat_cfg(pacing: bool) -> SessionConfig {
+	SessionConfig {
+		window: 1 << 20,
+		max_window: 16 << 20,
+		max_frame: 16 << 10,
+		pacing,
+		..SessionConfig::default()
+	}
+}
+
+fn bloat_link(paced: bool) -> Impair {
+	Impair {
+		delay_ms: 20,
+		bytes_per_ms: Some(1000),
+		capacity: 8 << 20,
+		paced,
+		..Impair::default()
+	}
+}
+
+fn bloat_run(pacing: bool, mut events: impl FnMut(&mut Net)) -> Net {
+	let (a, _) = payloads(17, 4 << 20, 0);
+	let mut net = Net::new(bloat_cfg(pacing), 17, a, Vec::new());
+	net.add_link(1, 128, bloat_link(true));
+	net.run(100_000, |net| events(net));
+	net.assert_delivered();
+	net
+}
+
+fn worst_wait_after(net: &mut Net, after: Duration) -> Duration {
+	let start = net.start;
+	net.link(1).lanes[0]
+		.waits
+		.iter()
+		.filter(|(at, _)| *at >= start + after)
+		.map(|(_, wait)| *wait)
+		.max()
+		.unwrap_or_default()
+}
+
+#[test]
+fn pacing_keeps_the_queue_short() {
+	let mut paced = bloat_run(true, |_| {});
+	let paced_wait = worst_wait_after(&mut paced, Duration::from_secs(1));
+	let mut bloated = bloat_run(false, |_| {});
+	let bloated_wait = worst_wait_after(&mut bloated, Duration::from_secs(1));
+	assert!(
+		paced_wait < Duration::from_millis(75),
+		"paced queue waited {paced_wait:?}"
+	);
+	assert!(
+		bloated_wait > Duration::from_millis(500),
+		"unpaced queue only waited {bloated_wait:?}"
+	);
+	let full_rate = Duration::from_millis((4 << 20) / 1000);
+	assert!(
+		paced.elapsed() < Duration::from_secs(1) + full_rate * 5 / 4,
+		"paced transfer took {:?}",
+		paced.elapsed()
+	);
+}
+
+#[test]
+fn slow_start_reaches_the_link_rate() {
+	let mut at_one = 0;
+	let mut at_two = 0;
+	bloat_run(true, |net| match net.step {
+		1000 => at_one = net.ends[1].got.len(),
+		2000 => at_two = net.ends[1].got.len(),
+		_ => {}
+	});
+	assert!(
+		at_two - at_one >= 800_000,
+		"delivered {} bytes in the second second",
+		at_two - at_one
+	);
+}
+
+#[test]
+fn unpaced_carriers_are_not_limited() {
+	let run = |pacing: bool| {
+		let (a, _) = payloads(18, 2 << 20, 0);
+		let mut net = Net::new(bloat_cfg(pacing), 18, a, Vec::new());
+		net.add_link(1, 128, bloat_link(false));
+		net.run(100_000, |_| {});
+		net.assert_delivered();
+		net.elapsed()
+	};
+	assert_eq!(run(true), run(false));
+}
+
+#[test]
+fn bulk_after_small_exchanges_starts_fast() {
+	let mut rng = Rng::new(19);
+	let first = rng.bytes(1 << 20);
+	let mut net = Net::new(bloat_cfg(true), 19, first, Vec::new());
+	net.ends[0].finish = false;
+	net.add_link(
+		1,
+		128,
+		Impair {
+			jitter_ms: 3,
+			..bloat_link(true)
+		},
+	);
+	let mut second_start = None;
+	let mut at_second = 0;
+	let mut after_second = None;
+	net.run(100_000, |net| {
+		let step = net.step;
+		let first_done = net.ends[1].got.len() >= 1 << 20;
+		if first_done && second_start.is_none() {
+			if step % 20 == 0 && net.ends[0].out.len() < (1 << 20) + 100 * 64 {
+				let small = net.rng.bytes(64);
+				net.ends[0].out.extend_from_slice(&small);
+			}
+			if net.ends[0].out.len() >= (1 << 20) + 100 * 64
+				&& net.ends[1].got.len() == net.ends[0].out.len()
+			{
+				let bulk = net.rng.bytes(4 << 20);
+				net.ends[0].out.extend_from_slice(&bulk);
+				net.ends[0].finish = true;
+				second_start = Some(step);
+				at_second = net.ends[1].got.len();
+			}
+		}
+		if let Some(start) = second_start {
+			if step == start + 1000 {
+				after_second = Some(net.ends[1].got.len() - at_second);
+			}
+		}
+	});
+	net.assert_delivered();
+	let delivered = after_second.expect("second burst ran for a second");
+	assert!(
+		delivered >= 800_000,
+		"second burst delivered {delivered} bytes in its first second"
+	);
+}
+
+#[test]
+fn fast_link_is_filled() {
+	let (a, _) = payloads(20, 32 << 20, 0);
+	let cfg = SessionConfig {
+		max_frame: 16 << 10,
+		..SessionConfig::default()
+	};
+	let mut net = Net::new(cfg, 20, a, Vec::new());
+	net.add_link(
+		1,
+		128,
+		Impair {
+			delay_ms: 20,
+			bytes_per_ms: Some(20_000),
+			capacity: 16 << 20,
+			..Impair::default()
+		},
+	);
+	net.run(100_000, |_| {});
+	net.assert_delivered();
+	let full_rate = Duration::from_micros((32u64 << 20) * 1000 / 20_000);
+	assert!(
+		net.elapsed() < Duration::from_secs(1) + full_rate * 5 / 4,
+		"took {:?}, full rate {full_rate:?}",
+		net.elapsed()
+	);
+}
+
 #[test]
 fn randomized() {
 	let seeds = std::env::var("PIPE_SEEDS")
@@ -845,6 +1024,7 @@ fn randomized() {
 				reorder: rng.chance(300),
 				delay_ms: rng.below(40),
 				jitter_ms: rng.below(10),
+				paced: rng.chance(500),
 				..Impair::default()
 			};
 			net.add_link(id, if id == 1 { 128 } else { 10 }, impair);

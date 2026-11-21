@@ -650,7 +650,7 @@ impl<C: Config> RpcInner<C> {
 		let routable = self.outbox_for(&key.peer).is_some();
 		shared.update(|state| {
 			if routable {
-				state.session.carrier_up(INBAND, INBAND_RANK);
+				state.session.carrier_up(INBAND, INBAND_RANK, true);
 			}
 			match first {
 				Some(frame) => state.session.handle(frame, now),
@@ -677,7 +677,7 @@ impl<C: Config> RpcInner<C> {
 			}
 			shared.update(|state| {
 				if up {
-					state.session.carrier_up(INBAND, INBAND_RANK);
+					state.session.carrier_up(INBAND, INBAND_RANK, true);
 				} else {
 					state.session.carrier_down(INBAND, now);
 				}

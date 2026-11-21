@@ -150,6 +150,7 @@ def(PipeAck) {
 	field(limit) => varint;
 	field(fin) => bool;
 	field(probe) => option => varint;
+	field(delay) => varint;
 };
 
 def(PipeFrame) {

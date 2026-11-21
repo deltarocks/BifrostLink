@@ -179,7 +179,7 @@ impl Shared {
 					tasks: Vec::new(),
 				},
 			);
-			state.session.carrier_up(id, rank);
+			state.session.carrier_up(id, rank, false);
 			if !usable {
 				state.session.carrier_usable(id, false, now);
 			}

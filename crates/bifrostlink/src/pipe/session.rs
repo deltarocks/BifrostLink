@@ -20,6 +20,7 @@ pub(crate) enum Frame {
 		limit: u64,
 		fin: bool,
 		probe: Option<u64>,
+		delay: u64,
 	},
 	Stop,
 	Reset {
@@ -39,6 +40,9 @@ pub(crate) struct SessionConfig {
 	pub(crate) max_rto: Duration,
 	pub(crate) grace: Duration,
 	pub(crate) ack_delay: Duration,
+	pub(crate) pacing: bool,
+	pub(crate) target_delay: Duration,
+	pub(crate) initial_cwnd: u64,
 }
 
 impl Default for SessionConfig {
@@ -51,6 +55,9 @@ impl Default for SessionConfig {
 			max_rto: Duration::from_secs(30),
 			grace: Duration::from_secs(60),
 			ack_delay: Duration::from_millis(20),
+			pacing: true,
+			target_delay: Duration::from_millis(25),
+			initial_cwnd: 64 << 10,
 		}
 	}
 }
@@ -82,6 +89,126 @@ struct Carrier {
 	id: CarrierId,
 	rank: u8,
 	usable: bool,
+	paced: bool,
+}
+
+const BASE_BUCKET: Duration = Duration::from_secs(60);
+
+struct Pacer {
+	cwnd: u64,
+	slow_start: bool,
+	round_end: u64,
+	sent: VecDeque<(u64, Instant, bool)>,
+	samples: VecDeque<Duration>,
+	base: VecDeque<(Instant, Duration)>,
+}
+
+impl Pacer {
+	fn new(cfg: &SessionConfig) -> Self {
+		Self {
+			cwnd: cfg.initial_cwnd,
+			slow_start: true,
+			round_end: 0,
+			sent: VecDeque::new(),
+			samples: VecDeque::new(),
+			base: VecDeque::new(),
+		}
+	}
+
+	fn reset(&mut self, cfg: &SessionConfig) {
+		self.cwnd = cfg.initial_cwnd;
+		self.slow_start = true;
+		self.sent.clear();
+		self.samples.clear();
+	}
+
+	fn reset_path(&mut self, cfg: &SessionConfig) {
+		self.reset(cfg);
+		self.base.clear();
+	}
+
+	fn sent(
+		&mut self,
+		end: u64,
+		full: bool,
+		idle_for: Option<Duration>,
+		now: Instant,
+		cfg: &SessionConfig,
+	) {
+		let quiet = self.base_rtt().max(cfg.target_delay);
+		if idle_for.is_some_and(|idle| idle > quiet) && !self.slow_start {
+			self.slow_start = true;
+			self.cwnd = self.cwnd.max(cfg.initial_cwnd);
+		}
+		self.sent.push_back((end, now, full));
+	}
+
+	fn base_rtt(&self) -> Duration {
+		self.base
+			.iter()
+			.map(|(_, min)| *min)
+			.min()
+			.unwrap_or_default()
+	}
+
+	fn acked(
+		&mut self,
+		acked: u64,
+		newly: u64,
+		next: u64,
+		delay: Duration,
+		now: Instant,
+		cfg: &SessionConfig,
+	) {
+		let mut sample = None;
+		while let Some(&(end, at, full)) = self.sent.front() {
+			if end > acked {
+				break;
+			}
+			self.sent.pop_front();
+			sample = full.then(|| (now - at).saturating_sub(delay));
+		}
+		let Some(rtt) = sample else {
+			return;
+		};
+		self.samples.push_back(rtt);
+		if self.samples.len() > 4 {
+			self.samples.pop_front();
+		}
+		match self.base.back_mut() {
+			Some((start, min)) if now < *start + BASE_BUCKET => *min = (*min).min(rtt),
+			_ => {
+				self.base.push_back((now, rtt));
+				if self.base.len() > 2 {
+					self.base.pop_front();
+				}
+			}
+		}
+		let current = self.samples.iter().min().copied().unwrap_or(rtt);
+		let base = self.base.iter().map(|(_, min)| *min).min().unwrap_or(rtt);
+		let queueing = current.saturating_sub(base);
+		let target = cfg.target_delay;
+		if self.slow_start {
+			if queueing < target / 2 {
+				self.cwnd += newly;
+			} else {
+				self.slow_start = false;
+				self.round_end = next;
+			}
+		} else if queueing <= target {
+			let off = (target - queueing).as_secs_f64() / target.as_secs_f64();
+			let grow = off * newly as f64 * cfg.max_frame as f64 / self.cwnd as f64;
+			self.cwnd += grow as u64;
+		} else if acked >= self.round_end {
+			let scale = target.as_secs_f64() / queueing.as_secs_f64();
+			self.cwnd = ((self.cwnd as f64 * scale) as u64).max(self.cwnd / 2);
+			self.round_end = next;
+		}
+		self.cwnd = self.cwnd.clamp(
+			2 * cfg.max_frame as u64,
+			cfg.max_window.max(2 * cfg.max_frame as u64),
+		);
+	}
 }
 
 pub(crate) struct Session {
@@ -106,6 +233,8 @@ pub(crate) struct Session {
 	fin_acked: bool,
 	stopped: bool,
 	in_flight: BTreeSet<CarrierId>,
+	pacer: Pacer,
+	app_drained: Option<Instant>,
 	last_data_carrier: Option<CarrierId>,
 	waiting_since: Option<Instant>,
 	rto: Duration,
@@ -114,6 +243,7 @@ pub(crate) struct Session {
 
 	recv_next: u64,
 	recv_window: u64,
+	last_arrival: Option<Instant>,
 	blocked_seen: Option<(u64, Instant)>,
 	consumed: u64,
 	read_buf: VecDeque<Bytes>,
@@ -154,6 +284,8 @@ impl Session {
 			fin_acked: false,
 			stopped: false,
 			in_flight: BTreeSet::new(),
+			pacer: Pacer::new(&cfg),
+			app_drained: None,
 			last_data_carrier: None,
 			waiting_since: None,
 			rto: cfg.rto,
@@ -162,6 +294,7 @@ impl Session {
 
 			recv_next: 0,
 			recv_window: cfg.window,
+			last_arrival: None,
 			blocked_seen: None,
 			consumed: 0,
 			read_buf: VecDeque::new(),
@@ -298,16 +431,18 @@ impl Session {
 		Read::Blocked
 	}
 
-	pub(crate) fn carrier_up(&mut self, id: CarrierId, rank: u8) {
+	pub(crate) fn carrier_up(&mut self, id: CarrierId, rank: u8, paced: bool) {
 		match self.carriers.iter_mut().find(|c| c.id == id) {
 			Some(c) => {
 				c.rank = rank;
 				c.usable = true;
+				c.paced = paced;
 			}
 			None => self.carriers.push(Carrier {
 				id,
 				rank,
 				usable: true,
+				paced,
 			}),
 		}
 		self.no_carrier_since = None;
@@ -334,6 +469,9 @@ impl Session {
 	}
 
 	pub(crate) fn carrier_down(&mut self, id: CarrierId, now: Instant) {
+		if self.carriers.iter().any(|c| c.id == id && c.paced) {
+			self.pacer.reset_path(&self.cfg);
+		}
 		self.carriers.retain(|c| c.id != id);
 		if self.in_flight.contains(&id) {
 			self.rewind();
@@ -360,6 +498,7 @@ impl Session {
 		}
 		self.in_flight.clear();
 		self.probe_pending = None;
+		self.pacer.reset(&self.cfg);
 	}
 
 	fn waiting(&self) -> bool {
@@ -427,7 +566,8 @@ impl Session {
 				limit,
 				fin,
 				probe,
-			} => self.on_ack(offset, limit, fin, probe, now),
+				delay,
+			} => self.on_ack(offset, limit, fin, probe, Duration::from_micros(delay), now),
 			Frame::Stop => self.on_stop(),
 			Frame::Blocked { limit } => self.on_blocked(limit, now),
 			Frame::Reset { error } => {
@@ -475,6 +615,7 @@ impl Session {
 			}
 			self.ack_needed = true;
 		} else {
+			self.last_arrival = Some(now);
 			self.accept(data.slice((self.recv_next - offset) as usize..));
 			while let Some((&start, _)) = self.reassembly.first_key_value() {
 				if start > self.recv_next {
@@ -501,15 +642,26 @@ impl Session {
 		}
 	}
 
-	fn on_ack(&mut self, offset: u64, limit: u64, fin: bool, probe: Option<u64>, now: Instant) {
+	fn on_ack(
+		&mut self,
+		offset: u64,
+		limit: u64,
+		fin: bool,
+		probe: Option<u64>,
+		delay: Duration,
+		now: Instant,
+	) {
 		let written = self.written();
 		if offset > written {
 			return self.protocol_error("ack beyond the written data");
 		}
 		let mut progressed = false;
 		if offset > self.acked {
-			self.send_buf.advance((offset - self.acked) as usize);
+			let newly = offset - self.acked;
+			self.send_buf.advance(newly as usize);
 			self.acked = offset;
+			self.pacer
+				.acked(offset, newly, self.next, delay, now, &self.cfg);
 			self.next = self.next.max(offset);
 			self.events.writable = true;
 			self.write_refused = false;
@@ -577,7 +729,7 @@ impl Session {
 		self.events.writable = true;
 	}
 
-	fn make_ack(&mut self) -> Frame {
+	fn make_ack(&mut self, now: Instant) -> Frame {
 		let limit = self.consumed + self.recv_window;
 		let fin = self.peer_fin == Some(self.recv_next);
 		let frame = Frame::Ack {
@@ -585,6 +737,9 @@ impl Session {
 			limit,
 			fin,
 			probe: self.probe_answer.take(),
+			delay: self
+				.last_arrival
+				.map_or(0, |arrival| (now - arrival).as_micros() as u64),
 		};
 		self.ack_needed = false;
 		self.ack_deadline = None;
@@ -604,6 +759,14 @@ impl Session {
 			self.waiting_since = Some(now);
 		}
 		let end = offset + len;
+		if len > 0 && offset >= self.max_sent {
+			let idle_for = self
+				.app_drained
+				.filter(|_| offset == self.acked)
+				.map(|drained| now - drained);
+			let full = len == self.cfg.max_frame as u64;
+			self.pacer.sent(end, full, idle_for, now, &self.cfg);
+		}
 		if offset < self.max_sent {
 			self.retransmitted += end.min(self.max_sent) - offset;
 		}
@@ -633,7 +796,7 @@ impl Session {
 			|| self.probe_answer.is_some()
 			|| self.ack_deadline.is_some_and(|deadline| deadline <= now)
 		{
-			return Some((best, self.make_ack()));
+			return Some((best, self.make_ack(now)));
 		}
 		if self.probe_wanted {
 			self.probe_wanted = false;
@@ -648,7 +811,10 @@ impl Session {
 			return None;
 		}
 		let written = self.written();
-		let limit = self.peer_limit.min(written);
+		let mut limit = self.peer_limit.min(written);
+		if self.cfg.pacing && self.carriers.iter().any(|c| c.id == best && c.paced) {
+			limit = limit.min(self.acked + self.pacer.cwnd);
+		}
 		if self.next < limit {
 			let start = (self.next - self.acked) as usize;
 			let len = ((limit - self.next) as usize).min(self.cfg.max_frame);
@@ -660,6 +826,7 @@ impl Session {
 				self.fin_sent = true;
 			}
 			self.note_sent(best, offset, len as u64, now);
+			self.app_drained = (self.next == written).then_some(now);
 			return Some((best, Frame::Data { offset, fin, data }));
 		}
 		if (self.next < written || self.write_refused)
