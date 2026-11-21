@@ -7,19 +7,19 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
 use super::frame;
 use super::session::{CarrierId, Frame, Read, Session, SessionConfig, Write};
 use super::{PipeCarrier, PipeStream};
-use crate::generated::{pipe_carrier_hello, PipeCarrierHello};
+use crate::generated::{PipeCarrierHello, pipe_carrier_hello};
 use crate::internal;
-use crate::outbox::{flow_of, Lane};
+use crate::outbox::{Lane, flow_of};
 use crate::resource::ResourceId;
 use crate::rpc::RpcInner;
-use crate::{decode_body, pds, Config};
+use crate::{Config, decode_body, pds};
 
 pub(crate) const INBAND: CarrierId = 0;
 pub(crate) const INBAND_RANK: u8 = 128;

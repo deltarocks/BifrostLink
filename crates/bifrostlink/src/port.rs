@@ -2,7 +2,7 @@ use std::future::Future;
 
 use bytes::Bytes;
 use tokio::sync::mpsc::{
-	channel, unbounded_channel, Receiver, Sender, UnboundedReceiver, UnboundedSender,
+	Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
 };
 
 use crate::util::AbortOnDrop;

@@ -3,8 +3,7 @@ members = ["crates/*"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.8"
-edition = "2021"
+edition = "2024"
 license = "MIT"
 authors = ["Lach <iam@lach.pw>"]
 repository = "https://github.com/CertainLach/BifrostLink"
@@ -14,12 +13,12 @@ keywords = ["rpc", "async", "topology", "tokio", "networking"]
 categories = ["network-programming", "asynchronous"]
 
 [workspace.dependencies]
-bifrostlink = { version = "0.2.8", path = "crates/bifrostlink" }
-bifrostlink-ports = { version = "0.2.8", path = "crates/bifrostlink-ports" }
+bifrostlink = { version = "0.3.0", path = "crates/bifrostlink" }
+bifrostlink-ports = { version = "0.2.9", path = "crates/bifrostlink-ports" }
 
 bytes = "1.7.1"
 futures = "0.3.28"
-pds-bytes-runtime = "0.1"
+pds-bytes-runtime = "0.1.3"
 tokio = "1.39.2"
 tracing = "0.1.40"
 

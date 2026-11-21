@@ -17,11 +17,7 @@ impl Rng {
 		x
 	}
 	fn below(&mut self, n: u64) -> u64 {
-		if n == 0 {
-			0
-		} else {
-			self.next() % n
-		}
+		if n == 0 { 0 } else { self.next() % n }
 	}
 	fn chance(&mut self, permille: u64) -> bool {
 		self.below(1000) < permille

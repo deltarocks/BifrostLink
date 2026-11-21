@@ -9,8 +9,8 @@ use futures::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::resource::ResourceId;
 use crate::Config;
+use crate::resource::ResourceId;
 
 pub(crate) mod driver;
 pub(crate) mod frame;
@@ -456,10 +456,10 @@ mod tests {
 	use tokio::time::{sleep, timeout};
 
 	use super::{Pipe, PipeStream};
-	use crate::testing::generated::test::piper;
 	use crate::testing::generated::test::Stdio;
+	use crate::testing::generated::test::piper;
 	use crate::testing::{
-		link, linked, FailingProvider, MemCarrier, MemProvider, TestConfig, TestError,
+		FailingProvider, MemCarrier, MemProvider, TestConfig, TestError, link, linked,
 	};
 	use crate::{Rpc, WeakRpc};
 
@@ -1026,7 +1026,10 @@ mod tests {
 			let client = client(&a, 2);
 			async move { client.drain(bulk_pipe).await }
 		});
-		let mut bulk = timeout(WAIT, bulk_accept.accept()).await.expect("accepted").expect("stream");
+		let mut bulk = timeout(WAIT, bulk_accept.accept())
+			.await
+			.expect("accepted")
+			.expect("stream");
 		tokio::spawn(async move {
 			let _ = bulk.write_all(&pattern(8 << 20)).await;
 		});

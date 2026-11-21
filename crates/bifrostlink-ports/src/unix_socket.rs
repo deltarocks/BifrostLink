@@ -3,8 +3,8 @@ use std::io;
 use bifrostlink::Port;
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::unix::{ReadHalf, WriteHalf};
 use tokio::net::UnixStream;
+use tokio::net::unix::{ReadHalf, WriteHalf};
 use tokio::select;
 use tracing::{debug, error};
 

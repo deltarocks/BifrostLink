@@ -4,7 +4,7 @@ use bytes::Bytes;
 use tokio::sync::mpsc::{Sender, UnboundedSender};
 use tracing::{debug, warn};
 
-use crate::{event::RootEvent, outbox::Outbox, util::AbortOnDrop, AddressT, Port};
+use crate::{AddressT, Port, event::RootEvent, outbox::Outbox, util::AbortOnDrop};
 
 #[derive(Debug)]
 pub struct Connection<Address> {

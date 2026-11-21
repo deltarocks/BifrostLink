@@ -2,7 +2,7 @@ use bytes::Bytes;
 
 use super::session::Frame;
 use crate::decode_body;
-use crate::generated::{view, PipeAck};
+use crate::generated::{PipeAck, view};
 use crate::pds;
 
 pub(crate) fn to_view(frame: &Frame) -> view::PipeFrame<'_> {

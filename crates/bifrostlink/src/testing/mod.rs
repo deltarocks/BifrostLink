@@ -8,13 +8,14 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use pds_bytes_runtime::protobuf::{read_varint, write_varint};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
-use tokio::task::AbortHandle;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
+use tokio::task::AbortHandle;
 
 use crate::error::{ListenerForYourRequestHasBeenDeadError, ResponseError};
 use crate::{
-	pds, AddressT, Config, PipeCarrier, PipeOffer, PipeProvider, PipeStream, Port, Rpc, Rtt, WeakRpc,
+	AddressT, Config, PipeCarrier, PipeOffer, PipeProvider, PipeStream, Port, Rpc, Rtt, WeakRpc,
+	pds,
 };
 
 #[allow(

@@ -4,10 +4,10 @@ mod port;
 use std::{fmt, hash::Hash};
 
 pub use port::Port;
-mod util;
 mod connection;
 mod outbox;
 mod route;
+mod util;
 pub use route::Rtt;
 
 mod event;

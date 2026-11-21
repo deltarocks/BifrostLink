@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "bifrostlink"
-version = "0.2.8"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "futures",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "bifrostlink-ports"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "bifrostlink",
  "bytes",
@@ -192,7 +192,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "pds-bytes-runtime"
-version = "0.1.0"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f78f9039b9ca4df38639c7feff8a04c02035012e19c00c7de1cb36516f4569e3"
 dependencies = [
  "psm",
 ]

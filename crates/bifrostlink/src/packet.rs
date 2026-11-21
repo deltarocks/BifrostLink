@@ -1,7 +1,7 @@
 use bytes::Bytes;
 
-use crate::generated::view::{header, Header, Header0, Header1};
-use crate::{decode_body, encode_address, pds, AddressT};
+use crate::generated::view::{Header, Header0, Header1, header};
+use crate::{AddressT, decode_body, encode_address, pds};
 
 #[derive(Debug)]
 pub struct OutgoingMessage<Address> {

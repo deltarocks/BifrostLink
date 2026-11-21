@@ -1,4 +1,4 @@
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{HashMap, hash_map::Entry};
 
 use tracing::{debug, warn};
 
@@ -228,7 +228,10 @@ where
 		let was = self.routes.contains_key(&to);
 		match route {
 			Some(route) => {
-				self.routes.entry(to.clone()).or_default().insert(via, route);
+				self.routes
+					.entry(to.clone())
+					.or_default()
+					.insert(via, route);
 			}
 			None => {
 				let Entry::Occupied(mut vias) = self.routes.entry(to.clone()) else {

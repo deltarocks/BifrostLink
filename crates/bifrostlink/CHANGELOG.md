@@ -1,0 +1,35 @@
+# Changelog
+
+<!-- bureaucrate goes here -->
+
+## [v0.3.0] 2026-11-23
+
+### Breaking changes
+
+- Path-vector routing
+- Match responses by a per-requester request id
+- Pds2 wire format and generated services
+
+### Added features
+
+- Path-vector routing
+- Pds2 wire format and generated services
+- Pipes
+- Sans-io pipe session
+- Prioritise control messages over bulk data
+- Session pipes
+- Inband datagrams
+- Take turns between pipes in the bulk queue
+- Adaptive pipe windows
+- Delay-based limit for inband pipes
+
+### Bugfixes
+
+- Attribute forward failure to the request target
+- Do not advertise a peer to itself
+- Match responses by a per-requester request id
+
+### Other changes
+
+- build: Update dependencies
+- build: Prepare for publishing

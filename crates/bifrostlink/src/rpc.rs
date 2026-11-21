@@ -12,7 +12,7 @@ use crate::generated::view::Header;
 use crate::internal::{self, Incoming};
 use crate::outbox::{BulkPush, Lane, Outbox};
 use crate::packet::{self, OutgoingMessage, RequestId};
-use crate::pipe::driver::{self, Link, Role, SessionKey, Shared, INBAND, INBAND_RANK};
+use crate::pipe::driver::{self, INBAND, INBAND_RANK, Link, Role, SessionKey, Shared};
 use crate::pipe::session::{Frame, SessionConfig};
 use crate::pipe::{
 	Forget, Outcome, Pipe, PipeAccept, PipeCarrier, PipeHost, PipeProvider, PipeStream, SESSION,
@@ -22,13 +22,13 @@ use crate::resource::{self, Cleanup, RegisterResources, ResourceId};
 // use crate::polling::request::OpaquePollingRequest;
 use crate::route::{RouteEvent, RouteSet, Rtt};
 use crate::util::AbortOnDrop;
-use crate::{decode_address, decode_body, encode_address, pds, Config, Port};
+use crate::{Config, Port, decode_address, decode_body, encode_address, pds};
 use bytes::Bytes;
-use futures::future::BoxFuture;
 use futures::Future;
+use futures::future::BoxFuture;
 
-use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::mpsc::UnboundedSender as Sender;
+use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
@@ -224,7 +224,8 @@ impl<C: Config> Call<C> {
 		&self,
 		deserialize: impl FnOnce(&mut pds::Input<'_>) -> pds::Result<T>,
 	) -> Result<T, C::Error> {
-		let make = resource::drop_notifier::<C>(self.me.clone(), self.from.clone(), self.tx.clone());
+		let make =
+			resource::drop_notifier::<C>(self.me.clone(), self.from.clone(), self.tx.clone());
 		let pipes = pipe_host(
 			self.rpc.clone(),
 			self.me.clone(),
@@ -273,7 +274,10 @@ impl<C: Config> RpcInner<C> {
 		match self.services.entry(id) {
 			Entry::Occupied(e) if *e.get() == name => {}
 			Entry::Occupied(e) => {
-				panic!("services {} and {name} have the same id {id:#010x}", e.get())
+				panic!(
+					"services {} and {name} have the same id {id:#010x}",
+					e.get()
+				)
 			}
 			Entry::Vacant(e) => {
 				e.insert(name);
@@ -497,7 +501,9 @@ impl<C: Config> RpcInner<C> {
 					to,
 					rtt,
 					path,
-				} => self.send_route(internal::add_forwarded(&self.me, &neighbor, &to, rtt, &path)),
+				} => self.send_route(internal::add_forwarded(
+					&self.me, &neighbor, &to, rtt, &path,
+				)),
 				RouteEvent::Update {
 					neighbor,
 					to,
@@ -516,8 +522,15 @@ impl<C: Config> RpcInner<C> {
 		let Some(connection) = self.connection(&message.to) else {
 			return;
 		};
-		if connection.outbox.push(message.message, Lane::Control).is_err() {
-			debug!("route update for {:?} lost: port closed", connection.address);
+		if connection
+			.outbox
+			.push(message.message, Lane::Control)
+			.is_err()
+		{
+			debug!(
+				"route update for {:?} lost: port closed",
+				connection.address
+			);
 		}
 	}
 	fn on_unreachable(&mut self, to: C::Address) {
@@ -605,8 +618,12 @@ impl<C: Config> RpcInner<C> {
 			Entry::Occupied(e) if e.get().peer == source => {
 				let _ = e.remove().outcome.send(outcome);
 			}
-			Entry::Occupied(_) => warn!("pipe {id:?} outcome from {source:?}, which it wasn't offered to"),
-			Entry::Vacant(_) => debug!("pipe {id:?} outcome from {source:?} arrived after it was settled"),
+			Entry::Occupied(_) => {
+				warn!("pipe {id:?} outcome from {source:?}, which it wasn't offered to")
+			}
+			Entry::Vacant(_) => {
+				debug!("pipe {id:?} outcome from {source:?} arrived after it was settled")
+			}
 		}
 	}
 	pub(crate) fn outbox_for(&self, peer: &C::Address) -> Option<Arc<Outbox>> {
@@ -746,8 +763,14 @@ impl<C: Config> RpcInner<C> {
 		);
 		self.pipe_carriers.push((name, rank, carrier));
 	}
-	fn set_pipe_carrier_available(&mut self, name: &'static str, peer: &C::Address, available: bool) {
-		self.carrier_available.insert((name, peer.clone()), available);
+	fn set_pipe_carrier_available(
+		&mut self,
+		name: &'static str,
+		peer: &C::Address,
+		available: bool,
+	) {
+		self.carrier_available
+			.insert((name, peer.clone()), available);
 		for (key, shared) in &self.sessions {
 			if key.peer == *peer {
 				shared.set_usable(name, available);
@@ -765,7 +788,8 @@ impl<C: Config> RpcInner<C> {
 			"pipe provider {name} is already registered"
 		);
 		self.pipe_providers.push((name, priority, provider));
-		self.pipe_providers.sort_by_key(|(_, priority, _)| std::cmp::Reverse(*priority));
+		self.pipe_providers
+			.sort_by_key(|(_, priority, _)| std::cmp::Reverse(*priority));
 	}
 	pub fn handle_register_resources(&mut self, reg: RegisterResources<C::Address>) {
 		for (id, cleanup) in reg.items {
@@ -824,7 +848,11 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 				warn!("could not forward a response to {origin:?}");
 				return;
 			};
-			if forwarder.outbox.push(message.clone(), Lane::Control).is_err() {
+			if forwarder
+				.outbox
+				.push(message.clone(), Lane::Control)
+				.is_err()
+			{
 				warn!("failed to forward");
 			};
 		}
@@ -902,7 +930,9 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 						.write()
 						.expect("write")
 						.handle_internal(sender, incoming),
-					Err(e) => warn!("received malformed internal notification from {sender:?}: {e}"),
+					Err(e) => {
+						warn!("received malformed internal notification from {sender:?}: {e}")
+					}
 				}
 				return;
 			}
@@ -1114,8 +1144,14 @@ impl<C: Config> Remote<C> {
 		guard.defuse();
 		match res {
 			Ok(Ok(body)) => {
-				let make = resource::drop_notifier::<C>(me.clone(), self.address.clone(), tx.clone());
-				let pipes = pipe_host(Arc::downgrade(&self.rpc.inner), me, self.address.clone(), tx);
+				let make =
+					resource::drop_notifier::<C>(me.clone(), self.address.clone(), tx.clone());
+				let pipes = pipe_host(
+					Arc::downgrade(&self.rpc.inner),
+					me,
+					self.address.clone(),
+					tx,
+				);
 				resource::with_decode(make, pipes, || decode_body(&body, deserialize))
 					.map_err(Into::into)
 			}
@@ -1347,8 +1383,13 @@ impl<C: Config> Rpc<C> {
 	}
 
 	#[doc(hidden)]
-	pub fn __register_request<F, Fut>(&self, service: u32, method: u64, cancellable: bool, handler: F)
-	where
+	pub fn __register_request<F, Fut>(
+		&self,
+		service: u32,
+		method: u64,
+		cancellable: bool,
+		handler: F,
+	) where
 		F: Fn(C::Address, Call<C>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<Encoded, C::Error>> + Send + 'static,
 	{
@@ -1364,8 +1405,13 @@ impl<C: Config> Rpc<C> {
 	}
 
 	#[doc(hidden)]
-	pub fn __register_notification<F, Fut>(&self, service: u32, method: u64, blocking: bool, handler: F)
-	where
+	pub fn __register_notification<F, Fut>(
+		&self,
+		service: u32,
+		method: u64,
+		blocking: bool,
+		handler: F,
+	) where
 		F: Fn(C::Address, Call<C>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = ()> + Send + 'static,
 	{
@@ -1389,7 +1435,11 @@ impl<C: Config> Rpc<C> {
 			.add_pipe_provider(name, priority, Arc::new(provider));
 	}
 
-	pub fn on_datagram(&self, channel: u64, handler: impl Fn(C::Address, Bytes) + Send + Sync + 'static) {
+	pub fn on_datagram(
+		&self,
+		channel: u64,
+		handler: impl Fn(C::Address, Bytes) + Send + Sync + 'static,
+	) {
 		let mut inner = self.inner.write().expect("write");
 		assert!(
 			!inner.datagram_handlers.contains_key(&channel),
@@ -1405,14 +1455,24 @@ impl<C: Config> Rpc<C> {
 			.add_pipe_carrier(name, rank, Arc::new(carrier));
 	}
 
-	pub fn set_pipe_carrier_available(&self, name: &'static str, peer: &C::Address, available: bool) {
+	pub fn set_pipe_carrier_available(
+		&self,
+		name: &'static str,
+		peer: &C::Address,
+		available: bool,
+	) {
 		self.inner
 			.write()
 			.expect("write")
 			.set_pipe_carrier_available(name, peer, available);
 	}
 
-	pub fn accept_pipe_carrier(&self, name: &'static str, peer: C::Address, mut stream: PipeStream) {
+	pub fn accept_pipe_carrier(
+		&self,
+		name: &'static str,
+		peer: C::Address,
+		mut stream: PipeStream,
+	) {
 		let rpc = Arc::downgrade(&self.inner);
 		tokio::spawn(async move {
 			let hello = match driver::read_hello(&mut stream).await {
@@ -1446,7 +1506,9 @@ impl<C: Config> Rpc<C> {
 					.get(&key)
 					.cloned()
 					.zip(rank)
-					.map(|(shared, rank)| (shared, rank, inner.pipe_carrier_usable(name, &key.peer)))
+					.map(|(shared, rank)| {
+						(shared, rank, inner.pipe_carrier_usable(name, &key.peer))
+					})
 			};
 			match found {
 				Some((shared, rank, usable)) => shared.attach(name, rank, usable, stream),
@@ -1494,16 +1556,16 @@ mod tests {
 
 	use bytes::Bytes;
 	use pds_bytes_runtime::protobuf::write_varint;
-	use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+	use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 	use tokio::time::{sleep, timeout};
 
 	use super::{Encoded, MAX_REQUEST_ID};
-	use crate::outbox::Lane;
 	use crate::generated::view::Header;
+	use crate::outbox::Lane;
 	use crate::packet::{self, RequestId};
 	use crate::testing::generated::test::pinger;
-	use crate::testing::{answering, connect, connect_throttled, link, linked, Pinger, TestConfig};
-	use crate::{decode_address, pds, Port, Rpc, Rtt};
+	use crate::testing::{Pinger, TestConfig, answering, connect, connect_throttled, link, linked};
+	use crate::{Port, Rpc, Rtt, decode_address, pds};
 
 	const WAIT: Duration = Duration::from_secs(5);
 
@@ -1613,7 +1675,10 @@ mod tests {
 			.await
 			.expect("forward failure reported");
 		assert!(unreachable.is_err());
-		let answer = timeout(WAIT, to_n).await.expect("answered").expect("joined");
+		let answer = timeout(WAIT, to_n)
+			.await
+			.expect("answered")
+			.expect("joined");
 		assert_eq!(answer.expect("response"), 2);
 	}
 
@@ -1665,7 +1730,9 @@ mod tests {
 		link(&d, &a);
 		sleep(SETTLE).await;
 		for rpc in [&a, &b, &c] {
-			let answer = timeout(WAIT, client(rpc, 4).ping(1)).await.expect("answered");
+			let answer = timeout(WAIT, client(rpc, 4).ping(1))
+				.await
+				.expect("answered");
 			assert_eq!(answer.expect("response"), 2);
 		}
 		unlink(&d, &a);
@@ -1685,7 +1752,9 @@ mod tests {
 		sleep(SETTLE).await;
 		unlink(&a, &b);
 		sleep(SETTLE).await;
-		let answer = timeout(WAIT, client(&a, 2).ping(1)).await.expect("answered");
+		let answer = timeout(WAIT, client(&a, 2).ping(1))
+			.await
+			.expect("answered");
 		assert_eq!(answer.expect("response via c"), 2);
 		unlink(&a, &c);
 		sleep(SETTLE).await;
@@ -1705,7 +1774,9 @@ mod tests {
 			unlink(&user, &agent);
 			link(&user, &agent);
 		}
-		let answer = timeout(WAIT, client(&user, 3).ping(1)).await.expect("answered");
+		let answer = timeout(WAIT, client(&user, 3).ping(1))
+			.await
+			.expect("answered");
 		assert_eq!(answer.expect("response"), 2);
 		sleep(SETTLE).await;
 		assert!(has(&user, 3) && has(&plugin, 1));
@@ -1728,7 +1799,9 @@ mod tests {
 				.expect("forwarded")
 				.expect("open");
 			if let Ok(Header::Request(request)) = packet::decode(&bytes) {
-				if let (Some(rid), Ok(receiver)) = (request.rid, decode_address::<u32>(request.receiver)) {
+				if let (Some(rid), Ok(receiver)) =
+					(request.rid, decode_address::<u32>(request.receiver))
+				{
 					if receiver == to {
 						return RequestId(rid);
 					}
@@ -1769,7 +1842,10 @@ mod tests {
 		n_tx.send(packet::response(&rid, &2u32, &1u32, Some("no route"), &[]).message)
 			.await
 			.expect("open");
-		let result = timeout(WAIT, pending).await.expect("completed").expect("joined");
+		let result = timeout(WAIT, pending)
+			.await
+			.expect("completed")
+			.expect("joined");
 		assert!(result.is_err());
 	}
 
@@ -1796,7 +1872,10 @@ mod tests {
 		n_tx.send(packet::response(&rid, &99u32, &1u32, None, &varint(2)).message)
 			.await
 			.expect("open");
-		let result = timeout(WAIT, pending).await.expect("completed").expect("joined");
+		let result = timeout(WAIT, pending)
+			.await
+			.expect("completed")
+			.expect("joined");
 		assert_eq!(result.expect("response"), 2);
 	}
 
@@ -1844,7 +1923,9 @@ mod tests {
 			outbox.push(filler.clone(), Lane::Bulk(0)).expect("open");
 		}
 		let started = std::time::Instant::now();
-		let answer = timeout(WAIT, client(&a, 2).ping(1)).await.expect("answered");
+		let answer = timeout(WAIT, client(&a, 2).ping(1))
+			.await
+			.expect("answered");
 		assert_eq!(answer.expect("response"), 2);
 		assert!(
 			started.elapsed() < Duration::from_millis(100),
@@ -1878,8 +1959,14 @@ mod tests {
 		sleep(SETTLE).await;
 		assert!(a.remote(2).datagram(7, b"near"));
 		assert!(a.remote(3).datagram(7, b"far"));
-		let near = timeout(WAIT, at_b.recv()).await.expect("near").expect("open");
-		let far = timeout(WAIT, at_c.recv()).await.expect("far").expect("open");
+		let near = timeout(WAIT, at_b.recv())
+			.await
+			.expect("near")
+			.expect("open");
+		let far = timeout(WAIT, at_c.recv())
+			.await
+			.expect("far")
+			.expect("open");
 		assert_eq!(near, (1, Bytes::from_static(b"near")));
 		assert_eq!(far, (1, Bytes::from_static(b"far")));
 	}
@@ -1904,7 +1991,9 @@ mod tests {
 	#[tokio::test]
 	async fn unknown_endpoint_answers_with_an_error() {
 		let (a, _b) = linked();
-		let result = timeout(WAIT, client(&a, 2).ping(1)).await.expect("answered");
+		let result = timeout(WAIT, client(&a, 2).ping(1))
+			.await
+			.expect("answered");
 		let error = result.expect_err("nobody serves ping");
 		assert!(error.0.contains("no handler defined for"), "{error}");
 	}
@@ -1926,13 +2015,17 @@ mod tests {
 
 	#[test]
 	fn envelope_round_trips() {
-		let message = packet::request(&1u32, &2u32, 0xdeadbeef, 300, Some(&RequestId(7)), b"body").message;
+		let message =
+			packet::request(&1u32, &2u32, 0xdeadbeef, 300, Some(&RequestId(7)), b"body").message;
 		let Ok(Header::Request(view)) = packet::decode(&message) else {
 			panic!("request envelope");
 		};
 		assert_eq!(decode_address::<u32>(view.sender).unwrap(), 1);
 		assert_eq!(decode_address::<u32>(view.receiver).unwrap(), 2);
-		assert_eq!((view.service, view.method, view.rid), (0xdeadbeef, 300, Some(7)));
+		assert_eq!(
+			(view.service, view.method, view.rid),
+			(0xdeadbeef, 300, Some(7))
+		);
 		assert_eq!(view.body, b"body");
 		let owned = crate::decode_body(&message, crate::generated::header::deserialize).unwrap();
 		assert!(matches!(owned, crate::generated::Header::Request(r) if r.body == b"body"));
@@ -1941,6 +2034,9 @@ mod tests {
 		let Ok(Header::Response(view)) = packet::decode(&message) else {
 			panic!("response envelope");
 		};
-		assert_eq!((view.rid, view.error, view.body), (7, Some("boom"), &[][..]));
+		assert_eq!(
+			(view.rid, view.error, view.body),
+			(7, Some("boom"), &[][..])
+		);
 	}
 }

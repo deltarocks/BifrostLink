@@ -1,7 +1,7 @@
 [package]
 name = "bifrostlink-ports"
 description = "Transports for bifrostlink"
-version.workspace = true
+version = "0.2.9"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true

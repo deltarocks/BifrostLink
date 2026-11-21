@@ -1,5 +1,5 @@
-use std::collections::hash_map::DefaultHasher;
 use std::collections::VecDeque;
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
@@ -196,7 +196,7 @@ mod tests {
 	use bytes::Bytes;
 	use tokio::time::timeout;
 
-	use super::{BulkPush, Lane, Outbox, FLOW_HIGH};
+	use super::{BulkPush, FLOW_HIGH, Lane, Outbox};
 
 	fn msg(tag: &str) -> Bytes {
 		Bytes::copy_from_slice(tag.as_bytes())

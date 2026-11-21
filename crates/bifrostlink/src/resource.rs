@@ -10,7 +10,7 @@ use tracing::warn;
 
 use crate::event::RootEvent;
 use crate::pipe::PipeHost;
-use crate::{internal, Config};
+use crate::{Config, internal};
 
 pub(crate) type Cleanup = Box<dyn FnOnce() + Send + Sync>;
 
@@ -115,7 +115,7 @@ pub mod wire {
 	use pds_bytes_runtime::protobuf::{read_varint, varint_size, write_varint};
 	use tracing::warn;
 
-	use super::{Resource, ResourceId, DE_MAKE_DROP, SER_PARKED};
+	use super::{DE_MAKE_DROP, Resource, ResourceId, SER_PARKED};
 	use crate::pds::{Error, Input, Output, Result};
 
 	pub fn serialize<T>(resource: &Resource<T>, output: &mut Output) -> Result<()> {
@@ -228,7 +228,7 @@ mod tests {
 
 	use super::Resource;
 	use crate::testing::generated::test::{giver, taker};
-	use crate::testing::{connect, linked, TestConfig, TestError};
+	use crate::testing::{TestConfig, TestError, connect, linked};
 	use crate::{Rpc, Rtt};
 
 	type Give = Arc<dyn Fn(Resource<u64>) + Send + Sync>;
@@ -491,7 +491,8 @@ mod tests {
 		let res = Resource::new(1u64, || {});
 		let size = super::wire::id_size(&res);
 		let mut output = crate::pds::Output::new();
-		let (result, _parked) = super::with_encode(vec![], || super::wire::serialize(&res, &mut output));
+		let (result, _parked) =
+			super::with_encode(vec![], || super::wire::serialize(&res, &mut output));
 		result.expect("serialized");
 		assert_eq!(output.into_inner().len(), size);
 	}

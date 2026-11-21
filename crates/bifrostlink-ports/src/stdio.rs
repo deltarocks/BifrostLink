@@ -2,7 +2,7 @@ use std::io;
 
 use bifrostlink::Port;
 use bytes::BytesMut;
-use tokio::io::{stdin, stdout, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, stdin, stdout};
 use tokio::select;
 use tracing::{debug, error};
 
