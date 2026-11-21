@@ -247,7 +247,10 @@ impl AsyncRead for SessionStream {
 		buf: &mut ReadBuf<'_>,
 	) -> Poll<io::Result<()>> {
 		let mut state = self.0.state.lock().expect("not poisoned");
-		match state.session.read(buf.initialize_unfilled()) {
+		match state
+			.session
+			.read(buf.initialize_unfilled(), Instant::now())
+		{
 			Read::Data(n) => {
 				buf.advance(n);
 				drop(state);
@@ -367,7 +370,9 @@ async fn drive<C: Config>(shared: Arc<Shared>, link: Link<C>) {
 				if carrier == INBAND {
 					let outbox = outbox.as_ref().expect("inband is writable");
 					let lane = match frame {
-						Frame::Data { .. } | Frame::Probe { .. } => Lane::Bulk(flow),
+						Frame::Data { .. } | Frame::Probe { .. } | Frame::Blocked { .. } => {
+							Lane::Bulk(flow)
+						}
 						_ => Lane::Control,
 					};
 					let message = internal::pipe_frame(

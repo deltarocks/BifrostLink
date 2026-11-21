@@ -142,6 +142,7 @@ struct End {
 	close_on_eof: bool,
 	read: bool,
 	read_every: u64,
+	read_chunk: usize,
 	got: Vec<u8>,
 	eof: bool,
 	stopped: bool,
@@ -161,6 +162,7 @@ impl End {
 			close_on_eof: false,
 			read: true,
 			read_every: 1,
+			read_chunk: usize::MAX,
 			got: Vec::new(),
 			eof: false,
 			stopped: false,
@@ -168,7 +170,7 @@ impl End {
 		}
 	}
 
-	fn app(&mut self, step: u64) {
+	fn app(&mut self, step: u64, now: Instant) {
 		while self.sent < self.out.len() && !self.stopped {
 			let end = (self.sent + self.chunk).min(self.out.len());
 			match self.s.write(&self.out[self.sent..end]) {
@@ -187,9 +189,14 @@ impl End {
 		}
 		if self.read && !self.eof && step % self.read_every == 0 {
 			let mut buf = [0u8; 5000];
-			loop {
-				match self.s.read(&mut buf) {
-					Read::Data(n) => self.got.extend_from_slice(&buf[..n]),
+			let mut budget = self.read_chunk;
+			while budget > 0 {
+				let take = budget.min(buf.len());
+				match self.s.read(&mut buf[..take], now) {
+					Read::Data(n) => {
+						budget -= n;
+						self.got.extend_from_slice(&buf[..n]);
+					}
 					Read::Eof => {
 						self.eof = true;
 						if self.close_on_eof {
@@ -210,7 +217,7 @@ struct Net {
 	now: Instant,
 	step: u64,
 	rng: Rng,
-	window: u64,
+	max_window: u64,
 	ends: [End; 2],
 	links: Vec<Link>,
 }
@@ -224,7 +231,7 @@ impl Net {
 			now,
 			step: 0,
 			rng: Rng::new(seed),
-			window: cfg.window,
+			max_window: cfg.max_window,
 			ends: [End::new(cfg.clone(), now, a), End::new(cfg, now, b)],
 			links: Vec::new(),
 		}
@@ -281,7 +288,7 @@ impl Net {
 			if end.s.poll_timeout().is_some_and(|t| t <= now) {
 				end.s.handle_timeout(now);
 			}
-			end.app(step);
+			end.app(step, now);
 		}
 		for side in 0..2 {
 			for _ in 0..10_000 {
@@ -309,11 +316,15 @@ impl Net {
 					let receiver = &mut self.ends[1 - side].s;
 					if let Frame::Data { offset, data, .. } = &frame {
 						assert!(
-							offset + data.len() as u64 <= receiver.consumed + self.window,
+							offset + data.len() as u64 <= receiver.consumed + receiver.recv_window,
 							"flow control limit exceeded"
 						);
 					}
 					receiver.handle(frame, now);
+					assert!(
+						receiver.recv_window <= self.max_window,
+						"window grew past its cap"
+					);
 				}
 			}
 		}
@@ -375,6 +386,7 @@ impl Net {
 fn cfg() -> SessionConfig {
 	SessionConfig {
 		window: 64 << 10,
+		max_window: 256 << 10,
 		max_frame: 4 << 10,
 		rto: Duration::from_millis(200),
 		max_rto: Duration::from_secs(3),
@@ -520,6 +532,7 @@ fn carrier_failure_mid_transfer() {
 		10,
 		Impair {
 			delay_ms: 5,
+			bytes_per_ms: Some(2000),
 			..Impair::default()
 		},
 	);
@@ -696,19 +709,20 @@ fn probe_recovers_a_silent_drop() {
 		},
 	);
 	net.run(1_000_000, |net| {
-		if net.step == 30 {
+		if net.step == 3 {
 			net.link(1).lanes[0].drop_next_data = true;
 		}
 	});
 	net.assert_delivered();
 	let resent = net.ends[0].s.retransmitted();
-	assert!(resent > 0 && resent <= 64 << 10, "resent {resent}");
+	assert!(resent > 0 && resent <= 256 << 10, "resent {resent}");
 }
 
 #[test]
 fn slow_lossless_link_retransmits_nothing() {
 	let cfg = SessionConfig {
 		window: 1 << 20,
+		max_window: 1 << 20,
 		max_frame: 64 << 10,
 		rto: Duration::from_secs(1),
 		max_rto: Duration::from_secs(30),
@@ -730,6 +744,60 @@ fn slow_lossless_link_retransmits_nothing() {
 	net.assert_delivered();
 	assert_eq!(net.ends[0].s.retransmitted(), 0);
 	assert!(net.elapsed() > Duration::from_secs(5));
+}
+
+fn bdp_transfer(max_window: u64) -> (Net, Duration) {
+	let cfg = SessionConfig {
+		window: 64 << 10,
+		max_window,
+		max_frame: 16 << 10,
+		..cfg()
+	};
+	let (a, _) = payloads(15, 4 << 20, 0);
+	let mut net = Net::new(cfg, 15, a, Vec::new());
+	net.add_link(
+		1,
+		128,
+		Impair {
+			delay_ms: 100,
+			capacity: 64 << 20,
+			..Impair::default()
+		},
+	);
+	net.run(1_000_000, |_| {});
+	net.assert_delivered();
+	let elapsed = net.elapsed();
+	(net, elapsed)
+}
+
+#[test]
+fn window_grows_to_fill_a_long_link() {
+	let (fixed, fixed_time) = bdp_transfer(64 << 10);
+	let (grown, grown_time) = bdp_transfer(16 << 20);
+	assert_eq!(fixed.ends[1].s.recv_window, 64 << 10);
+	assert!(grown.ends[1].s.recv_window > 64 << 10);
+	assert!(
+		grown_time * 3 < fixed_time,
+		"grown window took {grown_time:?}, fixed {fixed_time:?}"
+	);
+}
+
+#[test]
+fn slow_reader_keeps_the_initial_window() {
+	let (a, _) = payloads(16, 512 << 10, 0);
+	let mut net = Net::new(cfg(), 16, a, Vec::new());
+	net.ends[1].read_chunk = 512;
+	net.add_link(
+		1,
+		128,
+		Impair {
+			delay_ms: 20,
+			..Impair::default()
+		},
+	);
+	net.run(1_000_000, |_| {});
+	net.assert_delivered();
+	assert_eq!(net.ends[1].s.recv_window, 64 << 10);
 }
 
 #[test]
@@ -757,6 +825,7 @@ fn randomized() {
 		let window = [16u64 << 10, 64 << 10, 256 << 10][rng.below(3) as usize];
 		let cfg = SessionConfig {
 			window,
+			max_window: window << rng.below(3),
 			max_frame: (1usize << (10 + rng.below(5))).min(window as usize),
 			..cfg()
 		};

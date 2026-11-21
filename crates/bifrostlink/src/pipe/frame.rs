@@ -26,6 +26,7 @@ pub(crate) fn to_view(frame: &Frame) -> view::PipeFrame<'_> {
 		}),
 		Frame::Stop => view::PipeFrame::Stop,
 		Frame::Reset { error } => view::PipeFrame::Reset(error),
+		Frame::Blocked { limit } => view::PipeFrame::Blocked(*limit),
 	}
 }
 
@@ -47,6 +48,7 @@ pub(crate) fn from_view(frame: view::PipeFrame<'_>, owner: &Bytes) -> Frame {
 		view::PipeFrame::Reset(error) => Frame::Reset {
 			error: error.to_owned(),
 		},
+		view::PipeFrame::Blocked(limit) => Frame::Blocked { limit },
 	}
 }
 
@@ -61,7 +63,10 @@ pub(crate) fn decode(bytes: &Bytes) -> pds::Result<Frame> {
 }
 
 pub(crate) fn is_bulk(frame: &view::PipeFrame<'_>) -> bool {
-	matches!(frame, view::PipeFrame::Data(_) | view::PipeFrame::Probe(_))
+	matches!(
+		frame,
+		view::PipeFrame::Data(_) | view::PipeFrame::Probe(_) | view::PipeFrame::Blocked(_)
+	)
 }
 
 #[cfg(test)]
@@ -92,6 +97,7 @@ mod tests {
 				probe: Some(9),
 			},
 			Frame::Stop,
+			Frame::Blocked { limit: 1 << 30 },
 			Frame::Reset {
 				error: "boom".to_owned(),
 			},

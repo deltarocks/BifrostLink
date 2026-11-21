@@ -164,6 +164,8 @@ def(PipeFrame) {
 	variant(stop, match: 3);
 
 	variant(reset, match: 4) => pstring(Count: varint);
+
+	variant(blocked, match: 5) => varint;
 };
 
 def(PipeCarrierHello) {

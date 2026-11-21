@@ -25,11 +25,15 @@ pub(crate) enum Frame {
 	Reset {
 		error: String,
 	},
+	Blocked {
+		limit: u64,
+	},
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct SessionConfig {
 	pub(crate) window: u64,
+	pub(crate) max_window: u64,
 	pub(crate) max_frame: usize,
 	pub(crate) rto: Duration,
 	pub(crate) max_rto: Duration,
@@ -41,6 +45,7 @@ impl Default for SessionConfig {
 	fn default() -> Self {
 		Self {
 			window: 1 << 20,
+			max_window: 16 << 20,
 			max_frame: 64 << 10,
 			rto: Duration::from_secs(1),
 			max_rto: Duration::from_secs(30),
@@ -94,6 +99,8 @@ pub(crate) struct Session {
 	max_sent: u64,
 	retransmitted: u64,
 	peer_limit: u64,
+	blocked_at: Option<u64>,
+	write_refused: bool,
 	fin_queued: bool,
 	fin_sent: bool,
 	fin_acked: bool,
@@ -106,6 +113,8 @@ pub(crate) struct Session {
 	probe_pending: Option<u64>,
 
 	recv_next: u64,
+	recv_window: u64,
+	blocked_seen: Option<(u64, Instant)>,
 	consumed: u64,
 	read_buf: VecDeque<Bytes>,
 	reassembly: BTreeMap<u64, Bytes>,
@@ -138,6 +147,8 @@ impl Session {
 			max_sent: 0,
 			retransmitted: 0,
 			peer_limit: cfg.window,
+			blocked_at: None,
+			write_refused: false,
 			fin_queued: false,
 			fin_sent: false,
 			fin_acked: false,
@@ -150,6 +161,8 @@ impl Session {
 			probe_pending: None,
 
 			recv_next: 0,
+			recv_window: cfg.window,
+			blocked_seen: None,
 			consumed: 0,
 			read_buf: VecDeque::new(),
 			reassembly: BTreeMap::new(),
@@ -195,9 +208,15 @@ impl Session {
 		if self.fin_queued {
 			return Write::Failed("write after finish".to_owned());
 		}
-		let space = (self.cfg.window as usize).saturating_sub(self.send_buf.len());
+		let capacity = self
+			.cfg
+			.window
+			.max(self.peer_limit - self.acked)
+			.min(self.cfg.max_window);
+		let space = (capacity as usize).saturating_sub(self.send_buf.len());
 		let n = space.min(data.len());
 		if n == 0 && !data.is_empty() {
+			self.write_refused = true;
 			return Write::Blocked;
 		}
 		self.send_buf.extend_from_slice(&data[..n]);
@@ -243,7 +262,7 @@ impl Session {
 		self.fail(error);
 	}
 
-	pub(crate) fn read(&mut self, buf: &mut [u8]) -> Read {
+	pub(crate) fn read(&mut self, buf: &mut [u8], now: Instant) -> Read {
 		if let Some(error) = &self.failed {
 			return Read::Failed(error.clone());
 		}
@@ -265,7 +284,8 @@ impl Session {
 		}
 		if n > 0 {
 			self.consumed += n as u64;
-			if self.consumed + self.cfg.window - self.acked_limit >= self.cfg.window / 4 {
+			self.drained(now);
+			if self.consumed + self.recv_window - self.acked_limit >= self.recv_window / 4 {
 				self.ack_needed = true;
 			}
 			return Read::Data(n);
@@ -409,6 +429,7 @@ impl Session {
 				probe,
 			} => self.on_ack(offset, limit, fin, probe, now),
 			Frame::Stop => self.on_stop(),
+			Frame::Blocked { limit } => self.on_blocked(limit, now),
 			Frame::Reset { error } => {
 				self.fail(error);
 				return;
@@ -439,7 +460,7 @@ impl Session {
 		if self.peer_fin.is_some_and(|size| end > size) {
 			return self.protocol_error("data beyond the final size");
 		}
-		if end > self.consumed + self.cfg.window {
+		if end > self.consumed + self.recv_window {
 			return self.protocol_error("data beyond the flow control limit");
 		}
 		if end <= self.recv_next {
@@ -465,7 +486,7 @@ impl Session {
 					self.accept(held.slice((self.recv_next - start) as usize..));
 				}
 			}
-			if self.recv_next - self.acked_offset >= self.cfg.window / 4 {
+			if self.recv_next - self.acked_offset >= self.recv_window / 4 {
 				self.ack_needed = true;
 			} else if self.ack_deadline.is_none() {
 				self.ack_deadline = Some(now + self.cfg.ack_delay);
@@ -491,6 +512,7 @@ impl Session {
 			self.acked = offset;
 			self.next = self.next.max(offset);
 			self.events.writable = true;
+			self.write_refused = false;
 			progressed = true;
 		}
 		if limit > self.peer_limit {
@@ -517,6 +539,28 @@ impl Session {
 		}
 	}
 
+	fn on_blocked(&mut self, limit: u64, now: Instant) {
+		if self.abandoned || self.recv_window >= self.cfg.max_window {
+			return;
+		}
+		self.blocked_seen = Some((limit, now));
+		self.drained(now);
+	}
+
+	fn drained(&mut self, now: Instant) {
+		let Some((limit, seen)) = self.blocked_seen else {
+			return;
+		};
+		if self.consumed < limit {
+			return;
+		}
+		self.blocked_seen = None;
+		if now <= seen + self.cfg.ack_delay {
+			self.recv_window = (self.recv_window * 2).min(self.cfg.max_window);
+			self.ack_needed = true;
+		}
+	}
+
 	fn on_stop(&mut self) {
 		if self.stopped {
 			return;
@@ -534,7 +578,7 @@ impl Session {
 	}
 
 	fn make_ack(&mut self) -> Frame {
-		let limit = self.consumed + self.cfg.window;
+		let limit = self.consumed + self.recv_window;
 		let fin = self.peer_fin == Some(self.recv_next);
 		let frame = Frame::Ack {
 			offset: self.recv_next,
@@ -617,6 +661,22 @@ impl Session {
 			}
 			self.note_sent(best, offset, len as u64, now);
 			return Some((best, Frame::Data { offset, fin, data }));
+		}
+		if (self.next < written || self.write_refused)
+			&& self.next >= self.peer_limit
+			&& self.blocked_at != Some(self.peer_limit)
+		{
+			self.blocked_at = Some(self.peer_limit);
+			let carrier = self
+				.last_data_carrier
+				.filter(|&c| self.usable(c) && writable(c))
+				.unwrap_or(best);
+			return Some((
+				carrier,
+				Frame::Blocked {
+					limit: self.peer_limit,
+				},
+			));
 		}
 		if self.fin_queued && !self.fin_sent && self.next == written {
 			self.fin_sent = true;
