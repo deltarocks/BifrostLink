@@ -176,6 +176,7 @@ impl Session {
 		self.failed.as_deref()
 	}
 
+	#[cfg(test)]
 	pub(crate) fn retransmitted(&self) -> u64 {
 		self.retransmitted
 	}
@@ -201,6 +202,10 @@ impl Session {
 		}
 		self.send_buf.extend_from_slice(&data[..n]);
 		Write::Wrote(n)
+	}
+
+	pub(crate) fn hello(&mut self) {
+		self.ack_needed = true;
 	}
 
 	pub(crate) fn finish(&mut self) {

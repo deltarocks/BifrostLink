@@ -135,6 +135,44 @@ def(PipeHandle) {
 	field(candidates) => array(Count: varint) => PipeCandidate;
 };
 
+def(PipeData) {
+	export;
+} => container {
+	field(offset) => varint;
+	field(fin) => bool;
+	field(data) => restBuffer;
+};
+
+def(PipeAck) {
+	export;
+} => container {
+	field(offset) => varint;
+	field(limit) => varint;
+	field(fin) => bool;
+	field(probe) => option => varint;
+};
+
+def(PipeFrame) {
+	export;
+} => union(Tag: u8) {
+	variant(data, match: 0) => PipeData;
+
+	variant(probe, match: 1) => varint;
+
+	variant(ack, match: 2) => PipeAck;
+
+	variant(stop, match: 3);
+
+	variant(reset, match: 4) => pstring(Count: varint);
+};
+
+def(PipeCarrierHello) {
+	export;
+} => container {
+	field(id) => varint;
+	field(from_offerer) => bool;
+};
+
 namespace(bifrostlink) {
 	service(Internal) {
 		notification(add_forwarded, id: 0) {
@@ -169,6 +207,12 @@ namespace(bifrostlink) {
 		notification(pipe_failed, id: 6) {
 			field(id) => varint;
 			field(error) => pstring(Count: varint);
+		};
+
+		notification(pipe_frame, id: 7) {
+			field(id) => varint;
+			field(from_offerer) => bool;
+			field(frame) => PipeFrame;
 		};
 	};
 };

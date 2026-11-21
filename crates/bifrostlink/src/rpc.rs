@@ -3,6 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::io;
 use std::sync::{Arc, RwLock, Weak};
+use std::time::Instant;
 
 use crate::connection::{Connection, ConnectionMessage};
 use crate::error::{ListenerForYourRequestHasBeenDeadError, ResponseError};
@@ -11,7 +12,11 @@ use crate::generated::view::Header;
 use crate::internal::{self, Incoming};
 use crate::outbox::{Lane, Outbox};
 use crate::packet::{self, OutgoingMessage, RequestId};
-use crate::pipe::{Forget, Outcome, Pipe, PipeAccept, PipeHost, PipeProvider, PipeStream};
+use crate::pipe::driver::{self, Link, Role, SessionKey, Shared, INBAND, INBAND_RANK};
+use crate::pipe::session::{Frame, SessionConfig};
+use crate::pipe::{
+	Forget, Outcome, Pipe, PipeAccept, PipeCarrier, PipeHost, PipeProvider, PipeStream, SESSION,
+};
 use crate::resource::{self, Cleanup, RegisterResources, ResourceId};
 // use crate::polling::notification::OpaquePollingNotification;
 // use crate::polling::request::OpaquePollingRequest;
@@ -96,6 +101,19 @@ pub(crate) struct RpcInner<C: Config> {
 
 	pipe_providers: Vec<(&'static str, i32, Arc<dyn PipeProvider<C>>)>,
 	offered_pipes: HashMap<ResourceId, OfferedPipe<C::Address>>,
+
+	this: Weak<RwLock<RpcInner<C>>>,
+	sessions: HashMap<SessionKey<C::Address>, Arc<Shared>>,
+	pending_sessions: HashMap<ResourceId, PendingSession<C::Address>>,
+	pipe_carriers: Vec<(&'static str, u8, Arc<dyn PipeCarrier<C>>)>,
+	carrier_available: HashMap<(&'static str, C::Address), bool>,
+	session_config: SessionConfig,
+}
+
+struct PendingSession<Address> {
+	peer: Address,
+	hint: String,
+	accept: oneshot::Sender<PipeStream>,
 }
 
 struct OfferedPipe<Address> {
@@ -112,11 +130,21 @@ struct Host<C: Config> {
 impl<C: Config> PipeHost for Host<C> {
 	fn connect<'a>(
 		&'a self,
+		id: ResourceId,
 		provider: &'a str,
 		ticket: &'a [u8],
 		hint: &'a str,
 	) -> Option<BoxFuture<'a, io::Result<PipeStream>>> {
 		let rpc = self.rpc.upgrade()?;
+		if provider == SESSION {
+			let key = SessionKey {
+				peer: self.peer.clone(),
+				id,
+				role: Role::Connector,
+			};
+			let shared = rpc.write().expect("write").start_session(key, hint, None);
+			return Some(Box::pin(std::future::ready(Ok(shared.stream()))));
+		}
 		let provider = rpc
 			.read()
 			.expect("read")
@@ -455,6 +483,7 @@ impl<C: Config> RpcInner<C> {
 		for event in events {
 			match event {
 				RouteEvent::Reachable(to) => {
+					self.inband_carrier(&to, true);
 					self.tx
 						.send(RootEvent::NotifyConnectionWaiters(to))
 						.expect("not closed");
@@ -489,6 +518,7 @@ impl<C: Config> RpcInner<C> {
 		}
 	}
 	fn on_unreachable(&mut self, to: C::Address) {
+		self.inband_carrier(&to, false);
 		self.responses.retain(|_, pending| pending.target != to);
 		self.offered_pipes.retain(|_, pipe| {
 			if pipe.peer != to {
@@ -551,6 +581,14 @@ impl<C: Config> RpcInner<C> {
 				self.received_pipe_outcome(source, id, Outcome::Connected(provider));
 				return;
 			}
+			Incoming::PipeFrame {
+				id,
+				from_offerer,
+				frame,
+			} => {
+				self.received_pipe_frame(source, id, from_offerer, frame);
+				return;
+			}
 			Incoming::PipeFailed { id, error } => {
 				self.received_pipe_outcome(source, id, Outcome::Failed(error));
 				return;
@@ -565,6 +603,151 @@ impl<C: Config> RpcInner<C> {
 			}
 			Entry::Occupied(_) => warn!("pipe {id:?} outcome from {source:?}, which it wasn't offered to"),
 			Entry::Vacant(_) => debug!("pipe {id:?} outcome from {source:?} arrived after it was settled"),
+		}
+	}
+	pub(crate) fn outbox_for(&self, peer: &C::Address) -> Option<Arc<Outbox>> {
+		self.forwarder_for(peer).map(|c| c.outbox.clone())
+	}
+	pub(crate) fn pipe_carriers_to_open(
+		&self,
+		peer: &C::Address,
+	) -> Vec<(&'static str, u8, Arc<dyn PipeCarrier<C>>)> {
+		self.pipe_carriers
+			.iter()
+			.filter(|(name, ..)| self.carrier_available.get(&(*name, peer.clone())) == Some(&true))
+			.cloned()
+			.collect()
+	}
+	pub(crate) fn pipe_carrier_usable(&self, name: &'static str, peer: &C::Address) -> bool {
+		self.carrier_available
+			.get(&(name, peer.clone()))
+			.copied()
+			.unwrap_or(true)
+	}
+	#[cfg(test)]
+	pub(crate) fn sessions_retransmitted(&self) -> u64 {
+		self.sessions.values().map(|s| s.retransmitted()).sum()
+	}
+	#[cfg(test)]
+	pub(crate) fn sessions_empty(&self) -> bool {
+		self.sessions.is_empty() && self.pending_sessions.is_empty()
+	}
+	pub(crate) fn remove_session(&mut self, key: &SessionKey<C::Address>) {
+		self.sessions.remove(key);
+	}
+	fn start_session(
+		&mut self,
+		key: SessionKey<C::Address>,
+		hint: &str,
+		first: Option<Frame>,
+	) -> Arc<Shared> {
+		let now = Instant::now();
+		let shared = Shared::new(self.session_config.clone(), now);
+		let routable = self.outbox_for(&key.peer).is_some();
+		shared.update(|state| {
+			if routable {
+				state.session.carrier_up(INBAND, INBAND_RANK);
+			}
+			match first {
+				Some(frame) => state.session.handle(frame, now),
+				None => state.session.hello(),
+			}
+		});
+		self.sessions.insert(key.clone(), shared.clone());
+		driver::spawn(
+			shared.clone(),
+			Link {
+				rpc: self.this.clone(),
+				me: self.me.clone(),
+				key,
+				hint: hint.to_owned(),
+			},
+		);
+		shared
+	}
+	fn inband_carrier(&self, peer: &C::Address, up: bool) {
+		let now = Instant::now();
+		for (key, shared) in &self.sessions {
+			if key.peer != *peer {
+				continue;
+			}
+			shared.update(|state| {
+				if up {
+					state.session.carrier_up(INBAND, INBAND_RANK);
+				} else {
+					state.session.carrier_down(INBAND, now);
+				}
+			});
+		}
+	}
+	fn received_pipe_frame(
+		&mut self,
+		source: C::Address,
+		id: ResourceId,
+		from_offerer: bool,
+		frame: Frame,
+	) {
+		let role = if from_offerer {
+			Role::Connector
+		} else {
+			Role::Offerer
+		};
+		let key = SessionKey {
+			peer: source.clone(),
+			id,
+			role,
+		};
+		if let Some(shared) = self.sessions.get(&key) {
+			let now = Instant::now();
+			shared.update(|state| state.session.handle(frame, now));
+			return;
+		}
+		if role == Role::Offerer {
+			match self.pending_sessions.remove(&id) {
+				Some(pending) if pending.peer == source => {
+					let shared = self.start_session(key.clone(), &pending.hint, Some(frame));
+					if pending.accept.send(shared.stream()).is_ok() {
+						return;
+					}
+					self.sessions.remove(&key);
+					shared.update(|state| state.session.reset("pipe abandoned".to_owned()));
+					return;
+				}
+				Some(pending) => {
+					warn!("pipe {id:?} frame from {source:?}, which it wasn't offered to");
+					self.pending_sessions.insert(id, pending);
+					return;
+				}
+				None => {}
+			}
+		}
+		if matches!(frame, Frame::Reset { .. }) {
+			return;
+		}
+		let reply = internal::pipe_frame(
+			&self.me,
+			&source,
+			id,
+			!from_offerer,
+			&Frame::Reset {
+				error: "no such pipe".to_owned(),
+			},
+		);
+		let _ = self.tx.send(reply.into());
+	}
+	fn add_pipe_carrier(&mut self, name: &'static str, rank: u8, carrier: Arc<dyn PipeCarrier<C>>) {
+		assert!(
+			self.pipe_carriers.iter().all(|(n, ..)| *n != name),
+			"pipe carrier {name} is already registered"
+		);
+		self.pipe_carriers.push((name, rank, carrier));
+	}
+	fn set_pipe_carrier_available(&mut self, name: &'static str, peer: &C::Address, available: bool) {
+		self.carrier_available.insert((name, peer.clone()), available);
+		for (key, shared) in &self.sessions {
+			if key.peer == *peer {
+				shared.set_usable(name, available);
+			}
 		}
 	}
 	fn add_pipe_provider(
@@ -675,7 +858,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 					warn!("could not forward a message to {receiver:?}");
 					return;
 				};
-				let lane = internal::forward_lane(request.service, request.method);
+				let lane = internal::forward_lane(request.service, request.method, request.body);
 				if forwarder.outbox.push(message.clone(), lane).is_err() {
 					warn!("failed to forward");
 				};
@@ -687,7 +870,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 					warn!("{sender:?} sent a request to the internal service");
 					return;
 				}
-				match internal::decode::<C::Address>(method, request.body) {
+				match internal::decode::<C::Address>(method, &message.slice_ref(request.body)) {
 					Ok(incoming) => inner
 						.write()
 						.expect("write")
@@ -943,14 +1126,9 @@ impl<C: Config> Remote<C> {
 				),
 			}
 		}
-		let Some((name, offer)) = chosen else {
-			return Err(io::Error::new(
-				io::ErrorKind::NotConnected,
-				format!("no pipe provider can reach {:?}", self.address),
-			));
-		};
 		let id = resource::next_id();
 		let (outcome_tx, outcome) = unbounded_channel();
+		let (session_tx, session_rx) = oneshot::channel();
 		let tx = {
 			let mut inner = self.rpc.inner.write().expect("write");
 			inner.offered_pipes.insert(
@@ -960,19 +1138,42 @@ impl<C: Config> Remote<C> {
 					outcome: outcome_tx,
 				},
 			);
+			inner.pending_sessions.insert(
+				id,
+				PendingSession {
+					peer: self.address.clone(),
+					hint: hint.to_owned(),
+					accept: session_tx,
+				},
+			);
 			inner.tx.clone()
 		};
 		let forget: Forget = Arc::new(move || {
 			let _ = tx.send(RootEvent::PipeForget(id));
 		});
+		let mut tickets = Vec::new();
+		let mut accepts: Vec<(String, BoxFuture<'static, io::Result<PipeStream>>)> = Vec::new();
+		if let Some((name, offer)) = chosen {
+			tickets.push((name.to_owned(), offer.ticket));
+			accepts.push((name.to_owned(), offer.accept));
+		}
+		tickets.push((SESSION.to_owned(), Vec::new()));
+		accepts.push((
+			SESSION.to_owned(),
+			Box::pin(async move {
+				session_rx
+					.await
+					.map_err(|_| io::Error::other("pipe session abandoned"))
+			}),
+		));
 		let pipe = Pipe::offered(
 			id,
 			encode_address(&self.address),
 			hint,
-			vec![(name.to_owned(), offer.ticket)],
+			tickets,
 			forget.clone(),
 		);
-		let accept = PipeAccept::new(vec![(name.to_owned(), offer.accept)], outcome, forget);
+		let accept = PipeAccept::new(accepts, outcome, forget);
 		Ok((pipe, accept))
 	}
 }
@@ -1041,7 +1242,9 @@ impl<C: Config> Rpc<C> {
 						inner.write().expect("write").deliver(out.to, out.message);
 					}
 					RootEvent::PipeForget(id) => {
-						inner.write().expect("write").offered_pipes.remove(&id);
+						let mut inner = inner.write().expect("write");
+						inner.offered_pipes.remove(&id);
+						inner.pending_sessions.remove(&id);
 					}
 				}
 			}
@@ -1066,7 +1269,17 @@ impl<C: Config> Rpc<C> {
 			parked: Default::default(),
 			pipe_providers: Vec::new(),
 			offered_pipes: Default::default(),
+			this: Weak::new(),
+			sessions: Default::default(),
+			pending_sessions: Default::default(),
+			pipe_carriers: Vec::new(),
+			carrier_available: Default::default(),
+			session_config: SessionConfig {
+				max_frame: 16 << 10,
+				..SessionConfig::default()
+			},
 		}));
+		inner.write().expect("write").this = Arc::downgrade(&inner);
 		set_pending
 			.send(inner.clone())
 			.map_err(|_| ())
@@ -1133,6 +1346,68 @@ impl<C: Config> Rpc<C> {
 			.write()
 			.expect("write")
 			.add_pipe_provider(name, priority, Arc::new(provider));
+	}
+
+	pub fn add_pipe_carrier(&self, name: &'static str, rank: u8, carrier: impl PipeCarrier<C>) {
+		self.inner
+			.write()
+			.expect("write")
+			.add_pipe_carrier(name, rank, Arc::new(carrier));
+	}
+
+	pub fn set_pipe_carrier_available(&self, name: &'static str, peer: &C::Address, available: bool) {
+		self.inner
+			.write()
+			.expect("write")
+			.set_pipe_carrier_available(name, peer, available);
+	}
+
+	pub fn accept_pipe_carrier(&self, name: &'static str, peer: C::Address, mut stream: PipeStream) {
+		let rpc = Arc::downgrade(&self.inner);
+		tokio::spawn(async move {
+			let hello = match driver::read_hello(&mut stream).await {
+				Ok(hello) => hello,
+				Err(e) => {
+					debug!("pipe carrier {name} from {peer:?} sent no hello: {e}");
+					return;
+				}
+			};
+			let key = SessionKey {
+				peer,
+				id: ResourceId(hello.id),
+				role: if hello.from_offerer {
+					Role::Connector
+				} else {
+					Role::Offerer
+				},
+			};
+			let Some(rpc) = rpc.upgrade() else {
+				return;
+			};
+			let found = {
+				let inner = rpc.read().expect("read");
+				let rank = inner
+					.pipe_carriers
+					.iter()
+					.find(|(n, ..)| *n == name)
+					.map(|(_, rank, _)| *rank);
+				inner
+					.sessions
+					.get(&key)
+					.cloned()
+					.zip(rank)
+					.map(|(shared, rank)| (shared, rank, inner.pipe_carrier_usable(name, &key.peer)))
+			};
+			match found {
+				Some((shared, rank, usable)) => shared.attach(name, rank, usable, stream),
+				None => debug!("pipe carrier {name} for unknown session {key:?}"),
+			}
+		});
+	}
+
+	#[cfg(test)]
+	pub(crate) fn set_session_config(&self, config: SessionConfig) {
+		self.inner.write().expect("write").session_config = config;
 	}
 
 	pub async fn wait_for_connection_to(&self, address: C::Address) -> Result<(), WaitError> {

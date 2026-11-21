@@ -7,12 +7,15 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use pds_bytes_runtime::protobuf::{read_varint, write_varint};
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::task::AbortHandle;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::sync::oneshot;
 
 use crate::error::{ListenerForYourRequestHasBeenDeadError, ResponseError};
-use crate::{pds, AddressT, Config, PipeOffer, PipeProvider, PipeStream, Port, Rpc, Rtt};
+use crate::{
+	pds, AddressT, Config, PipeCarrier, PipeOffer, PipeProvider, PipeStream, Port, Rpc, Rtt, WeakRpc,
+};
 
 #[allow(
 	dead_code,
@@ -163,6 +166,77 @@ impl PipeProvider<TestConfig> for MemProvider {
 					.send(theirs)
 					.map_err(|_| io::Error::other("mem pipe accept gone"))?,
 			}
+			Ok(PipeStream::new(ours))
+		})
+	}
+}
+
+#[derive(Clone)]
+pub struct MemCarrier {
+	me: u32,
+	other: WeakRpc<TestConfig>,
+	relays: Arc<Mutex<Vec<AbortHandle>>>,
+	bytes: Arc<AtomicU64>,
+}
+impl MemCarrier {
+	pub fn pair(a: &Rpc<TestConfig>, b: &Rpc<TestConfig>) -> (Self, Self) {
+		let relays = Arc::new(Mutex::new(Vec::new()));
+		let bytes = Arc::new(AtomicU64::new(0));
+		let carrier = |me: &Rpc<TestConfig>, other: &Rpc<TestConfig>| Self {
+			me: me.me(),
+			other: other.clone().downgrade(),
+			relays: relays.clone(),
+			bytes: bytes.clone(),
+		};
+		(carrier(a, b), carrier(b, a))
+	}
+	pub fn kill(&self) {
+		for relay in self.relays.lock().unwrap().drain(..) {
+			relay.abort();
+		}
+	}
+	pub fn bytes(&self) -> u64 {
+		self.bytes.load(Ordering::Relaxed)
+	}
+}
+async fn relay(from: DuplexStream, to: DuplexStream, bytes: Arc<AtomicU64>) {
+	let (from_read, from_write) = tokio::io::split(from);
+	let (to_read, to_write) = tokio::io::split(to);
+	let pump = |mut r: tokio::io::ReadHalf<DuplexStream>,
+	            mut w: tokio::io::WriteHalf<DuplexStream>,
+	            bytes: Arc<AtomicU64>| async move {
+		let mut buf = vec![0u8; 16 << 10];
+		loop {
+			let n = match r.read(&mut buf).await {
+				Ok(0) | Err(_) => break,
+				Ok(n) => n,
+			};
+			bytes.fetch_add(n as u64, Ordering::Relaxed);
+			if w.write_all(&buf[..n]).await.is_err() {
+				break;
+			}
+		}
+		let _ = w.shutdown().await;
+	};
+	tokio::join!(
+		pump(from_read, to_write, bytes.clone()),
+		pump(to_read, from_write, bytes)
+	);
+}
+impl PipeCarrier<TestConfig> for MemCarrier {
+	fn open<'a>(&'a self, peer: &'a u32, _hint: &'a str) -> BoxFuture<'a, io::Result<PipeStream>> {
+		Box::pin(async move {
+			let other = self
+				.other
+				.clone()
+				.upgrade()
+				.ok_or_else(|| io::Error::other("peer rpc gone"))?;
+			assert_eq!(other.me(), *peer);
+			let (ours, relay_ours) = tokio::io::duplex(64 << 10);
+			let (relay_theirs, theirs) = tokio::io::duplex(64 << 10);
+			let task = tokio::spawn(relay(relay_ours, relay_theirs, self.bytes.clone()));
+			self.relays.lock().unwrap().push(task.abort_handle());
+			other.accept_pipe_carrier("mem", self.me, PipeStream::new(theirs));
 			Ok(PipeStream::new(ours))
 		})
 	}

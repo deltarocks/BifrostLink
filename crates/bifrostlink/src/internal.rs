@@ -2,7 +2,12 @@ use crate::generated::bifrostlink::internal::{
 	add_forwarded, cancel_request, method, pipe_connected, pipe_failed, remove_forwarded,
 	resource_dropped, update_forwarded, SERVICE_ID,
 };
+use bytes::Bytes;
+
+use crate::generated::view;
 use crate::outbox::Lane;
+use crate::pipe;
+use crate::pipe::session::Frame;
 use crate::packet::{self, OutgoingMessage, RequestId};
 use crate::resource::ResourceId;
 use crate::route::Rtt;
@@ -119,11 +124,35 @@ pub(crate) fn pipe_failed<A: AddressT>(
 	message(me, owner, method::PIPE_FAILED, &value, pipe_failed::request::serialize)
 }
 
-pub(crate) fn forward_lane(service: u32, _method: u64) -> Lane {
-	if service != SERVICE_ID {
+pub(crate) fn pipe_frame<A: AddressT>(
+	me: &A,
+	peer: &A,
+	id: ResourceId,
+	from_offerer: bool,
+	frame: &Frame,
+) -> OutgoingMessage<A> {
+	let value = view::bifrostlink::internal::pipe_frame::Request {
+		id: id.0,
+		from_offerer,
+		frame: pipe::frame::to_view(frame),
+	};
+	message(
+		me,
+		peer,
+		method::PIPE_FRAME,
+		&value,
+		view::bifrostlink::internal::pipe_frame::request::serialize,
+	)
+}
+
+pub(crate) fn forward_lane(service: u32, method: u64, body: &[u8]) -> Lane {
+	if service != SERVICE_ID || method != method::PIPE_FRAME {
 		return Lane::Control;
 	}
-	Lane::Control
+	match decode_body(body, view::bifrostlink::internal::pipe_frame::request::deserialize) {
+		Ok(request) if pipe::frame::is_bulk(&request.frame) => Lane::Bulk,
+		_ => Lane::Control,
+	}
 }
 
 pub(crate) enum Incoming<A> {
@@ -134,6 +163,11 @@ pub(crate) enum Incoming<A> {
 	ResourceDropped { id: ResourceId },
 	PipeConnected { id: ResourceId, provider: String },
 	PipeFailed { id: ResourceId, error: String },
+	PipeFrame {
+		id: ResourceId,
+		from_offerer: bool,
+		frame: Frame,
+	},
 }
 
 fn rtt(value: u64) -> Rtt {
@@ -144,7 +178,7 @@ fn path<A: AddressT>(path: &[Vec<u8>]) -> pds::Result<Vec<A>> {
 	path.iter().map(|a| decode_address(a)).collect()
 }
 
-pub(crate) fn decode<A: AddressT>(method: u64, body: &[u8]) -> pds::Result<Incoming<A>> {
+pub(crate) fn decode<A: AddressT>(method: u64, body: &Bytes) -> pds::Result<Incoming<A>> {
 	Ok(match method {
 		method::ADD_FORWARDED => {
 			let r = decode_body(body, add_forwarded::request::deserialize)?;
@@ -192,6 +226,14 @@ pub(crate) fn decode<A: AddressT>(method: u64, body: &[u8]) -> pds::Result<Incom
 			Incoming::PipeFailed {
 				id: ResourceId(r.id),
 				error: r.error,
+			}
+		}
+		method::PIPE_FRAME => {
+			let r = decode_body(body, view::bifrostlink::internal::pipe_frame::request::deserialize)?;
+			Incoming::PipeFrame {
+				id: ResourceId(r.id),
+				from_offerer: r.from_offerer,
+				frame: pipe::frame::from_view(r.frame, body),
 			}
 		}
 		_ => return Err(pds::Error::InvalidValue),

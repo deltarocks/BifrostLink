@@ -12,8 +12,11 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::resource::ResourceId;
 use crate::Config;
 
-#[cfg_attr(not(test), allow(dead_code))]
-mod session;
+pub(crate) mod driver;
+pub(crate) mod frame;
+pub(crate) mod session;
+
+pub(crate) const SESSION: &str = "session";
 
 trait Io: AsyncRead + AsyncWrite + Send {}
 impl<T: AsyncRead + AsyncWrite + Send> Io for T {}
@@ -96,6 +99,14 @@ pub trait PipeProvider<C: Config>: Send + Sync + 'static {
 	}
 }
 
+pub trait PipeCarrier<C: Config>: Send + Sync + 'static {
+	fn open<'a>(
+		&'a self,
+		peer: &'a C::Address,
+		hint: &'a str,
+	) -> BoxFuture<'a, io::Result<PipeStream>>;
+}
+
 pub(crate) enum Outcome {
 	Connected(String),
 	Failed(String),
@@ -105,6 +116,7 @@ pub(crate) enum Outcome {
 pub(crate) trait PipeHost: Send + Sync {
 	fn connect<'a>(
 		&'a self,
+		id: ResourceId,
 		provider: &'a str,
 		ticket: &'a [u8],
 		hint: &'a str,
@@ -174,7 +186,7 @@ impl Pipe {
 		};
 		let mut errors = Vec::new();
 		for Candidate { provider, ticket } in candidates.iter() {
-			let Some(connecting) = host.connect(provider, ticket, hint) else {
+			let Some(connecting) = host.connect(*id, provider, ticket, hint) else {
 				errors.push(format!("{provider}: not available here"));
 				continue;
 			};
@@ -446,7 +458,9 @@ mod tests {
 	use super::{Pipe, PipeStream};
 	use crate::testing::generated::test::piper;
 	use crate::testing::generated::test::Stdio;
-	use crate::testing::{link, linked, FailingProvider, MemProvider, TestConfig, TestError};
+	use crate::testing::{
+		link, linked, FailingProvider, MemCarrier, MemProvider, TestConfig, TestError,
+	};
 	use crate::{Rpc, WeakRpc};
 
 	const WAIT: Duration = Duration::from_secs(5);
@@ -501,6 +515,61 @@ mod tests {
 			});
 			Ok(pipe)
 		}
+		async fn drain(&self, _from: u32, io: Pipe) -> Result<u64, TestError> {
+			let mut stream = io.connect().await.map_err(failure)?;
+			let mut got = Vec::new();
+			stream.read_to_end(&mut got).await.map_err(failure)?;
+			Ok(got.len() as u64)
+		}
+		async fn send(&self, _from: u32, io: Pipe, len: u64) -> Result<u64, TestError> {
+			let mut stream = io.connect().await.map_err(failure)?;
+			tokio::spawn(async move {
+				let _ = stream.write_all(&pattern(len as usize)).await;
+				let _ = stream.shutdown().await;
+			});
+			Ok(len)
+		}
+	}
+
+	fn pattern(len: usize) -> Vec<u8> {
+		(0..len).map(|i| (i * 131 + i / 7) as u8).collect()
+	}
+
+	async fn echo_transfer(
+		a: &Rpc<TestConfig>,
+		to: u32,
+		len: usize,
+		mut progress: impl FnMut(usize),
+	) -> std::io::Result<Vec<u8>> {
+		let (pipe, accept) = a.remote(to).pipe("transfer").await?;
+		client(a, to)
+			.echo(pipe)
+			.await
+			.map_err(|e| std::io::Error::other(e.0))?;
+		let stream = timeout(WAIT, accept.accept()).await.expect("accepted")?;
+		let (mut reader, mut writer) = tokio::io::split(stream);
+		let data = pattern(len);
+		let writing = tokio::spawn(async move {
+			for chunk in data.chunks(32 << 10) {
+				writer.write_all(chunk).await?;
+			}
+			writer.shutdown().await?;
+			Ok::<_, std::io::Error>(writer)
+		});
+		let mut got = Vec::with_capacity(len);
+		let mut buf = vec![0u8; 64 << 10];
+		loop {
+			let n = timeout(Duration::from_secs(20), reader.read(&mut buf))
+				.await
+				.map_err(|_| std::io::Error::other("transfer stalled"))??;
+			if n == 0 {
+				break;
+			}
+			got.extend_from_slice(&buf[..n]);
+			progress(got.len());
+		}
+		let _writer = writing.await.expect("writer task")?;
+		Ok(got)
 	}
 
 	fn serve(rpc: &Rpc<TestConfig>) -> Arc<Piper> {
@@ -562,36 +631,32 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn failed_connect_reaches_the_offerer() {
+	async fn failed_provider_falls_back_to_the_session() {
 		let (a, b) = linked();
 		a.add_pipe_provider("mem", 0, MemProvider::default());
 		b.add_pipe_provider("mem", 0, FailingProvider);
 		serve(&b);
 		let (pipe, accept) = a.remote(2).pipe("failing").await.expect("offered");
-		let e = client(&a, 2).echo(pipe).await.expect_err("echo fails");
-		assert!(e.0.contains("refused by the test provider"), "{e}");
-		let e = timeout(WAIT, accept.accept())
+		assert_eq!(client(&a, 2).echo(pipe).await.expect("echo"), 1);
+		let mut stream = timeout(WAIT, accept.accept())
 			.await
-			.expect("settled")
-			.expect_err("failed");
-		assert!(
-			e.to_string().contains("refused by the test provider"),
-			"{e}"
-		);
+			.expect("accepted")
+			.expect("stream");
+		assert_eq!(round_trip(&mut stream, b"fallback").await, b"fallback");
 	}
 
 	#[tokio::test]
-	async fn unknown_provider_is_skipped() {
+	async fn unknown_provider_falls_back_to_the_session() {
 		let (a, b) = linked();
 		a.add_pipe_provider("mem", 0, MemProvider::default());
 		serve(&b);
 		let (pipe, accept) = a.remote(2).pipe("unknown").await.expect("offered");
-		client(&a, 2).echo(pipe).await.expect_err("echo fails");
-		let e = timeout(WAIT, accept.accept())
+		assert_eq!(client(&a, 2).echo(pipe).await.expect("echo"), 1);
+		let mut stream = timeout(WAIT, accept.accept())
 			.await
-			.expect("settled")
-			.expect_err("failed");
-		assert!(e.to_string().contains("mem: not available here"), "{e}");
+			.expect("accepted")
+			.expect("stream");
+		assert_eq!(round_trip(&mut stream, b"skipped").await, b"skipped");
 	}
 
 	#[tokio::test]
@@ -705,10 +770,17 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn no_provider_no_pipe() {
-		let (a, _b) = linked();
-		let e = a.remote(2).pipe("nothing").await.expect_err("no provider");
-		assert!(e.to_string().contains("no pipe provider"), "{e}");
+	async fn session_needs_no_provider() {
+		let (a, b) = linked();
+		serve(&b);
+		let (pipe, accept) = a.remote(2).pipe("session").await.expect("offered");
+		assert_eq!(format!("{pipe:?}").matches("session").count(), 2);
+		assert_eq!(client(&a, 2).echo(pipe).await.expect("echo"), 1);
+		let mut stream = timeout(WAIT, accept.accept())
+			.await
+			.expect("accepted")
+			.expect("stream");
+		assert_eq!(round_trip(&mut stream, b"inband").await, b"inband");
 	}
 
 	#[tokio::test]
@@ -717,5 +789,225 @@ mod tests {
 		let (a, _b) = linked();
 		a.add_pipe_provider("mem", 0, MemProvider::default());
 		a.add_pipe_provider("mem", 1, MemProvider::default());
+	}
+
+	#[tokio::test]
+	async fn session_over_two_hops() {
+		let a = Rpc::<TestConfig>::new(1);
+		let b = Rpc::<TestConfig>::new(2);
+		let c = Rpc::<TestConfig>::new(3);
+		link(&a, &b);
+		link(&b, &c);
+		serve(&c);
+		sleep(Duration::from_millis(100)).await;
+		let got = echo_transfer(&a, 3, 1 << 20, |_| {})
+			.await
+			.expect("transfer");
+		assert!(got == pattern(1 << 20));
+	}
+
+	#[tokio::test]
+	async fn large_session_transfer_keeps_rpc_answering() {
+		let (a, b) = linked();
+		serve(&b);
+		crate::testing::answering(&b);
+		let pinger = crate::testing::pinger(&a, 2);
+		let mut pinged = false;
+		let got = echo_transfer(&a, 2, 8 << 20, |n| {
+			if !pinged && n > 2 << 20 {
+				pinged = true;
+				let pinger = pinger.clone();
+				tokio::spawn(async move { pinger.ping(1).await });
+			}
+		})
+		.await
+		.expect("transfer");
+		assert!(got == pattern(8 << 20));
+		assert_eq!(
+			timeout(WAIT, pinger.ping(41))
+				.await
+				.expect("ping")
+				.expect("pong"),
+			42
+		);
+	}
+
+	#[tokio::test]
+	async fn dropped_accept_resets_the_connector() {
+		let (a, b) = linked();
+		serve(&b);
+		let (pipe, accept) = a.remote(2).pipe("abandoned").await.expect("offered");
+		drop(accept);
+		let e = timeout(WAIT, client(&a, 2).drain(pipe))
+			.await
+			.expect("settled")
+			.expect_err("reset");
+		assert!(
+			e.0.contains("no such pipe") || e.0.contains("abandoned"),
+			"{e}"
+		);
+	}
+
+	#[tokio::test]
+	async fn one_way_session_cleans_up() {
+		let (a, b) = linked();
+		serve(&b);
+		let (pipe, accept) = a.remote(2).pipe("one way").await.expect("offered");
+		assert_eq!(
+			client(&a, 2).send(pipe, 300 << 10).await.expect("send"),
+			300 << 10
+		);
+		let mut stream = timeout(WAIT, accept.accept())
+			.await
+			.expect("accepted")
+			.expect("stream");
+		let mut got = Vec::new();
+		timeout(WAIT, stream.read_to_end(&mut got))
+			.await
+			.expect("eof")
+			.expect("read");
+		assert!(got == pattern(300 << 10));
+		drop(stream);
+		sleep(Duration::from_secs(3)).await;
+		for rpc in [&a, &b] {
+			assert!(rpc.inner.read().unwrap().sessions_empty());
+		}
+	}
+
+	#[tokio::test]
+	async fn session_moves_between_carriers() {
+		let (a, b) = linked();
+		let (mem_a, mem_b) = MemCarrier::pair(&a, &b);
+		a.add_pipe_carrier("mem", 10, mem_a.clone());
+		b.add_pipe_carrier("mem", 10, mem_b);
+		serve(&b);
+		let len = 6 << 20;
+		let mut stage = 0;
+		let got = echo_transfer(&a, 2, len, |n| {
+			let wanted = n * 5 / len;
+			while stage < wanted {
+				stage += 1;
+				let available = stage % 2 == 1;
+				a.set_pipe_carrier_available("mem", &2, available);
+				b.set_pipe_carrier_available("mem", &1, available);
+			}
+		})
+		.await
+		.expect("transfer");
+		assert!(got == pattern(len));
+		assert!(mem_a.bytes() > 0, "the carrier was never used");
+	}
+
+	#[tokio::test]
+	async fn session_survives_a_killed_carrier() {
+		let (a, b) = linked();
+		let (mem_a, mem_b) = MemCarrier::pair(&a, &b);
+		a.add_pipe_carrier("mem", 10, mem_a.clone());
+		b.add_pipe_carrier("mem", 10, mem_b);
+		a.set_pipe_carrier_available("mem", &2, true);
+		serve(&b);
+		let len = 4 << 20;
+		let mut killed = false;
+		let got = echo_transfer(&a, 2, len, |n| {
+			if !killed && n > len / 3 {
+				killed = true;
+				mem_a.kill();
+			}
+		})
+		.await
+		.expect("transfer");
+		assert!(got == pattern(len));
+		assert!(killed && mem_a.bytes() > 0);
+	}
+
+	fn short_grace(rpc: &Rpc<TestConfig>) {
+		rpc.set_session_config(super::session::SessionConfig {
+			max_frame: 16 << 10,
+			grace: Duration::from_secs(1),
+			rto: Duration::from_millis(200),
+			..super::session::SessionConfig::default()
+		});
+	}
+
+	#[tokio::test]
+	async fn session_survives_a_short_outage() {
+		let (a, b) = linked();
+		short_grace(&a);
+		short_grace(&b);
+		serve(&b);
+		let len = 4 << 20;
+		let mut cut = false;
+		let got = echo_transfer(&a, 2, len, |n| {
+			if !cut && n > len / 3 {
+				cut = true;
+				a.remove_direct(2);
+				b.remove_direct(1);
+				let (a, b) = (a.clone(), b.clone());
+				tokio::spawn(async move {
+					sleep(Duration::from_millis(300)).await;
+					link(&a, &b);
+				});
+			}
+		})
+		.await
+		.expect("transfer");
+		assert!(cut && got == pattern(len));
+	}
+
+	#[tokio::test]
+	async fn session_fails_after_grace() {
+		let (a, b) = linked();
+		short_grace(&a);
+		short_grace(&b);
+		serve(&b);
+		let len = 4 << 20;
+		let mut cut = false;
+		let e = echo_transfer(&a, 2, len, |n| {
+			if !cut && n > len / 3 {
+				cut = true;
+				a.remove_direct(2);
+				b.remove_direct(1);
+			}
+		})
+		.await
+		.expect_err("grace expires");
+		assert!(e.to_string().contains("no transport"), "{e}");
+	}
+
+	#[tokio::test]
+	async fn probes_on_a_slow_link_resend_nothing() {
+		let a = Rpc::<TestConfig>::new(1);
+		let b = Rpc::<TestConfig>::new(2);
+		let (pa, pb) = crate::testing::connect_throttled(Duration::from_millis(150));
+		a.add_direct(2, pa, crate::Rtt(0));
+		b.add_direct(1, pb, crate::Rtt(0));
+		for rpc in [&a, &b] {
+			rpc.set_session_config(super::session::SessionConfig {
+				max_frame: 16 << 10,
+				rto: Duration::from_millis(50),
+				..super::session::SessionConfig::default()
+			});
+		}
+		serve(&b);
+		sleep(Duration::from_millis(500)).await;
+		let (pipe, accept) = a.remote(2).pipe("slow").await.expect("offered");
+		let drained = tokio::spawn({
+			let client = client(&a, 2);
+			async move { client.drain(pipe).await }
+		});
+		let mut stream = timeout(WAIT, accept.accept())
+			.await
+			.expect("accepted")
+			.expect("stream");
+		stream.write_all(&pattern(192 << 10)).await.expect("write");
+		stream.shutdown().await.expect("shutdown");
+		let len = timeout(Duration::from_secs(30), drained)
+			.await
+			.expect("drained")
+			.expect("joined")
+			.expect("drain");
+		assert_eq!(len, 192 << 10);
+		let resent = a.inner.read().unwrap().sessions_retransmitted();
+		assert_eq!(resent, 0, "a slow lossless link resent {resent} bytes");
 	}
 }

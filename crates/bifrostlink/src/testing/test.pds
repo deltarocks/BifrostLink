@@ -131,5 +131,14 @@ namespace(test) {
 		} => varint;
 
 		request(offer, id: 5) {} => pipe;
+
+		request(drain, id: 6) {
+			field(io) => pipe;
+		} => varint;
+
+		request(send, id: 7) {
+			field(io) => pipe;
+			field(len) => varint;
+		} => varint;
 	};
 };
