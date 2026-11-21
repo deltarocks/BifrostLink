@@ -1010,4 +1010,47 @@ mod tests {
 		let resent = a.inner.read().unwrap().sessions_retransmitted();
 		assert_eq!(resent, 0, "a slow lossless link resent {resent} bytes");
 	}
+
+	#[tokio::test]
+	async fn shell_is_not_stuck_behind_a_bulk_pipe() {
+		let a = Rpc::<TestConfig>::new(1);
+		let b = Rpc::<TestConfig>::new(2);
+		let (pa, pb) = crate::testing::connect_throttled(Duration::from_millis(20));
+		a.add_direct(2, pa, crate::Rtt(0));
+		b.add_direct(1, pb, crate::Rtt(0));
+		serve(&b);
+		sleep(Duration::from_millis(300)).await;
+
+		let (bulk_pipe, bulk_accept) = a.remote(2).pipe("bulk").await.expect("offered");
+		tokio::spawn({
+			let client = client(&a, 2);
+			async move { client.drain(bulk_pipe).await }
+		});
+		let mut bulk = timeout(WAIT, bulk_accept.accept()).await.expect("accepted").expect("stream");
+		tokio::spawn(async move {
+			let _ = bulk.write_all(&pattern(8 << 20)).await;
+		});
+		sleep(Duration::from_millis(500)).await;
+
+		let (shell_pipe, shell_accept) = a.remote(2).pipe("shell").await.expect("offered");
+		client(&a, 2).echo(shell_pipe).await.expect("echo");
+		let mut shell = timeout(WAIT, shell_accept.accept())
+			.await
+			.expect("accepted")
+			.expect("stream");
+		let mut byte = [0u8];
+		for _ in 0..3 {
+			let started = std::time::Instant::now();
+			shell.write_all(b"x").await.expect("write");
+			timeout(WAIT, shell.read_exact(&mut byte))
+				.await
+				.expect("echoed")
+				.expect("read");
+			assert!(
+				started.elapsed() < Duration::from_millis(150),
+				"a keystroke took {:?} behind the bulk pipe",
+				started.elapsed()
+			);
+		}
+	}
 }

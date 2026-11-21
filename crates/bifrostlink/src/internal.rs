@@ -5,7 +5,7 @@ use crate::generated::bifrostlink::internal::{
 use bytes::Bytes;
 
 use crate::generated::view;
-use crate::outbox::Lane;
+use crate::outbox::{flow_of, Flow, Lane};
 use crate::pipe;
 use crate::pipe::session::Frame;
 use crate::packet::{self, OutgoingMessage, RequestId};
@@ -160,12 +160,27 @@ pub(crate) fn is_datagram(service: u32, method: u64) -> bool {
 	service == SERVICE_ID && method == method::DATAGRAM
 }
 
-pub(crate) fn forward_lane(service: u32, method: u64, body: &[u8]) -> Lane {
+pub(crate) fn datagram_flow(sender: &[u8], receiver: &[u8]) -> Flow {
+	flow_of((sender, receiver, method::DATAGRAM))
+}
+
+pub(crate) fn forward_lane(
+	service: u32,
+	method: u64,
+	sender: &[u8],
+	receiver: &[u8],
+	body: &[u8],
+) -> Lane {
 	if service != SERVICE_ID || method != method::PIPE_FRAME {
 		return Lane::Control;
 	}
 	match decode_body(body, view::bifrostlink::internal::pipe_frame::request::deserialize) {
-		Ok(request) if pipe::frame::is_bulk(&request.frame) => Lane::Bulk,
+		Ok(request) if pipe::frame::is_bulk(&request.frame) => Lane::Bulk(flow_of((
+			sender,
+			receiver,
+			request.id,
+			request.from_offerer,
+		))),
 		_ => Lane::Control,
 	}
 }

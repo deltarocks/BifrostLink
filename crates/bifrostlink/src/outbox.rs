@@ -1,15 +1,26 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
 use bytes::Bytes;
 use tokio::sync::Notify;
 
-pub(crate) const BULK_HIGH: usize = 256 << 10;
+pub(crate) type Flow = u64;
+
+pub(crate) const FLOW_HIGH: usize = 64 << 10;
+pub(crate) const BULK_HIGH: usize = 1 << 20;
+
+pub(crate) fn flow_of(value: impl Hash) -> Flow {
+	let mut hasher = DefaultHasher::new();
+	value.hash(&mut hasher);
+	hasher.finish()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lane {
 	Control,
-	Bulk,
+	Bulk(Flow),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -19,12 +30,49 @@ pub(crate) enum BulkPush {
 	Closed,
 }
 
+struct FlowQueue {
+	flow: Flow,
+	queue: VecDeque<Bytes>,
+	bytes: usize,
+}
+
 #[derive(Default)]
 struct State {
 	control: VecDeque<Bytes>,
-	bulk: VecDeque<Bytes>,
+	flows: VecDeque<FlowQueue>,
 	bulk_bytes: usize,
 	closed: bool,
+}
+
+impl State {
+	fn flow_bytes(&self, flow: Flow) -> usize {
+		self.flows
+			.iter()
+			.find(|f| f.flow == flow)
+			.map_or(0, |f| f.bytes)
+	}
+
+	fn push_bulk(&mut self, flow: Flow, message: Bytes) {
+		self.bulk_bytes += message.len();
+		let index = match self.flows.iter().position(|f| f.flow == flow) {
+			Some(index) => index,
+			None => {
+				self.flows.push_back(FlowQueue {
+					flow,
+					queue: VecDeque::new(),
+					bytes: 0,
+				});
+				self.flows.len() - 1
+			}
+		};
+		let queue = &mut self.flows[index];
+		queue.bytes += message.len();
+		queue.queue.push_back(message);
+	}
+
+	fn writable(&self, flow: Flow) -> bool {
+		!self.closed && self.bulk_bytes < BULK_HIGH && self.flow_bytes(flow) < FLOW_HIGH
+	}
 }
 
 #[derive(Default)]
@@ -49,40 +97,37 @@ impl Outbox {
 			}
 			match lane {
 				Lane::Control => state.control.push_back(message),
-				Lane::Bulk => {
-					state.bulk_bytes += message.len();
-					state.bulk.push_back(message);
-				}
+				Lane::Bulk(flow) => state.push_bulk(flow, message),
 			}
 		}
 		self.ready.notify_one();
 		Ok(())
 	}
 
-	pub(crate) fn try_push_bulk(&self, message: Bytes) -> BulkPush {
+	pub(crate) fn try_push_bulk(&self, flow: Flow, message: Bytes) -> BulkPush {
 		{
 			let mut state = self.state.lock().expect("not poisoned");
 			if state.closed {
 				return BulkPush::Closed;
 			}
-			if state.bulk_bytes >= BULK_HIGH {
+			if !state.writable(flow) {
 				return BulkPush::Full;
 			}
-			state.bulk_bytes += message.len();
-			state.bulk.push_back(message);
+			state.push_bulk(flow, message);
 		}
 		self.ready.notify_one();
 		BulkPush::Pushed
 	}
 
-	pub(crate) fn bulk_writable(&self) -> bool {
-		let state = self.state.lock().expect("not poisoned");
-		!state.closed && state.bulk_bytes < BULK_HIGH
+	pub(crate) fn bulk_writable(&self, flow: Flow) -> bool {
+		self.state.lock().expect("not poisoned").writable(flow)
 	}
 
-	pub(crate) async fn budget_freed(&self) {
+	pub(crate) async fn budget_freed(&self, flow: Flow) {
 		let freed = self.budget.notified();
-		if self.bulk_writable() || self.is_closed() {
+		tokio::pin!(freed);
+		freed.as_mut().enable();
+		if self.bulk_writable(flow) || self.is_closed() {
 			return;
 		}
 		freed.await
@@ -102,7 +147,7 @@ impl Outbox {
 			let mut state = self.state.lock().expect("not poisoned");
 			state.closed = true;
 			state.control.clear();
-			state.bulk.clear();
+			state.flows.clear();
 			state.bulk_bytes = 0;
 		}
 		self.ready.notify_one();
@@ -114,11 +159,17 @@ impl Outbox {
 		if let Some(message) = state.control.pop_front() {
 			return Some(Some(message));
 		}
-		if let Some(message) = state.bulk.pop_front() {
-			let was_full = state.bulk_bytes >= BULK_HIGH;
+		if let Some(mut flow) = state.flows.pop_front() {
+			let message = flow.queue.pop_front().expect("queued flows hold data");
+			let freed = flow.bytes >= FLOW_HIGH || state.bulk_bytes >= BULK_HIGH;
+			flow.bytes -= message.len();
 			state.bulk_bytes -= message.len();
-			if was_full && state.bulk_bytes < BULK_HIGH {
-				drop(state);
+			let freed = freed && flow.bytes < FLOW_HIGH && state.bulk_bytes < BULK_HIGH;
+			if !flow.queue.is_empty() {
+				state.flows.push_back(flow);
+			}
+			drop(state);
+			if freed {
 				self.budget.notify_waiters();
 			}
 			return Some(Some(message));
@@ -145,43 +196,44 @@ mod tests {
 	use bytes::Bytes;
 	use tokio::time::timeout;
 
-	use super::{BulkPush, Lane, Outbox, BULK_HIGH};
+	use super::{BulkPush, Lane, Outbox, FLOW_HIGH};
 
 	fn msg(tag: &str) -> Bytes {
 		Bytes::copy_from_slice(tag.as_bytes())
 	}
 
 	#[tokio::test]
-	async fn control_goes_first_and_lanes_keep_order() {
+	async fn control_goes_first_and_flows_take_turns() {
 		let outbox = Outbox::default();
-		for tag in ["x", "y"] {
-			outbox.push(msg(tag), Lane::Bulk).unwrap();
+		for tag in ["x1", "x2", "x3"] {
+			outbox.push(msg(tag), Lane::Bulk(1)).unwrap();
 		}
-		for tag in ["a", "b"] {
-			outbox.push(msg(tag), Lane::Control).unwrap();
+		for tag in ["y1", "y2"] {
+			outbox.push(msg(tag), Lane::Bulk(2)).unwrap();
 		}
-		outbox.push(msg("z"), Lane::Bulk).unwrap();
-		outbox.push(msg("c"), Lane::Control).unwrap();
+		outbox.push(msg("a"), Lane::Control).unwrap();
+		outbox.push(msg("b"), Lane::Control).unwrap();
 		let mut got = Vec::new();
-		for _ in 0..6 {
+		for _ in 0..7 {
 			got.push(outbox.next().await.unwrap());
 		}
-		assert_eq!(got, ["a", "b", "c", "x", "y", "z"].map(msg));
+		assert_eq!(got, ["a", "b", "x1", "y1", "x2", "y2", "x3"].map(msg));
 	}
 
 	#[tokio::test]
-	async fn bulk_budget_fills_and_frees() {
+	async fn each_flow_has_its_own_budget() {
 		let outbox = Arc::new(Outbox::default());
-		let chunk = Bytes::from(vec![0u8; 64 << 10]);
+		let chunk = Bytes::from(vec![0u8; 16 << 10]);
 		let mut pushed = 0;
-		while outbox.try_push_bulk(chunk.clone()) == BulkPush::Pushed {
+		while outbox.try_push_bulk(1, chunk.clone()) == BulkPush::Pushed {
 			pushed += 1;
 		}
-		assert_eq!(pushed, BULK_HIGH / chunk.len());
-		assert!(!outbox.bulk_writable());
+		assert_eq!(pushed, FLOW_HIGH / chunk.len());
+		assert!(!outbox.bulk_writable(1));
+		assert!(outbox.bulk_writable(2), "another flow still has room");
 		let waiter = tokio::spawn({
 			let outbox = outbox.clone();
-			async move { outbox.budget_freed().await }
+			async move { outbox.budget_freed(1).await }
 		});
 		tokio::task::yield_now().await;
 		assert!(!waiter.is_finished());
@@ -190,9 +242,7 @@ mod tests {
 			.await
 			.expect("budget freed")
 			.unwrap();
-		assert!(outbox.bulk_writable());
-		outbox.push(chunk.clone(), Lane::Bulk).unwrap();
-		assert!(!outbox.bulk_writable());
+		assert!(outbox.bulk_writable(1));
 	}
 
 	#[tokio::test]
@@ -202,6 +252,6 @@ mod tests {
 		outbox.close();
 		assert_eq!(outbox.next().await, None);
 		assert!(outbox.push(msg("b"), Lane::Control).is_err());
-		assert_eq!(outbox.try_push_bulk(msg("c")), BulkPush::Closed);
+		assert_eq!(outbox.try_push_bulk(1, msg("c")), BulkPush::Closed);
 	}
 }

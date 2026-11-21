@@ -863,10 +863,17 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 					return;
 				};
 				if internal::is_datagram(request.service, request.method) {
-					let _ = forwarder.outbox.try_push_bulk(message.clone());
+					let flow = internal::datagram_flow(request.sender, request.receiver);
+					let _ = forwarder.outbox.try_push_bulk(flow, message.clone());
 					return;
 				}
-				let lane = internal::forward_lane(request.service, request.method, request.body);
+				let lane = internal::forward_lane(
+					request.service,
+					request.method,
+					request.sender,
+					request.receiver,
+					request.body,
+				);
 				if forwarder.outbox.push(message.clone(), lane).is_err() {
 					warn!("failed to forward");
 				};
@@ -1139,7 +1146,8 @@ impl<C: Config> Remote<C> {
 			return false;
 		};
 		let message = internal::datagram(&me, &self.address, channel, payload).message;
-		outbox.try_push_bulk(message) == BulkPush::Pushed
+		let flow = internal::datagram_flow(&encode_address(&me), &encode_address(&self.address));
+		outbox.try_push_bulk(flow, message) == BulkPush::Pushed
 	}
 
 	pub async fn pipe(&self, hint: &str) -> io::Result<(Pipe, PipeAccept)> {
@@ -1833,7 +1841,7 @@ mod tests {
 			.clone();
 		let filler = packet::request(&1u32, &2u32, 0xdead_beef, 0, None, &[0; 1024]).message;
 		for _ in 0..200 {
-			outbox.push(filler.clone(), Lane::Bulk).expect("open");
+			outbox.push(filler.clone(), Lane::Bulk(0)).expect("open");
 		}
 		let started = std::time::Instant::now();
 		let answer = timeout(WAIT, client(&a, 2).ping(1)).await.expect("answered");
@@ -1890,7 +1898,7 @@ mod tests {
 			sent += 1;
 			assert!(sent < 1000, "the bulk budget never filled");
 		}
-		assert!(sent >= 16);
+		assert!(sent >= 4);
 	}
 
 	#[tokio::test]

@@ -258,17 +258,20 @@ pub fn connect_throttled(per_message: Duration) -> (Port, Port) {
 	let (a_out, mut a_out_rx) = unbounded_channel::<Bytes>();
 	let (b_out, mut b_out_rx) = unbounded_channel::<Bytes>();
 	let port_a = Port::new(move |mut rx, tx| async move {
-		loop {
-			tokio::select! {
-				msg = rx.recv() => match msg {
-					Some(m) => {
-						tokio::time::sleep(per_message).await;
-						let _ = a_out.send(m);
-					}
-					None => break,
-				},
-				msg = b_out_rx.recv() => match msg { Some(m) => { let _ = tx.send(m); }, None => break },
+		let up = async move {
+			while let Some(m) = rx.recv().await {
+				tokio::time::sleep(per_message).await;
+				let _ = a_out.send(m);
 			}
+		};
+		let down = async move {
+			while let Some(m) = b_out_rx.recv().await {
+				let _ = tx.send(m);
+			}
+		};
+		tokio::select! {
+			_ = up => {}
+			_ = down => {}
 		}
 	});
 	let port_b = Port::new(move |mut rx, tx| async move {

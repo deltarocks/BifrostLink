@@ -16,7 +16,7 @@ use super::session::{CarrierId, Frame, Read, Session, SessionConfig, Write};
 use super::{PipeCarrier, PipeStream};
 use crate::generated::{pipe_carrier_hello, PipeCarrierHello};
 use crate::internal;
-use crate::outbox::Lane;
+use crate::outbox::{flow_of, Lane};
 use crate::resource::ResourceId;
 use crate::rpc::RpcInner;
 use crate::{decode_body, pds, Config};
@@ -312,6 +312,7 @@ pub(crate) fn spawn<C: Config>(shared: Arc<Shared>, link: Link<C>) {
 }
 
 async fn drive<C: Config>(shared: Arc<Shared>, link: Link<C>) {
+	let flow = flow_of(&link.key);
 	let mut closed_at: Option<Instant> = None;
 	loop {
 		let notified = shared.wake.notified();
@@ -353,7 +354,7 @@ async fn drive<C: Config>(shared: Arc<Shared>, link: Link<C>) {
 				let outbox = &outbox;
 				let writable = |c: CarrierId| {
 					if c == INBAND {
-						outbox.as_ref().is_some_and(|o| o.bulk_writable())
+						outbox.as_ref().is_some_and(|o| o.bulk_writable(flow))
 					} else {
 						streams
 							.get(&c)
@@ -366,7 +367,7 @@ async fn drive<C: Config>(shared: Arc<Shared>, link: Link<C>) {
 				if carrier == INBAND {
 					let outbox = outbox.as_ref().expect("inband is writable");
 					let lane = match frame {
-						Frame::Data { .. } | Frame::Probe { .. } => Lane::Bulk,
+						Frame::Data { .. } | Frame::Probe { .. } => Lane::Bulk(flow),
 						_ => Lane::Control,
 					};
 					let message = internal::pipe_frame(
@@ -405,7 +406,7 @@ async fn drive<C: Config>(shared: Arc<Shared>, link: Link<C>) {
 			.into_iter()
 			.flatten()
 			.min();
-		let budget = outbox.filter(|o| !o.bulk_writable());
+		let budget = outbox.filter(|o| !o.bulk_writable(flow));
 		tokio::select! {
 			_ = notified => {}
 			_ = async {
@@ -416,7 +417,7 @@ async fn drive<C: Config>(shared: Arc<Shared>, link: Link<C>) {
 			} => {}
 			_ = async {
 				match &budget {
-					Some(outbox) => outbox.budget_freed().await,
+					Some(outbox) => outbox.budget_freed(flow).await,
 					None => std::future::pending().await,
 				}
 			} => {}
