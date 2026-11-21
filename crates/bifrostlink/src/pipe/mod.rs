@@ -12,6 +12,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::resource::ResourceId;
 use crate::Config;
 
+#[cfg_attr(not(test), allow(dead_code))]
+mod session;
+
 trait Io: AsyncRead + AsyncWrite + Send {}
 impl<T: AsyncRead + AsyncWrite + Send> Io for T {}
 
@@ -538,7 +541,10 @@ mod tests {
 		serve(&b);
 		let (pipe, accept) = a.remote(2).pipe("echo").await.expect("offered");
 		assert_eq!(client(&a, 2).echo(pipe).await.expect("echo"), 1);
-		let mut stream = timeout(WAIT, accept.accept()).await.expect("accepted").expect("stream");
+		let mut stream = timeout(WAIT, accept.accept())
+			.await
+			.expect("accepted")
+			.expect("stream");
 		assert_eq!(round_trip(&mut stream, b"hello").await, b"hello");
 	}
 
@@ -548,7 +554,10 @@ mod tests {
 		serve(&b);
 		let (pipe, accept) = a.remote(2).pipe("ignored").await.expect("offered");
 		client(&a, 2).ignore(pipe).await.expect("ignore");
-		let e = timeout(WAIT, accept.accept()).await.expect("settled").expect_err("dropped");
+		let e = timeout(WAIT, accept.accept())
+			.await
+			.expect("settled")
+			.expect_err("dropped");
 		assert!(e.to_string().contains("dropped without connecting"), "{e}");
 	}
 
@@ -561,8 +570,14 @@ mod tests {
 		let (pipe, accept) = a.remote(2).pipe("failing").await.expect("offered");
 		let e = client(&a, 2).echo(pipe).await.expect_err("echo fails");
 		assert!(e.0.contains("refused by the test provider"), "{e}");
-		let e = timeout(WAIT, accept.accept()).await.expect("settled").expect_err("failed");
-		assert!(e.to_string().contains("refused by the test provider"), "{e}");
+		let e = timeout(WAIT, accept.accept())
+			.await
+			.expect("settled")
+			.expect_err("failed");
+		assert!(
+			e.to_string().contains("refused by the test provider"),
+			"{e}"
+		);
 	}
 
 	#[tokio::test]
@@ -572,7 +587,10 @@ mod tests {
 		serve(&b);
 		let (pipe, accept) = a.remote(2).pipe("unknown").await.expect("offered");
 		client(&a, 2).echo(pipe).await.expect_err("echo fails");
-		let e = timeout(WAIT, accept.accept()).await.expect("settled").expect_err("failed");
+		let e = timeout(WAIT, accept.accept())
+			.await
+			.expect("settled")
+			.expect_err("failed");
 		assert!(e.to_string().contains("mem: not available here"), "{e}");
 	}
 
@@ -581,8 +599,14 @@ mod tests {
 		let (a, _b, _mem) = with_mem();
 		let (pipe, accept) = a.remote(2).pipe("unsent").await.expect("offered");
 		drop(pipe);
-		let e = timeout(WAIT, accept.accept()).await.expect("settled").expect_err("dropped");
-		assert!(e.to_string().contains("dropped before the peer connected"), "{e}");
+		let e = timeout(WAIT, accept.accept())
+			.await
+			.expect("settled")
+			.expect_err("dropped");
+		assert!(
+			e.to_string().contains("dropped before the peer connected"),
+			"{e}"
+		);
 	}
 
 	#[tokio::test]
@@ -593,7 +617,10 @@ mod tests {
 		client(&a, 2).hold(pipe).await.expect("hold");
 		a.remove_direct(2);
 		b.remove_direct(1);
-		let e = timeout(WAIT, accept.accept()).await.expect("settled").expect_err("unreachable");
+		let e = timeout(WAIT, accept.accept())
+			.await
+			.expect("settled")
+			.expect_err("unreachable");
 		assert!(e.to_string().contains("unreachable"), "{e}");
 	}
 
@@ -603,7 +630,10 @@ mod tests {
 		serve(&b);
 		let (pipe, accept) = a.remote(2).pipe("survivor").await.expect("offered");
 		client(&a, 2).echo(pipe).await.expect("echo");
-		let mut stream = timeout(WAIT, accept.accept()).await.expect("accepted").expect("stream");
+		let mut stream = timeout(WAIT, accept.accept())
+			.await
+			.expect("accepted")
+			.expect("stream");
 		a.remove_direct(2);
 		b.remove_direct(1);
 		sleep(Duration::from_millis(50)).await;
@@ -624,7 +654,10 @@ mod tests {
 		b.remove_direct(1);
 		sleep(Duration::from_millis(50)).await;
 		link(&a, &b);
-		let mut stream = timeout(WAIT, accept.accept()).await.expect("accepted").expect("stream");
+		let mut stream = timeout(WAIT, accept.accept())
+			.await
+			.expect("accepted")
+			.expect("stream");
 		assert_eq!(round_trip(&mut stream, b"late").await, b"late");
 	}
 
@@ -633,7 +666,10 @@ mod tests {
 		let (a, b, _mem) = with_mem();
 		serve(&b);
 		let pipe = client(&a, 2).offer().await.expect("offer");
-		let mut stream = timeout(WAIT, pipe.connect()).await.expect("connected").expect("stream");
+		let mut stream = timeout(WAIT, pipe.connect())
+			.await
+			.expect("connected")
+			.expect("stream");
 		assert_eq!(round_trip(&mut stream, b"back").await, b"back");
 	}
 
@@ -642,8 +678,14 @@ mod tests {
 		let (a, b, _mem) = with_mem();
 		serve(&b);
 		let (pipe, accept) = a.remote(2).pipe("stdin").await.expect("offered");
-		assert_eq!(client(&a, 2).spawn(Stdio::Pipe(pipe)).await.expect("spawn"), 1);
-		let mut stream = timeout(WAIT, accept.accept()).await.expect("accepted").expect("stream");
+		assert_eq!(
+			client(&a, 2).spawn(Stdio::Pipe(pipe)).await.expect("spawn"),
+			1
+		);
+		let mut stream = timeout(WAIT, accept.accept())
+			.await
+			.expect("accepted")
+			.expect("stream");
 		assert_eq!(round_trip(&mut stream, b"union").await, b"union");
 	}
 
