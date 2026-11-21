@@ -10,7 +10,7 @@ use crate::error::{ListenerForYourRequestHasBeenDeadError, ResponseError};
 use crate::event::RootEvent;
 use crate::generated::view::Header;
 use crate::internal::{self, Incoming};
-use crate::outbox::{Lane, Outbox};
+use crate::outbox::{BulkPush, Lane, Outbox};
 use crate::packet::{self, OutgoingMessage, RequestId};
 use crate::pipe::driver::{self, Link, Role, SessionKey, Shared, INBAND, INBAND_RANK};
 use crate::pipe::session::{Frame, SessionConfig};
@@ -105,10 +105,13 @@ pub(crate) struct RpcInner<C: Config> {
 	this: Weak<RwLock<RpcInner<C>>>,
 	sessions: HashMap<SessionKey<C::Address>, Arc<Shared>>,
 	pending_sessions: HashMap<ResourceId, PendingSession<C::Address>>,
+	datagram_handlers: HashMap<u64, DatagramHandler<C>>,
 	pipe_carriers: Vec<(&'static str, u8, Arc<dyn PipeCarrier<C>>)>,
 	carrier_available: HashMap<(&'static str, C::Address), bool>,
 	session_config: SessionConfig,
 }
+
+type DatagramHandler<C> = Arc<dyn Fn(<C as Config>::Address, Bytes) + Send + Sync>;
 
 struct PendingSession<Address> {
 	peer: Address,
@@ -589,6 +592,7 @@ impl<C: Config> RpcInner<C> {
 				self.received_pipe_frame(source, id, from_offerer, frame);
 				return;
 			}
+			Incoming::Datagram { .. } => return,
 			Incoming::PipeFailed { id, error } => {
 				self.received_pipe_outcome(source, id, Outcome::Failed(error));
 				return;
@@ -858,6 +862,10 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 					warn!("could not forward a message to {receiver:?}");
 					return;
 				};
+				if internal::is_datagram(request.service, request.method) {
+					let _ = forwarder.outbox.try_push_bulk(message.clone());
+					return;
+				}
 				let lane = internal::forward_lane(request.service, request.method, request.body);
 				if forwarder.outbox.push(message.clone(), lane).is_err() {
 					warn!("failed to forward");
@@ -871,6 +879,18 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 					return;
 				}
 				match internal::decode::<C::Address>(method, &message.slice_ref(request.body)) {
+					Ok(Incoming::Datagram { channel, payload }) => {
+						let handler = inner
+							.read()
+							.expect("read")
+							.datagram_handlers
+							.get(&channel)
+							.cloned();
+						match handler {
+							Some(handler) => handler(sender, payload),
+							None => debug!("datagram on unknown channel {channel} from {sender:?}"),
+						}
+					}
 					Ok(incoming) => inner
 						.write()
 						.expect("write")
@@ -1110,6 +1130,18 @@ impl<C: Config> Remote<C> {
 		Ok(())
 	}
 
+	pub fn datagram(&self, channel: u64, payload: &[u8]) -> bool {
+		let (me, outbox) = {
+			let inner = self.rpc.inner.read().expect("read");
+			(inner.me.clone(), inner.outbox_for(&self.address))
+		};
+		let Some(outbox) = outbox else {
+			return false;
+		};
+		let message = internal::datagram(&me, &self.address, channel, payload).message;
+		outbox.try_push_bulk(message) == BulkPush::Pushed
+	}
+
 	pub async fn pipe(&self, hint: &str) -> io::Result<(Pipe, PipeAccept)> {
 		let providers = self.rpc.inner.read().expect("read").pipe_providers.clone();
 		let mut chosen = None;
@@ -1272,6 +1304,7 @@ impl<C: Config> Rpc<C> {
 			this: Weak::new(),
 			sessions: Default::default(),
 			pending_sessions: Default::default(),
+			datagram_handlers: Default::default(),
 			pipe_carriers: Vec::new(),
 			carrier_available: Default::default(),
 			session_config: SessionConfig {
@@ -1346,6 +1379,15 @@ impl<C: Config> Rpc<C> {
 			.write()
 			.expect("write")
 			.add_pipe_provider(name, priority, Arc::new(provider));
+	}
+
+	pub fn on_datagram(&self, channel: u64, handler: impl Fn(C::Address, Bytes) + Send + Sync + 'static) {
+		let mut inner = self.inner.write().expect("write");
+		assert!(
+			!inner.datagram_handlers.contains_key(&channel),
+			"datagram channel {channel} already has a handler"
+		);
+		inner.datagram_handlers.insert(channel, Arc::new(handler));
 	}
 
 	pub fn add_pipe_carrier(&self, name: &'static str, rank: u8, carrier: impl PipeCarrier<C>) {
@@ -1806,6 +1848,49 @@ mod tests {
 			"bulk drained before the ping: {}",
 			outbox.bulk_bytes()
 		);
+	}
+
+	fn datagram_sink(rpc: &Rpc<TestConfig>, channel: u64) -> UnboundedReceiver<(u32, Bytes)> {
+		let (tx, rx) = unbounded_channel();
+		rpc.on_datagram(channel, move |from, payload| {
+			let _ = tx.send((from, payload));
+		});
+		rx
+	}
+
+	#[tokio::test]
+	async fn datagrams_arrive_directly_and_over_hops() {
+		let a = Rpc::<TestConfig>::new(1);
+		let b = Rpc::<TestConfig>::new(2);
+		let c = Rpc::<TestConfig>::new(3);
+		link(&a, &b);
+		link(&b, &c);
+		let mut at_b = datagram_sink(&b, 7);
+		let mut at_c = datagram_sink(&c, 7);
+		sleep(SETTLE).await;
+		assert!(a.remote(2).datagram(7, b"near"));
+		assert!(a.remote(3).datagram(7, b"far"));
+		let near = timeout(WAIT, at_b.recv()).await.expect("near").expect("open");
+		let far = timeout(WAIT, at_c.recv()).await.expect("far").expect("open");
+		assert_eq!(near, (1, Bytes::from_static(b"near")));
+		assert_eq!(far, (1, Bytes::from_static(b"far")));
+	}
+
+	#[tokio::test]
+	async fn datagrams_are_dropped_not_queued() {
+		let a = Rpc::<TestConfig>::new(1);
+		assert!(!a.remote(2).datagram(7, b"nowhere"), "no route");
+		let b = Rpc::<TestConfig>::new(2);
+		let (pa, pb) = connect_throttled(Duration::from_millis(50));
+		a.add_direct(2, pa, Rtt(0));
+		b.add_direct(1, pb, Rtt(0));
+		sleep(SETTLE).await;
+		let mut sent = 0;
+		while a.remote(2).datagram(7, &[0; 16 << 10]) {
+			sent += 1;
+			assert!(sent < 1000, "the bulk budget never filled");
+		}
+		assert!(sent >= 16);
 	}
 
 	#[tokio::test]

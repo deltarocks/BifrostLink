@@ -145,6 +145,21 @@ pub(crate) fn pipe_frame<A: AddressT>(
 	)
 }
 
+pub(crate) fn datagram<A: AddressT>(me: &A, to: &A, channel: u64, payload: &[u8]) -> OutgoingMessage<A> {
+	let value = view::bifrostlink::internal::datagram::Request { channel, payload };
+	message(
+		me,
+		to,
+		method::DATAGRAM,
+		&value,
+		view::bifrostlink::internal::datagram::request::serialize,
+	)
+}
+
+pub(crate) fn is_datagram(service: u32, method: u64) -> bool {
+	service == SERVICE_ID && method == method::DATAGRAM
+}
+
 pub(crate) fn forward_lane(service: u32, method: u64, body: &[u8]) -> Lane {
 	if service != SERVICE_ID || method != method::PIPE_FRAME {
 		return Lane::Control;
@@ -167,6 +182,10 @@ pub(crate) enum Incoming<A> {
 		id: ResourceId,
 		from_offerer: bool,
 		frame: Frame,
+	},
+	Datagram {
+		channel: u64,
+		payload: Bytes,
 	},
 }
 
@@ -234,6 +253,13 @@ pub(crate) fn decode<A: AddressT>(method: u64, body: &Bytes) -> pds::Result<Inco
 				id: ResourceId(r.id),
 				from_offerer: r.from_offerer,
 				frame: pipe::frame::from_view(r.frame, body),
+			}
+		}
+		method::DATAGRAM => {
+			let r = decode_body(body, view::bifrostlink::internal::datagram::request::deserialize)?;
+			Incoming::Datagram {
+				channel: r.channel,
+				payload: body.slice_ref(r.payload),
 			}
 		}
 		_ => return Err(pds::Error::InvalidValue),

@@ -214,5 +214,10 @@ namespace(bifrostlink) {
 			field(from_offerer) => bool;
 			field(frame) => PipeFrame;
 		};
+
+		notification(datagram, id: 8) {
+			field(channel) => varint;
+			field(payload) => restBuffer;
+		};
 	};
 };
