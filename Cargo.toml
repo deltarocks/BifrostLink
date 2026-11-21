@@ -15,19 +15,11 @@ categories = ["network-programming", "asynchronous"]
 
 [workspace.dependencies]
 bifrostlink = { version = "0.2.8", path = "crates/bifrostlink" }
-bifrostlink-macros = { version = "0.2.8", path = "crates/bifrostlink-macros" }
 bifrostlink-ports = { version = "0.2.8", path = "crates/bifrostlink-ports" }
 
-async-trait = "0.1.77"
-async_fn_traits = "0.1.1"
 bytes = "1.7.1"
-derivative = "2.2.0"
 futures = "0.3.28"
-proc-macro2 = "1.0.94"
-quote = "1.0.36"
-serde = "1.0.163"
-serde_json = "1.0.96"
-syn = "3"
+pds-bytes-runtime = "0.1"
 tokio = "1.39.2"
 tracing = "0.1.40"
 

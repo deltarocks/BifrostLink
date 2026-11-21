@@ -1,41 +1,69 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::marker::PhantomData;
 use std::sync::{Arc, RwLock, Weak};
 
-use crate::callback::notification::NotificationHandler;
-use crate::callback::request::RequestHandler;
 use crate::connection::{Connection, ConnectionMessage};
-use crate::error::{ErrorT, ListenerForYourRequestHasBeenDeadError, ResponseError};
+use crate::error::{ListenerForYourRequestHasBeenDeadError, ResponseError};
 use crate::event::RootEvent;
-use crate::internal_handlers::{
-	AddForwarded, CancelRequest, InternalNotification, RemoveForwarded, ResourceDropped,
-	UpdateForwarded,
-};
-use crate::packet::{OpaquePacketWrapper, OutgoingMessage, RequestId};
+use crate::generated::view::Header;
+use crate::internal::{self, Incoming};
+use crate::packet::{self, OutgoingMessage, RequestId};
 use crate::resource::{self, Cleanup, RegisterResources, ResourceId};
 // use crate::polling::notification::OpaquePollingNotification;
 // use crate::polling::request::OpaquePollingRequest;
 use crate::route::{RouteEvent, RouteSet, Rtt};
 use crate::util::AbortOnDrop;
-use crate::{
-	AddressT, Config, ConfigExt, IncomingNotification, IncomingRequest, Notification,
-	OutgoingNotification, OutgoingRequest, Port,
-};
-use async_fn_traits::AsyncFn2;
-use async_trait::async_trait;
+use crate::{decode_address, decode_body, pds, Config, Port};
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use futures::Future;
-use serde::Serialize;
 
-use serde::de::DeserializeOwned;
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::mpsc::UnboundedSender as Sender;
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
+
+type RequestFn<C> = Arc<
+	dyn Fn(
+			<C as Config>::Address,
+			Call<C>,
+		) -> BoxFuture<'static, Result<Encoded, <C as Config>::Error>>
+		+ Send
+		+ Sync,
+>;
+type NotificationFn<C> =
+	Arc<dyn Fn(<C as Config>::Address, Call<C>) -> BoxFuture<'static, ()> + Send + Sync>;
+
+enum Endpoint<C: Config> {
+	Request {
+		cancellable: bool,
+		handler: RequestFn<C>,
+	},
+	Notification {
+		blocking: bool,
+		handler: NotificationFn<C>,
+	},
+}
+impl<C: Config> Clone for Endpoint<C> {
+	fn clone(&self) -> Self {
+		match self {
+			Endpoint::Request {
+				cancellable,
+				handler,
+			} => Endpoint::Request {
+				cancellable: *cancellable,
+				handler: handler.clone(),
+			},
+			Endpoint::Notification { blocking, handler } => Endpoint::Notification {
+				blocking: *blocking,
+				handler: handler.clone(),
+			},
+		}
+	}
+}
 
 pub(crate) struct RpcInner<C: Config> {
 	me: C::Address,
@@ -44,13 +72,13 @@ pub(crate) struct RpcInner<C: Config> {
 	abort: AbortOnDrop,
 	tx: Sender<RootEvent<C::Address>>,
 	connections: Vec<Connection<C::Address>>,
-	request_handler: HashMap<u16, Arc<dyn RequestHandler<C>>>,
+	services: HashMap<u32, &'static str>,
+	endpoints: HashMap<(u32, u64), Endpoint<C>>,
 	// TODO: Should requester to be a second map key here?
 	running_requests: HashMap<(C::Address, RequestId), AbortHandle>,
 
 	// pub(crate) polling_request_handler:
 	// 	HashMap<&'static str, Sender<OpaquePollingRequest<C::Address>>>,
-	notification_handler: HashMap<u16, Arc<dyn NotificationHandler<C>>>,
 	// pub(crate) polling_notification_handler:
 	// 	HashMap<&'static str, Sender<OpaquePollingNotification<C>>>,
 	connect_tx: broadcast::Sender<C::Address>,
@@ -67,11 +95,59 @@ pub(crate) struct RpcInner<C: Config> {
 
 struct PendingResponse<C: Config> {
 	target: C::Address,
-	complete: oneshot::Sender<Result<C::EncodedData, C::Error>>,
+	complete: oneshot::Sender<Result<Bytes, C::Error>>,
 }
 
 const PARKED_LIMIT: usize = 4096;
 const MAX_REQUEST_ID: u64 = (1 << 53) - 1;
+
+pub struct Encoded {
+	body: Vec<u8>,
+	parked: Vec<(ResourceId, Cleanup)>,
+}
+
+fn encode<E: From<pds::Error>>(
+	serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+) -> Result<Encoded, E> {
+	let (body, parked) = resource::with_encode(|| {
+		let mut output = pds::Output::new();
+		serialize(&mut output).map(|()| output.into_inner())
+	});
+	match body {
+		Ok(body) => Ok(Encoded { body, parked }),
+		Err(e) => {
+			for (_, cleanup) in parked {
+				cleanup();
+			}
+			Err(e.into())
+		}
+	}
+}
+
+pub struct Call<C: Config> {
+	me: C::Address,
+	from: C::Address,
+	body: Bytes,
+	tx: Sender<RootEvent<C::Address>>,
+}
+impl<C: Config> Call<C> {
+	pub fn decode<T>(
+		&self,
+		deserialize: impl FnOnce(&mut pds::Input<'_>) -> pds::Result<T>,
+	) -> Result<T, C::Error> {
+		let make = resource::drop_notifier::<C>(self.me.clone(), self.from.clone(), self.tx.clone());
+		resource::with_decode(make, || decode_body(&self.body, deserialize)).map_err(|e| {
+			warn!("malformed message from {:?}: {e}", self.from);
+			e.into()
+		})
+	}
+	pub fn encode(
+		&self,
+		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+	) -> Result<Encoded, C::Error> {
+		encode(serialize)
+	}
+}
 
 pub struct CancelRequestGuard<C: Config> {
 	me: C::Address,
@@ -91,192 +167,33 @@ impl<C: Config> Drop for CancelRequestGuard<C> {
 			return;
 		};
 
-		let _ = self.tx.send(
-			C::encode_notification(
-				self.me.clone(),
-				self.to.clone(),
-				InternalNotification::<C::Address>::CancelRequest(CancelRequest {
-					rid: self.rid.clone(),
-				}),
-			)
-			.into(),
-		);
+		let _ = self
+			.tx
+			.send(internal::cancel_request(&self.me, &self.to, &self.rid).into());
 	}
 }
 
 impl<C: Config> RpcInner<C> {
-	fn register_request_handler<R, F>(
-		&mut self,
-		cancellable: bool,
-		handler: impl Fn(C::Address, R) -> F + Sync + Send + 'static,
-	) where
-		C::Error: Into<ResponseError> + ErrorT,
-		R: IncomingRequest + Sync + Send + 'static + DeserializeOwned,
-		R::Response: Serialize,
-		F: Future<Output = Result<R::Response, C::Error>> + Send + 'static,
-	{
-		struct CallbackRequestHandler<C: Config, R, H> {
-			me: C::Address,
-			tx: Sender<RootEvent<C::Address>>,
-			handler: Box<H>,
-			cancellable: bool,
-			_marker: PhantomData<fn(C, R)>,
-		}
-		#[async_trait]
-		impl<C, R, F, H> RequestHandler<C> for CallbackRequestHandler<C, R, H>
-		where
-			C: Config,
-			R: IncomingRequest + Send + Sync + 'static + DeserializeOwned,
-			R::Response: Serialize,
-			F: Future<Output = Result<R::Response, C::Error>> + Send + 'static,
-			H: Fn(C::Address, R) -> F + Send + Sync + 'static,
-			C::Address: AddressT + 'static,
-			C::Error: Send + Sync + 'static,
-		{
-			fn cancel_safe(&self) -> bool {
-				self.cancellable
+	fn register_service(&mut self, id: u32, name: &'static str) {
+		match self.services.entry(id) {
+			Entry::Occupied(e) if *e.get() == name => {}
+			Entry::Occupied(e) => {
+				panic!("services {} and {name} have the same id {id:#010x}", e.get())
 			}
-			async fn handle(
-				&self,
-				packet_source: C::Address,
-				request: C::EncodedData,
-				rid: &RequestId,
-				respond_to: C::Address,
-			) -> (OutgoingMessage<C::Address>, RegisterResources<C::Address>) {
-				let make = resource::drop_notifier::<C>(
-					self.me.clone(),
-					packet_source.clone(),
-					self.tx.clone(),
-				);
-				let request = match resource::with_decode(make, || C::decode_data(request)) {
-					Ok(v) => v,
-					Err(e) => {
-						return (
-							C::encode_error_response(
-								rid.to_owned(),
-								self.me.clone(),
-								respond_to.clone(),
-								format!("failed to parse request: {e}"),
-							),
-							RegisterResources {
-								holder: respond_to,
-								items: vec![],
-							},
-						);
-					}
-				};
-				match (self.handler)(packet_source, request).await {
-					Ok(response) => {
-						let (msg, parked) = resource::with_encode(|| {
-							C::encode_response(
-								rid.to_owned(),
-								self.me.clone(),
-								respond_to.clone(),
-								response,
-							)
-						});
-						return (
-							msg,
-							RegisterResources {
-								holder: respond_to,
-								items: parked,
-							},
-						);
-					}
-					Err(e) => {
-						return (
-							C::encode_error_response(
-								rid.to_owned(),
-								self.me.clone(),
-								respond_to.clone(),
-								e.into().0,
-							),
-							RegisterResources {
-								holder: respond_to,
-								items: vec![],
-							},
-						)
-					}
-				}
+			Entry::Vacant(e) => {
+				e.insert(name);
 			}
 		}
-		// self.request_handler
-		match self.request_handler.entry(R::name()) {
-			Entry::Occupied(_) => panic!("request handler is already defined"),
-			Entry::Vacant(v) => v.insert(Arc::new(CallbackRequestHandler {
-				handler: Box::new(handler),
-				me: self.me.clone(),
-				tx: self.tx.clone(),
-				cancellable,
-				_marker: PhantomData,
-			})),
-		};
 	}
-	fn register_notification_handler<
-		R: Notification + 'static + DeserializeOwned,
-		H: AsyncFn2<C::Address, R, Output = Result<(), C::Error>> + Sync + Send + 'static,
-	>(
-		&mut self,
-		handler: H,
-		blocking: bool,
-	) where
-		for<'a> H::OutputFuture: Send,
-	{
-		assert_ne!(R::name(), 0, "notification id 0 is reserved");
-		struct CallbackNotificationHandler<C: Config, R, H> {
-			blocking: bool,
-			me: C::Address,
-			tx: Sender<RootEvent<C::Address>>,
-			handler: Box<H>,
-			_marker: PhantomData<fn(R, C)>,
-		}
-		#[async_trait]
-		impl<
-				R,
-				H: AsyncFn2<C::Address, R, Output = Result<(), C::Error>> + Sync + Send + 'static,
-				C,
-			> NotificationHandler<C> for CallbackNotificationHandler<C, R, H>
-		where
-			C: Config,
-			R: Notification + 'static + DeserializeOwned,
-			for<'a> H::OutputFuture: Send,
-		{
-			fn blocking(&self) -> bool {
-				self.blocking
+	fn register_endpoint(&mut self, service: u32, method: u64, endpoint: Endpoint<C>) {
+		match self.endpoints.entry((service, method)) {
+			Entry::Occupied(_) => {
+				panic!("endpoint {service:#010x}/{method} is already registered")
 			}
-			async fn handle(&self, packet_source: C::Address, request: C::EncodedData) {
-				let make = resource::drop_notifier::<C>(
-					self.me.clone(),
-					packet_source.clone(),
-					self.tx.clone(),
-				);
-				let request = match resource::with_decode(make, || C::decode_data::<R>(request)) {
-					Ok(v) => v,
-					Err(e) => {
-						warn!("failed to parse notification: {e}");
-						return;
-					}
-				};
-				match (self.handler)(packet_source, request).await {
-					Ok(()) => {}
-					Err(err) => {
-						warn!("failed to handle notification: {err}");
-						return;
-					}
-				}
+			Entry::Vacant(e) => {
+				e.insert(endpoint);
 			}
 		}
-		// self.request_handler
-		match self.notification_handler.entry(R::name()) {
-			Entry::Occupied(_) => panic!("request handler is already defined"),
-			Entry::Vacant(v) => v.insert(Arc::new(CallbackNotificationHandler::<C, _, _> {
-				blocking,
-				me: self.me.clone(),
-				tx: self.tx.clone(),
-				handler: Box::new(handler),
-				_marker: PhantomData,
-			})),
-		};
 	}
 	fn remove_direct(&mut self, to: C::Address)
 	where
@@ -375,22 +292,20 @@ impl<C: Config> RpcInner<C> {
 		}
 		held.push_back(message);
 	}
-	fn notify<T: OutgoingNotification>(&mut self, to: C::Address, notification: T) {
-		let (msg, parked) = resource::with_encode(|| {
-			C::encode_notification(self.me.clone(), to.clone(), notification)
-		});
+	fn notify(&mut self, to: C::Address, service: u32, method: u64, encoded: Encoded) {
+		let message = packet::request(&self.me, &to, service, method, None, &encoded.body);
 		self.handle_register_resources(RegisterResources {
 			holder: to,
-			items: parked,
+			items: encoded.parked,
 		});
-		self.tx.send(msg.into()).expect("not closed");
+		self.tx.send(message.into()).expect("not closed");
 	}
 
 	pub fn complete_response(
 		&mut self,
 		from: C::Address,
 		id: RequestId,
-		data: Result<C::EncodedData, C::Error>,
+		data: Result<Bytes, C::Error>,
 	) {
 		let Entry::Occupied(pending) = self.responses.entry(id.clone()) else {
 			warn!("completed already timed out request: {id:?}");
@@ -411,17 +326,16 @@ impl<C: Config> RpcInner<C> {
 	// If CancelRequestGuard is dropped, then the inflight request is
 	// cancelled; Sender is removed, and remote server will receive request
 	// cancellation message.
-	pub fn request<T>(
+	fn request(
 		&mut self,
 		to: C::Address,
-		request: T,
+		service: u32,
+		method: u64,
+		encoded: Encoded,
 	) -> (
-		oneshot::Receiver<Result<C::EncodedData, C::Error>>,
+		oneshot::Receiver<Result<Bytes, C::Error>>,
 		CancelRequestGuard<C>,
-	)
-	where
-		T: OutgoingRequest + Serialize,
-	{
+	) {
 		let id = loop {
 			self.last_request_id = self.last_request_id % MAX_REQUEST_ID + 1;
 			let id = RequestId(self.last_request_id);
@@ -439,13 +353,12 @@ impl<C: Config> RpcInner<C> {
 				complete,
 			},
 		);
-		let (msg, parked) = resource::with_encode(|| {
-			C::encode_request(self.me.clone(), to.clone(), id.clone(), request)
+		let message = packet::request(&self.me, &to, service, method, Some(&id), &encoded.body);
+		self.handle_register_resources(RegisterResources {
+			holder: to.clone(),
+			items: encoded.parked,
 		});
-		for (resource_id, cleanup) in parked {
-			self.resources.insert(resource_id, (to.clone(), cleanup));
-		}
-		self.tx.send(msg.into()).expect("not closed");
+		self.tx.send(message.into()).expect("not closed");
 		(
 			pending,
 			CancelRequestGuard {
@@ -459,7 +372,7 @@ impl<C: Config> RpcInner<C> {
 	}
 	fn respond_with_error(&mut self, rid: RequestId, to: C::Address, error: &str) {
 		self.tx
-			.send(C::encode_error_response(rid, self.me.clone(), to, error).into())
+			.send(packet::response(&rid, &self.me, &to, Some(error), &[]).into())
 			.expect("not closed")
 	}
 	fn add_direct(&mut self, to: C::Address, port: Port, rtt: Rtt) {
@@ -488,32 +401,26 @@ impl<C: Config> RpcInner<C> {
 					to,
 					rtt,
 					path,
-				} => self.send_route(
-					neighbor,
-					InternalNotification::AddForwarded(AddForwarded { to, rtt, path }),
-				),
+				} => self.send_route(internal::add_forwarded(&self.me, &neighbor, &to, rtt, &path)),
 				RouteEvent::Update {
 					neighbor,
 					to,
 					rtt,
 					path,
-				} => self.send_route(
-					neighbor,
-					InternalNotification::UpdateForwarded(UpdateForwarded { to, rtt, path }),
-				),
-				RouteEvent::Withdraw { neighbor, to } => self.send_route(
-					neighbor,
-					InternalNotification::RemoveForwarded(RemoveForwarded { to }),
-				),
+				} => self.send_route(internal::update_forwarded(
+					&self.me, &neighbor, &to, rtt, &path,
+				)),
+				RouteEvent::Withdraw { neighbor, to } => {
+					self.send_route(internal::remove_forwarded(&self.me, &neighbor, &to))
+				}
 			}
 		}
 	}
-	fn send_route(&self, neighbor: C::Address, notification: InternalNotification<C::Address>) {
-		let Some(connection) = self.connection(&neighbor) else {
+	fn send_route(&self, message: OutgoingMessage<C::Address>) {
+		let Some(connection) = self.connection(&message.to) else {
 			return;
 		};
-		let message = C::encode_notification(self.me.clone(), neighbor, notification).message;
-		if connection.sender.send(message).is_err() {
+		if connection.sender.send(message.message).is_err() {
 			debug!("route update for {:?} lost: port closed", connection.address);
 		}
 	}
@@ -534,37 +441,17 @@ impl<C: Config> RpcInner<C> {
 			cleanup();
 		}
 	}
-	fn received_add_forwarded(&mut self, source: C::Address, add: AddForwarded<C::Address>) {
-		let events = self.set.advertised(source, add.to, add.rtt, add.path);
-		self.apply(events);
-	}
-	fn received_update_forwarded(
-		&mut self,
-		source: C::Address,
-		update: UpdateForwarded<C::Address>,
-	) {
-		let events = self.set.updated(source, update.to, update.rtt, update.path);
-		self.apply(events);
-	}
-	fn received_remove_forwarded(
-		&mut self,
-		source: C::Address,
-		remove: RemoveForwarded<C::Address>,
-	) {
-		let events = self.set.withdrawn(source, remove.to);
-		self.apply(events);
-	}
-	fn received_cancel_request(&mut self, source: C::Address, cancel: CancelRequest) {
-		if let Some(handle) = self.running_requests.remove(&(source, cancel.rid)) {
+	fn received_cancel_request(&mut self, source: C::Address, rid: RequestId) {
+		if let Some(handle) = self.running_requests.remove(&(source, rid)) {
 			handle.abort();
 		}
 	}
-	fn received_resource_dropped(&mut self, source: C::Address, dropped: ResourceDropped) {
+	fn received_resource_dropped(&mut self, source: C::Address, id: ResourceId) {
 		let cleanup = {
-			match self.resources.remove(&dropped.id) {
+			match self.resources.remove(&id) {
 				Some((holder, cleanup)) if holder == source => Some(cleanup),
 				Some((holder, cleanup)) => {
-					self.resources.insert(dropped.id, (holder, cleanup));
+					self.resources.insert(id, (holder, cleanup));
 					warn!("ResourceDropped from non-holder {source:?}");
 					None
 				}
@@ -576,28 +463,21 @@ impl<C: Config> RpcInner<C> {
 		}
 	}
 
-	fn handle_internal_notification(
-		&mut self,
-		source: C::Address,
-		internal: InternalNotification<C::Address>,
-	) {
-		match internal {
-			InternalNotification::AddForwarded(add_forwarded) => {
-				self.received_add_forwarded(source, add_forwarded)
+	fn handle_internal(&mut self, source: C::Address, incoming: Incoming<C::Address>) {
+		let events = match incoming {
+			Incoming::AddForwarded { to, rtt, path } => self.set.advertised(source, to, rtt, path),
+			Incoming::UpdateForwarded { to, rtt, path } => self.set.updated(source, to, rtt, path),
+			Incoming::RemoveForwarded { to } => self.set.withdrawn(source, to),
+			Incoming::CancelRequest { rid } => {
+				self.received_cancel_request(source, rid);
+				return;
 			}
-			InternalNotification::UpdateForwarded(update_forwarded) => {
-				self.received_update_forwarded(source, update_forwarded);
+			Incoming::ResourceDropped { id } => {
+				self.received_resource_dropped(source, id);
+				return;
 			}
-			InternalNotification::RemoveForwarded(remove_forwarded) => {
-				self.received_remove_forwarded(source, remove_forwarded);
-			}
-			InternalNotification::CancelRequest(cancel_request) => {
-				self.received_cancel_request(source, cancel_request);
-			}
-			InternalNotification::ResourceDropped(resource_dropped) => {
-				self.received_resource_dropped(source, resource_dropped);
-			}
-		}
+		};
+		self.apply(events);
 	}
 	pub fn handle_register_resources(&mut self, reg: RegisterResources<C::Address>) {
 		for (id, cleanup) in reg.items {
@@ -606,10 +486,13 @@ impl<C: Config> RpcInner<C> {
 	}
 }
 
-async fn handle_connection_message<C: Config>(inner: Rpc<C>, input: ConnectionMessage<C::Address>) {
-	let inner = inner.inner;
-	let original_message = input.message.clone();
-	let (opaque, data) = match C::decode_headers(input.message) {
+async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMessage<C::Address>) {
+	let inner = rpc.inner;
+	let ConnectionMessage {
+		packet_source,
+		message,
+	} = input;
+	let header = match packet::decode(&message) {
 		Ok(v) => v,
 		Err(e) => {
 			warn!("malformed incoming packet: {e}");
@@ -618,239 +501,247 @@ async fn handle_connection_message<C: Config>(inner: Rpc<C>, input: ConnectionMe
 	};
 	let me = inner.read().expect("read").me.clone();
 	let tx = inner.read().expect("read").tx.clone();
-	match &opaque {
-		OpaquePacketWrapper::Response {
-			rid,
-			response_from,
-			request_origin,
-			error,
-		} => {
+	match header {
+		Header::Response(response) => {
+			let (Ok(from), Ok(origin)) = (
+				decode_address::<C::Address>(response.from),
+				decode_address::<C::Address>(response.to),
+			) else {
+				warn!("malformed response addresses from {packet_source:?}");
+				return;
+			};
 			if !inner
 				.read()
 				.expect("read")
 				.set
-				.may_be_forwarder_for(&input.packet_source, response_from)
+				.may_be_forwarder_for(&packet_source, &from)
 			{
 				warn!(
 					"messages from {:?} can't be forwarded through {:?}",
-					response_from, input.packet_source,
+					from, packet_source,
 				);
 				return;
 			}
-			if request_origin == &me {
+			if origin == me {
+				let data = match response.error {
+					Some(e) => Err(ResponseError(e.to_owned()).into()),
+					None => Ok(message.slice_ref(response.body)),
+				};
 				let mut read = inner.write().expect("read");
-				read.complete_response(
-					response_from.clone(),
-					rid.to_owned(),
-					match error {
-						Some(e) => Err(ResponseError(e.to_owned()).into()),
-						None => Ok(data),
-					},
-				);
+				read.complete_response(from, RequestId(response.rid), data);
 				return;
 			}
 			let inner = inner.write().expect("write");
-			let Some(forwarder) = inner.forwarder_for(request_origin) else {
-				warn!("could not forward packet: {opaque:?}");
+			let Some(forwarder) = inner.forwarder_for(&origin) else {
+				warn!("could not forward a response to {origin:?}");
 				return;
 			};
-			if forwarder.sender.send(original_message).is_err() {
+			if forwarder.sender.send(message.clone()).is_err() {
 				warn!("failed to forward");
 			};
 		}
-		OpaquePacketWrapper::Request {
-			sender,
-			receiver,
-			request,
-			response,
-		} => {
-			let response = response.clone();
+		Header::Request(request) => {
+			let (Ok(sender), Ok(receiver)) = (
+				decode_address::<C::Address>(request.sender),
+				decode_address::<C::Address>(request.receiver),
+			) else {
+				warn!("malformed request addresses from {packet_source:?}");
+				return;
+			};
+			let rid = request.rid.map(RequestId);
 			if !inner
 				.read()
 				.expect("read")
 				.set
-				.may_be_forwarder_for(&input.packet_source, sender)
+				.may_be_forwarder_for(&packet_source, &sender)
 			{
 				warn!(
 					"messages from {:?} can't be forwarded through {:?}",
-					sender, input.packet_source,
+					sender, packet_source,
 				);
 				return;
 			}
-			if receiver == &me {
-				if let Some(response) = response.clone() {
-					// TODO: Handler enum?
-					let (
-						request_handler,
-						// polling_handler,
-					) = {
-						let read = inner.read().expect("read");
-						(
-							read.request_handler.get(request).cloned(),
-							// read.polling_request_handler.get(request.as_str()).cloned(),
-						)
+			if receiver != me {
+				let mut inner = inner.write().expect("write");
+				let Some(forwarder) = inner.forwarder_for(&receiver) else {
+					if let Some(rid) = rid {
+						inner.respond_with_error(
+							rid,
+							sender,
+							"could not forward message: no connection",
+						);
 					};
-					if let Some(handler) = request_handler {
-						let sender = sender.clone();
-						let cancel_safe = handler.cancel_safe();
-						let rid = response.rid.clone();
-						let task = tokio::task::spawn({
-							let inner = inner.clone();
-							let rid = rid.clone();
-							let sender = sender.clone();
-							async move {
-								let (response_msg, resources) = handler
-									.handle(sender.clone(), data, &response.rid, sender.clone())
-									.await;
-								if tx.send(response_msg.into()).is_err() {
-									warn!("failed to send response");
-								};
-								let mut inner = inner.write().expect("write");
-
-								inner.running_requests.remove(&(sender, rid));
-								inner.handle_register_resources(resources);
-							}
-						});
-						if cancel_safe {
-							let handle = task.abort_handle();
-							inner
-								.write()
-								.expect("write")
-								.running_requests
-								.insert((sender, rid), handle);
-						}
-					// TODO: timeout/cancel
-					}
-					/*else if let Some(polling_handler) = polling_handler {
-						let ptx = polling_handler.clone();
-						let (rtx, rrx) = oneshot::channel();
-						let message = input.message.clone();
-						if let Err(SendError(poll)) = ptx.send(OpaquePollingRequest {
-							from: sender.clone(),
-							id: response.rid.clone(),
-							request: Some(message),
-							respond: Some(rtx),
-						}) {
-							poll.respond_err::<C::Error>(From::from(
-								ListenerForYourRequestHasBeenDeadError,
-							));
-							return;
-						};
-
-						let response = response.clone();
-						let sender = sender.clone();
-
-						tokio::task::spawn(async move {
-							let response = match rrx.await {
-								Ok(v) => v,
-								Err(_) => {
-									if tx
-										.send(
-											C::encode_error_response(
-												response.rid,
-												sender.clone(),
-												"no response for polling request".to_string(),
-											)
-											.into(),
-										)
-										.is_err()
-									{
-										warn!("failed to send response");
-									};
-									return;
-								}
-							};
-							if tx.send(response.into()).is_err() {
-								warn!("failed to send response");
-							};
-						});
-					// TODO: timeout/cancel
-					} */
-					else {
-						warn!("no handler found for {request} request");
-						if tx
-							.send(
-								C::encode_error_response(
-									response.rid,
-									me,
-									sender.clone(),
-									format!("no handler defined for {request}"),
-								)
-								.into(),
-							)
-							.is_err()
-						{
-							warn!("failed to send response");
-						};
-					}
-				} else if *request == 0 {
-					let Ok(internal) = C::decode_data::<InternalNotification<C::Address>>(data)
-					else {
-						warn!("received malformed internal notification from {sender:?}");
-						return;
-					};
-					let mut write = inner.write().expect("write");
-					write.handle_internal_notification(sender.clone(), internal);
-				} else {
-					let (
-						notification_handler,
-						// polling_notification_handler,
-					) = {
-						let read = inner.read().expect("read");
-						(
-							read.notification_handler.get(request).cloned(),
-							// read.polling_notification_handler
-							// 	.get(request.as_str())
-							// 	.cloned(),
-						)
-					};
-					if let Some(handler) = notification_handler {
-						let sender = sender.clone();
-						let is_blocking = handler.blocking();
-						let task = tokio::task::spawn(async move {
-							let _response = handler.handle(sender.clone(), data).await;
-						});
-						if is_blocking {
-							if let Err(e) = task.await {
-								warn!("blocking notification handler failed: {e:?}");
-							};
-						}
-					// TODO: timeout/cancel
-					}
-					/*else if let Some(polling_handler) = polling_notification_handler {
-						let ptx = polling_handler.clone();
-						if ptx
-							.send(OpaquePollingNotification {
-								from: sender.clone(),
-								request: input.message.clone(),
-							})
-							.is_err()
-						{
-							warn!("polling notification listener dead");
-							return;
-						};
-					}*/
-					else {
-						warn!("no handler found for {request} notification")
-					}
+					warn!("could not forward a message to {receiver:?}");
+					return;
+				};
+				if forwarder.sender.send(message.clone()).is_err() {
+					warn!("failed to forward");
+				};
+				return;
+			}
+			let (service, method) = (request.service, request.method);
+			if service == internal::ID {
+				if rid.is_some() {
+					warn!("{sender:?} sent a request to the internal service");
+					return;
+				}
+				match internal::decode::<C::Address>(method, request.body) {
+					Ok(incoming) => inner
+						.write()
+						.expect("write")
+						.handle_internal(sender, incoming),
+					Err(e) => warn!("received malformed internal notification from {sender:?}: {e}"),
 				}
 				return;
 			}
-			let mut inner = inner.write().expect("write");
-			let Some(forwarder) = inner.forwarder_for(receiver) else {
-				if let Some(response) = response.clone() {
-					inner.respond_with_error(
-						response.rid,
-						sender.clone(),
-						"could not forward message: no connection",
+			// TODO: Handler enum?
+			let endpoint = inner
+				.read()
+				.expect("read")
+				.endpoints
+				.get(&(service, method))
+				.cloned();
+			let call = Call {
+				me: me.clone(),
+				from: sender.clone(),
+				body: message.slice_ref(request.body),
+				tx: tx.clone(),
+			};
+			match (endpoint, rid) {
+				(
+					Some(Endpoint::Request {
+						cancellable,
+						handler,
+					}),
+					Some(rid),
+				) => {
+					let task = tokio::task::spawn({
+						let inner = inner.clone();
+						let rid = rid.clone();
+						let sender = sender.clone();
+						async move {
+							let (response, parked) = match handler(sender.clone(), call).await {
+								Ok(encoded) => (
+									packet::response(&rid, &me, &sender, None, &encoded.body),
+									encoded.parked,
+								),
+								Err(e) => (
+									packet::response(&rid, &me, &sender, Some(&e.into().0), &[]),
+									vec![],
+								),
+							};
+							{
+								let mut inner = inner.write().expect("write");
+								inner.running_requests.remove(&(sender.clone(), rid));
+								inner.handle_register_resources(RegisterResources {
+									holder: sender,
+									items: parked,
+								});
+							}
+							if tx.send(response.into()).is_err() {
+								warn!("failed to send response");
+							};
+						}
+					});
+					if cancellable {
+						let handle = task.abort_handle();
+						inner
+							.write()
+							.expect("write")
+							.running_requests
+							.insert((sender, rid), handle);
+					}
+					// TODO: timeout/cancel
+				}
+				/*else if let Some(polling_handler) = polling_handler {
+					let ptx = polling_handler.clone();
+					let (rtx, rrx) = oneshot::channel();
+					let message = input.message.clone();
+					if let Err(SendError(poll)) = ptx.send(OpaquePollingRequest {
+						from: sender.clone(),
+						id: response.rid.clone(),
+						request: Some(message),
+						respond: Some(rtx),
+					}) {
+						poll.respond_err::<C::Error>(From::from(
+							ListenerForYourRequestHasBeenDeadError,
+						));
+						return;
+					};
+
+					let response = response.clone();
+					let sender = sender.clone();
+
+					tokio::task::spawn(async move {
+						let response = match rrx.await {
+							Ok(v) => v,
+							Err(_) => {
+								if tx
+									.send(
+										C::encode_error_response(
+											response.rid,
+											sender.clone(),
+											"no response for polling request".to_string(),
+										)
+										.into(),
+									)
+									.is_err()
+								{
+									warn!("failed to send response");
+								};
+								return;
+							}
+						};
+						if tx.send(response.into()).is_err() {
+							warn!("failed to send response");
+						};
+					});
+				// TODO: timeout/cancel
+				} */
+				(Some(Endpoint::Notification { blocking, handler }), None) => {
+					let task = tokio::task::spawn(handler(sender, call));
+					if blocking {
+						if let Err(e) = task.await {
+							warn!("blocking notification handler failed: {e:?}");
+						};
+					}
+					// TODO: timeout/cancel
+				}
+				/*else if let Some(polling_handler) = polling_notification_handler {
+					let ptx = polling_handler.clone();
+					if ptx
+						.send(OpaquePollingNotification {
+							from: sender.clone(),
+							request: input.message.clone(),
+						})
+						.is_err()
+					{
+						warn!("polling notification listener dead");
+						return;
+					};
+				}*/
+				(None, Some(rid)) => {
+					warn!("no handler found for {service:#010x}/{method} request");
+					inner.write().expect("write").respond_with_error(
+						rid,
+						sender,
+						&format!("no handler defined for {service:#010x}/{method}"),
 					);
-				};
-				warn!("could not forward packet: {opaque:?}");
-				return;
-			};
-			if forwarder.sender.send(original_message.clone()).is_err() {
-				warn!("failed to forward");
-			};
+				}
+				(None, None) => {
+					warn!("no handler found for {service:#010x}/{method} notification")
+				}
+				(Some(Endpoint::Request { .. }), None) => {
+					warn!("{service:#010x}/{method} is a request, but was sent as a notification")
+				}
+				(Some(Endpoint::Notification { .. }), Some(rid)) => {
+					inner.write().expect("write").respond_with_error(
+						rid,
+						sender,
+						&format!("{service:#010x}/{method} is a notification"),
+					);
+				}
+			}
 		}
 	}
 }
@@ -878,24 +769,57 @@ pub struct Remote<C: Config> {
 	address: C::Address,
 }
 impl<C: Config> Remote<C> {
-	pub async fn request<T: OutgoingRequest + Serialize>(
-		&self,
-		request: T,
-	) -> Result<T::Response, C::Error>
-	where
-		T::Response: DeserializeOwned,
-	{
-		self.rpc.request(self.address.clone(), request).await
-	}
 	pub async fn wait_for_connection(&self) -> Result<(), WaitError> {
 		self.rpc.wait_for_connection_to(self.address.clone()).await
-	}
-	pub fn notify<T: OutgoingNotification>(&self, notification: &T) {
-		self.rpc.notify(self.address.clone(), notification);
 	}
 
 	pub fn rpc(&self) -> Rpc<C> {
 		self.rpc.clone()
+	}
+
+	pub fn address(&self) -> &C::Address {
+		&self.address
+	}
+
+	#[doc(hidden)]
+	pub async fn __request<T>(
+		&self,
+		service: u32,
+		method: u64,
+		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+		deserialize: impl FnOnce(&mut pds::Input<'_>) -> pds::Result<T>,
+	) -> Result<T, C::Error> {
+		let encoded = encode::<C::Error>(serialize)?;
+		let (ch, mut guard, me, tx) = {
+			let mut inner = self.rpc.inner.write().expect("write");
+			let me = inner.me.clone();
+			let tx = inner.tx.clone();
+			let (ch, guard) = inner.request(self.address.clone(), service, method, encoded);
+			(ch, guard, me, tx)
+		};
+		let res = ch.await;
+		guard.defuse();
+		match res {
+			Ok(Ok(body)) => {
+				let make = resource::drop_notifier::<C>(me, self.address.clone(), tx);
+				resource::with_decode(make, || decode_body(&body, deserialize)).map_err(Into::into)
+			}
+			Ok(Err(e)) => Err(e),
+			Err(_) => Err(From::from(ListenerForYourRequestHasBeenDeadError)),
+		}
+	}
+
+	#[doc(hidden)]
+	pub fn __notify(
+		&self,
+		service: u32,
+		method: u64,
+		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+	) -> Result<(), C::Error> {
+		let encoded = encode::<C::Error>(serialize)?;
+		let mut inner = self.rpc.inner.write().expect("write");
+		inner.notify(self.address.clone(), service, method, encoded);
+		Ok(())
 	}
 }
 
@@ -928,52 +852,7 @@ impl<C: Config> Rpc<C> {
 	pub fn me(&self) -> C::Address {
 		self.inner.read().expect("read").me.clone()
 	}
-}
 
-impl<C: Config> Rpc<C>
-where
-	C::Error: From<serde_json::Error>,
-{
-	pub fn register_request_handler<
-		R: IncomingRequest + Sync + Send + 'static + DeserializeOwned,
-		F: Future<Output = Result<R::Response, C::Error>> + Send + 'static,
-	>(
-		&self,
-		cancellable: bool,
-		handler: impl Fn(C::Address, R) -> F + Sync + Send + 'static,
-	) where
-		R::Response: Serialize,
-	{
-		let mut inner = self.inner.write().expect("write");
-		inner.register_request_handler(cancellable, handler)
-	}
-	pub fn register_notification_handler<
-		R: IncomingNotification + 'static,
-		H: AsyncFn2<C::Address, R, Output = Result<(), C::Error>> + Sync + Send + 'static,
-	>(
-		&self,
-		handler: H,
-	) where
-		for<'a> H::OutputFuture: 'static + Send,
-	{
-		let mut inner = self.inner.write().expect("write");
-		inner.register_notification_handler(handler, false)
-	}
-
-	/// Only use for requests, which should be done on the current state of network, can't be
-	/// processed in parallel, and executed very fast
-	pub fn register_blocking_notification_handler<
-		R: IncomingNotification + 'static,
-		H: AsyncFn2<C::Address, R, Output = Result<(), C::Error>> + Sync + Send + 'static,
-	>(
-		&self,
-		handler: H,
-	) where
-		for<'a> H::OutputFuture: Send,
-	{
-		let mut inner = self.inner.write().expect("write");
-		inner.register_notification_handler(handler, true)
-	}
 	pub fn new(me: C::Address) -> Self {
 		let (etx, mut erx) = unbounded_channel::<RootEvent<C::Address>>();
 		let (connection_tx, _) = broadcast::channel(1000);
@@ -1018,10 +897,10 @@ where
 			connections: Vec::new(),
 			abort,
 			tx: etx,
-			request_handler: Default::default(),
+			services: [(internal::ID, internal::NAME)].into_iter().collect(),
+			endpoints: Default::default(),
 			// polling_request_handler: Default::default(),
 			running_requests: HashMap::new(),
-			notification_handler: Default::default(),
 			// polling_notification_handler: Default::default(),
 			responses: Default::default(),
 			connect_tx: connection_tx2,
@@ -1045,38 +924,44 @@ where
 		let mut inner = self.inner.write().expect("read");
 		inner.add_direct(to, port, rtt);
 	}
-	pub fn notify<T: OutgoingNotification>(&self, to: C::Address, notification: &T) {
-		let mut inner = self.inner.write().expect("write");
-		inner.notify(to, notification)
+
+	#[doc(hidden)]
+	pub fn __register_service(&self, id: u32, name: &'static str) {
+		self.inner
+			.write()
+			.expect("write")
+			.register_service(id, name);
 	}
 
-	pub async fn request<T: OutgoingRequest + Serialize>(
-		&self,
-		to: C::Address,
-		request: T,
-	) -> Result<T::Response, C::Error>
+	#[doc(hidden)]
+	pub fn __register_request<F, Fut>(&self, service: u32, method: u64, cancellable: bool, handler: F)
 	where
-		T::Response: DeserializeOwned,
+		F: Fn(C::Address, Call<C>) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = Result<Encoded, C::Error>> + Send + 'static,
 	{
-		let (ch, _cancel_guard, me, tx) = {
-			let mut inner = self.inner.write().expect("read");
-			let me = inner.me.clone();
-			let tx = inner.tx.clone();
-			let (ch, guard) = inner.request(to.clone(), request);
-			(ch, guard, me, tx)
-		};
-		let res = ch.await;
-		match res {
-			Ok(Ok(v)) => {
-				let make = resource::drop_notifier::<C>(me, to, tx);
-				match resource::with_decode(make, || C::decode_data(v)) {
-					Ok(v) => Ok(v),
-					Err(e) => Err(e),
-				}
-			}
-			Ok(Err(e)) => Err(e),
-			Err(_) => Err(From::from(ListenerForYourRequestHasBeenDeadError)),
-		}
+		let handler: RequestFn<C> = Arc::new(move |from, call| Box::pin(handler(from, call)));
+		self.inner.write().expect("write").register_endpoint(
+			service,
+			method,
+			Endpoint::Request {
+				cancellable,
+				handler,
+			},
+		);
+	}
+
+	#[doc(hidden)]
+	pub fn __register_notification<F, Fut>(&self, service: u32, method: u64, blocking: bool, handler: F)
+	where
+		F: Fn(C::Address, Call<C>) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = ()> + Send + 'static,
+	{
+		let handler: NotificationFn<C> = Arc::new(move |from, call| Box::pin(handler(from, call)));
+		self.inner.write().expect("write").register_endpoint(
+			service,
+			method,
+			Endpoint::Notification { blocking, handler },
+		);
 	}
 
 	pub async fn wait_for_connection_to(&self, address: C::Address) -> Result<(), WaitError> {
@@ -1111,30 +996,22 @@ pub struct WaitError;
 mod tests {
 	use std::time::Duration;
 
-	use serde::{Deserialize, Serialize};
-	use tokio::sync::mpsc::unbounded_channel;
+	use bytes::Bytes;
+	use pds_bytes_runtime::protobuf::write_varint;
+	use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 	use tokio::time::{sleep, timeout};
 
-	use bytes::Bytes;
-	use tokio::sync::mpsc::UnboundedReceiver;
-
-	use super::MAX_REQUEST_ID;
-	use crate::packet::{OpaquePacketWrapper, RequestId};
-	use crate::testing::{connect, link, linked, TestConfig};
-	use crate::{notification, request, Config, ConfigExt, Port, Rpc, Rtt};
-
-	#[derive(Serialize, Deserialize)]
-	struct Ping(u64);
-	request!((0x3000) Ping => u64);
-
-	#[derive(Serialize, Deserialize)]
-	struct Seen(u64);
-	notification!((0x3001) Seen);
+	use super::{Encoded, MAX_REQUEST_ID};
+	use crate::generated::view::Header;
+	use crate::packet::{self, RequestId};
+	use crate::testing::generated::test::pinger;
+	use crate::testing::{answering, connect, link, linked, Pinger, TestConfig};
+	use crate::{decode_address, pds, Port, Rpc, Rtt};
 
 	const WAIT: Duration = Duration::from_secs(5);
 
-	fn answering(rpc: &Rpc<TestConfig>) {
-		rpc.register_request_handler(false, |_src: u32, ping: Ping| async move { Ok(ping.0 + 1) });
+	fn client(rpc: &Rpc<TestConfig>, to: u32) -> pinger::Client<TestConfig> {
+		crate::testing::pinger(rpc, to)
 	}
 
 	#[tokio::test]
@@ -1144,8 +1021,8 @@ mod tests {
 		answering(&b);
 
 		let pending = tokio::spawn({
-			let a = a.clone();
-			async move { a.request(2, Ping(1)).await }
+			let c = client(&a, 2);
+			async move { c.ping(1).await }
 		});
 		sleep(Duration::from_millis(50)).await;
 		assert!(!pending.is_finished());
@@ -1162,13 +1039,13 @@ mod tests {
 	async fn request_waits_for_reconnect() {
 		let (a, b) = linked();
 		answering(&b);
-		assert_eq!(a.request(2, Ping(1)).await.expect("response"), 2);
+		assert_eq!(client(&a, 2).ping(1).await.expect("response"), 2);
 
 		a.remove_direct(2);
 		b.remove_direct(1);
 		let pending = tokio::spawn({
-			let a = a.clone();
-			async move { a.request(2, Ping(5)).await }
+			let c = client(&a, 2);
+			async move { c.ping(5).await }
 		});
 		sleep(Duration::from_millis(50)).await;
 		assert!(!pending.is_finished());
@@ -1186,20 +1063,21 @@ mod tests {
 		let a = Rpc::<TestConfig>::new(1);
 		let b = Rpc::<TestConfig>::new(2);
 		let (tx, mut rx) = unbounded_channel();
-		b.register_blocking_notification_handler(move |_src: u32, seen: Seen| {
-			let tx = tx.clone();
-			async move {
-				let _ = tx.send(seen.0);
-				Ok(())
-			}
-		});
+		pinger::Server::register_endpoints(
+			Pinger {
+				seen: Some(tx),
+				..Default::default()
+			},
+			&b,
+		);
 
+		let c = client(&a, 2);
 		for i in 0..10 {
-			a.notify(2, &Seen(i));
+			c.seen(i).expect("sent");
 		}
 		sleep(Duration::from_millis(50)).await;
 		link(&a, &b);
-		a.notify(2, &Seen(10));
+		c.seen(10).expect("sent");
 
 		let mut got = Vec::new();
 		while got.len() < 11 {
@@ -1216,10 +1094,13 @@ mod tests {
 	#[tokio::test]
 	async fn forward_failure_completes_the_right_request() {
 		let (x, n) = linked();
-		n.register_request_handler(false, |_src: u32, ping: Ping| async move {
-			sleep(Duration::from_millis(200)).await;
-			Ok(ping.0 + 1)
-		});
+		pinger::Server::register_endpoints(
+			Pinger {
+				delay: Some(Duration::from_millis(200)),
+				..Default::default()
+			},
+			&n,
+		);
 		sleep(Duration::from_millis(50)).await;
 		{
 			let mut inner = x.inner.write().expect("write");
@@ -1227,11 +1108,11 @@ mod tests {
 			inner.apply(events);
 		}
 		let to_n = tokio::spawn({
-			let x = x.clone();
-			async move { x.request(2, Ping(1)).await }
+			let c = client(&x, 2);
+			async move { c.ping(1).await }
 		});
 		sleep(Duration::from_millis(20)).await;
-		let unreachable = timeout(WAIT, x.request(99, Ping(1)))
+		let unreachable = timeout(WAIT, client(&x, 99).ping(1))
 			.await
 			.expect("forward failure reported");
 		assert!(unreachable.is_err());
@@ -1287,7 +1168,7 @@ mod tests {
 		link(&d, &a);
 		sleep(SETTLE).await;
 		for rpc in [&a, &b, &c] {
-			let answer = timeout(WAIT, rpc.request(4, Ping(1))).await.expect("answered");
+			let answer = timeout(WAIT, client(rpc, 4).ping(1)).await.expect("answered");
 			assert_eq!(answer.expect("response"), 2);
 		}
 		unlink(&d, &a);
@@ -1307,7 +1188,7 @@ mod tests {
 		sleep(SETTLE).await;
 		unlink(&a, &b);
 		sleep(SETTLE).await;
-		let answer = timeout(WAIT, a.request(2, Ping(1))).await.expect("answered");
+		let answer = timeout(WAIT, client(&a, 2).ping(1)).await.expect("answered");
 		assert_eq!(answer.expect("response via c"), 2);
 		unlink(&a, &c);
 		sleep(SETTLE).await;
@@ -1327,7 +1208,7 @@ mod tests {
 			unlink(&user, &agent);
 			link(&user, &agent);
 		}
-		let answer = timeout(WAIT, user.request(3, Ping(1))).await.expect("answered");
+		let answer = timeout(WAIT, client(&user, 3).ping(1)).await.expect("answered");
 		assert_eq!(answer.expect("response"), 2);
 		sleep(SETTLE).await;
 		assert!(has(&user, 3) && has(&plugin, 1));
@@ -1349,18 +1230,19 @@ mod tests {
 				.await
 				.expect("forwarded")
 				.expect("open");
-			let (header, _) = TestConfig::decode_headers(bytes).expect("decodes");
-			if let OpaquePacketWrapper::Request {
-				receiver,
-				response: Some(response),
-				..
-			} = header
-			{
-				if receiver == to {
-					return response.rid;
+			if let Ok(Header::Request(request)) = packet::decode(&bytes) {
+				if let (Some(rid), Ok(receiver)) = (request.rid, decode_address::<u32>(request.receiver)) {
+					if receiver == to {
+						return RequestId(rid);
+					}
 				}
 			}
 		}
+	}
+	fn varint(value: u64) -> Vec<u8> {
+		let mut output = pds::Output::new();
+		write_varint(&mut output, value);
+		output.into_inner()
 	}
 
 	#[tokio::test]
@@ -1377,8 +1259,8 @@ mod tests {
 		learn(&r, 2, 99, 0);
 		learn(&r, 3, 99, 5);
 		let pending = tokio::spawn({
-			let r = r.clone();
-			async move { r.request(99, Ping(1)).await }
+			let c = client(&r, 99);
+			async move { c.ping(1).await }
 		});
 		let rid = forwarded_rid(&mut n_rx, 99).await;
 		{
@@ -1387,7 +1269,7 @@ mod tests {
 			inner.apply(events);
 		}
 		assert!(has(&r, 99));
-		n_tx.send(TestConfig::encode_error_response(rid, 2, 1, "no route").message)
+		n_tx.send(packet::response(&rid, &2u32, &1u32, Some("no route"), &[]).message)
 			.expect("open");
 		let result = timeout(WAIT, pending).await.expect("completed").expect("joined");
 		assert!(result.is_err());
@@ -1404,18 +1286,25 @@ mod tests {
 		sleep(SETTLE).await;
 		learn(&r, 2, 99, 0);
 		let pending = tokio::spawn({
-			let r = r.clone();
-			async move { r.request(99, Ping(1)).await }
+			let c = client(&r, 99);
+			async move { c.ping(1).await }
 		});
 		let rid = forwarded_rid(&mut n_rx, 99).await;
-		n_tx.send(TestConfig::encode_response(rid.clone(), 2, 1, 41u64).message)
+		n_tx.send(packet::response(&rid, &2u32, &1u32, None, &varint(41)).message)
 			.expect("open");
 		sleep(SETTLE).await;
 		assert!(!pending.is_finished());
-		n_tx.send(TestConfig::encode_response(rid, 99, 1, 2u64).message)
+		n_tx.send(packet::response(&rid, &99u32, &1u32, None, &varint(2)).message)
 			.expect("open");
 		let result = timeout(WAIT, pending).await.expect("completed").expect("joined");
 		assert_eq!(result.expect("response"), 2);
+	}
+
+	fn empty() -> Encoded {
+		Encoded {
+			body: vec![],
+			parked: vec![],
+		}
 	}
 
 	#[tokio::test]
@@ -1423,13 +1312,56 @@ mod tests {
 		let x = Rpc::<TestConfig>::new(1);
 		let mut inner = x.inner.write().expect("write");
 		inner.last_request_id = MAX_REQUEST_ID - 1;
-		let (_a, a) = inner.request(99, Ping(1));
-		let (_b, b) = inner.request(99, Ping(1));
-		let (_c, c) = inner.request(99, Ping(1));
+		let (_a, a) = inner.request(99, 0, 0, empty());
+		let (_b, b) = inner.request(99, 0, 0, empty());
+		let (_c, c) = inner.request(99, 0, 0, empty());
 		inner.last_request_id = MAX_REQUEST_ID;
-		let (_d, d) = inner.request(99, Ping(1));
+		let (_d, d) = inner.request(99, 0, 0, empty());
 		let ids: Vec<u64> = [&a, &b, &c, &d].iter().map(|g| g.rid.0).collect();
 		assert_eq!(ids, vec![MAX_REQUEST_ID, 1, 2, 3]);
 		assert_eq!(MAX_REQUEST_ID, 9_007_199_254_740_991);
+	}
+
+	#[tokio::test]
+	async fn unknown_endpoint_answers_with_an_error() {
+		let (a, _b) = linked();
+		let result = timeout(WAIT, client(&a, 2).ping(1)).await.expect("answered");
+		let error = result.expect_err("nobody serves ping");
+		assert!(error.0.contains("no handler defined for"), "{error}");
+	}
+
+	#[tokio::test]
+	#[should_panic(expected = "have the same id")]
+	async fn colliding_service_ids_panic() {
+		let a = Rpc::<TestConfig>::new(1);
+		a.__register_service(pinger::SERVICE_ID, "other::Service");
+		answering(&a);
+	}
+
+	#[tokio::test]
+	#[should_panic(expected = "have the same id")]
+	async fn internal_service_id_is_reserved() {
+		let a = Rpc::<TestConfig>::new(1);
+		a.__register_service(crate::internal::ID, "other::Service");
+	}
+
+	#[test]
+	fn envelope_round_trips() {
+		let message = packet::request(&1u32, &2u32, 0xdeadbeef, 300, Some(&RequestId(7)), b"body").message;
+		let Ok(Header::Request(view)) = packet::decode(&message) else {
+			panic!("request envelope");
+		};
+		assert_eq!(decode_address::<u32>(view.sender).unwrap(), 1);
+		assert_eq!(decode_address::<u32>(view.receiver).unwrap(), 2);
+		assert_eq!((view.service, view.method, view.rid), (0xdeadbeef, 300, Some(7)));
+		assert_eq!(view.body, b"body");
+		let owned = crate::decode_body(&message, crate::generated::header::deserialize).unwrap();
+		assert!(matches!(owned, crate::generated::Header::Request(r) if r.body == b"body"));
+
+		let message = packet::response(&RequestId(7), &2u32, &1u32, Some("boom"), &[]).message;
+		let Ok(Header::Response(view)) = packet::decode(&message) else {
+			panic!("response envelope");
+		};
+		assert_eq!((view.rid, view.error, view.body), (7, Some("boom"), &[][..]));
 	}
 }

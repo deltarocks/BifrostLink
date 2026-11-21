@@ -1,6 +1,5 @@
 use std::collections::{hash_map::Entry, HashMap};
 
-use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::AddressT;
@@ -11,7 +10,7 @@ enum Via<Address> {
 	Direct,
 }
 
-#[derive(PartialOrd, Ord, PartialEq, Eq, Clone, Serialize, Deserialize, Copy, Debug)]
+#[derive(PartialOrd, Ord, PartialEq, Eq, Clone, Copy, Debug)]
 pub struct Rtt(pub u32);
 
 #[derive(PartialEq, Clone, Debug)]

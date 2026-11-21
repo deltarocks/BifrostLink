@@ -1,0 +1,143 @@
+use crate::generated::bifrostlink::internal::{
+	add_forwarded, cancel_request, method, remove_forwarded, resource_dropped, update_forwarded,
+	SERVICE_ID,
+};
+use crate::packet::{self, OutgoingMessage, RequestId};
+use crate::resource::ResourceId;
+use crate::route::Rtt;
+use crate::{decode_address, decode_body, encode_address, pds, AddressT};
+
+pub(crate) use crate::generated::bifrostlink::internal::{SERVICE_ID as ID, SERVICE_NAME as NAME};
+
+fn message<A: AddressT, T>(
+	me: &A,
+	to: &A,
+	method: u64,
+	value: &T,
+	serialize: fn(&T, &mut pds::Output) -> pds::Result<()>,
+) -> OutgoingMessage<A> {
+	let mut output = pds::Output::new();
+	serialize(value, &mut output).expect("internal message should be encodable");
+	packet::request(me, to, SERVICE_ID, method, None, &output.into_inner())
+}
+
+pub(crate) fn add_forwarded<A: AddressT>(
+	me: &A,
+	neighbor: &A,
+	to: &A,
+	rtt: Rtt,
+	path: &[A],
+) -> OutgoingMessage<A> {
+	let value = add_forwarded::Request {
+		to: encode_address(to),
+		rtt: rtt.0.into(),
+		path: path.iter().map(encode_address).collect(),
+	};
+	message(me, neighbor, method::ADD_FORWARDED, &value, add_forwarded::request::serialize)
+}
+
+pub(crate) fn update_forwarded<A: AddressT>(
+	me: &A,
+	neighbor: &A,
+	to: &A,
+	rtt: Rtt,
+	path: &[A],
+) -> OutgoingMessage<A> {
+	let value = update_forwarded::Request {
+		to: encode_address(to),
+		rtt: rtt.0.into(),
+		path: path.iter().map(encode_address).collect(),
+	};
+	message(
+		me,
+		neighbor,
+		method::UPDATE_FORWARDED,
+		&value,
+		update_forwarded::request::serialize,
+	)
+}
+
+pub(crate) fn remove_forwarded<A: AddressT>(me: &A, neighbor: &A, to: &A) -> OutgoingMessage<A> {
+	let value = remove_forwarded::Request {
+		to: encode_address(to),
+	};
+	message(
+		me,
+		neighbor,
+		method::REMOVE_FORWARDED,
+		&value,
+		remove_forwarded::request::serialize,
+	)
+}
+
+pub(crate) fn cancel_request<A: AddressT>(me: &A, to: &A, rid: &RequestId) -> OutgoingMessage<A> {
+	let value = cancel_request::Request { rid: rid.0 };
+	message(me, to, method::CANCEL_REQUEST, &value, cancel_request::request::serialize)
+}
+
+pub(crate) fn resource_dropped<A: AddressT>(me: &A, owner: &A, id: ResourceId) -> OutgoingMessage<A> {
+	let value = resource_dropped::Request { id: id.0 };
+	message(
+		me,
+		owner,
+		method::RESOURCE_DROPPED,
+		&value,
+		resource_dropped::request::serialize,
+	)
+}
+
+pub(crate) enum Incoming<A> {
+	AddForwarded { to: A, rtt: Rtt, path: Vec<A> },
+	UpdateForwarded { to: A, rtt: Rtt, path: Vec<A> },
+	RemoveForwarded { to: A },
+	CancelRequest { rid: RequestId },
+	ResourceDropped { id: ResourceId },
+}
+
+fn rtt(value: u64) -> Rtt {
+	Rtt(u32::try_from(value).unwrap_or(u32::MAX))
+}
+
+fn path<A: AddressT>(path: &[Vec<u8>]) -> pds::Result<Vec<A>> {
+	path.iter().map(|a| decode_address(a)).collect()
+}
+
+pub(crate) fn decode<A: AddressT>(method: u64, body: &[u8]) -> pds::Result<Incoming<A>> {
+	Ok(match method {
+		method::ADD_FORWARDED => {
+			let r = decode_body(body, add_forwarded::request::deserialize)?;
+			Incoming::AddForwarded {
+				to: decode_address(&r.to)?,
+				rtt: rtt(r.rtt),
+				path: path(&r.path)?,
+			}
+		}
+		method::UPDATE_FORWARDED => {
+			let r = decode_body(body, update_forwarded::request::deserialize)?;
+			Incoming::UpdateForwarded {
+				to: decode_address(&r.to)?,
+				rtt: rtt(r.rtt),
+				path: path(&r.path)?,
+			}
+		}
+		method::REMOVE_FORWARDED => {
+			let r = decode_body(body, remove_forwarded::request::deserialize)?;
+			Incoming::RemoveForwarded {
+				to: decode_address(&r.to)?,
+			}
+		}
+		method::CANCEL_REQUEST => {
+			let r = decode_body(body, cancel_request::request::deserialize)?;
+			Incoming::CancelRequest {
+				rid: RequestId(r.rid),
+			}
+		}
+		method::RESOURCE_DROPPED => {
+			let r = decode_body(body, resource_dropped::request::deserialize)?;
+			Incoming::ResourceDropped {
+				id: ResourceId(r.id),
+			}
+		}
+		_ => return Err(pds::Error::InvalidValue),
+	})
+}

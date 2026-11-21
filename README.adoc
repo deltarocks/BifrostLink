@@ -13,3 +13,41 @@ And the transports betwen those components are different too!
 
 This is the usecase bifrostlink is intended to solve, it provides topology aware RPC protocol, which allows intermediate
 components to forward packets intended for other components.
+
+== Services
+
+Messages are described with pds2 schemas, using the `service`
+definition of `pds2-specializer-bifrostlink`:
+
+[source,pds]
+----
+namespace(remowt) {
+    service(Pty) {
+        request(resize, id: 1) {
+            field(id) => varint;
+            field(cols) => u16;
+            field(rows) => u16;
+        };
+    };
+};
+----
+
+`pds2 compile schema.pds rust --to src/generated` produces, per service, a `Server<C>` trait and a
+`Client<C>`. The crate holding the generated code provides the runtime as
+`pub mod pds { pub use bifrostlink::pds::*; }` and the natives its schema declares in `pds_native`
+(`bifrostlink::pds_native` has the common ones).
+
+[source,rust]
+----
+struct Pty;
+impl pty::Server<Config> for Pty {
+    async fn resize(&self, from: Address, id: u64, cols: u16, rows: u16) -> Result<(), Error> {
+        Ok(())
+    }
+}
+pty::Server::register_endpoints(Pty, &rpc);
+pty::Client::new(rpc.remote(Address::Agent)).resize(1, 80, 24).await?;
+----
+
+`Config` names the address type, which encodes itself with `AddressT::encode`/`decode`, and the
+error type.

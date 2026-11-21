@@ -1,0 +1,75 @@
+@scalar u8 @encoding be
+def_native(u8);
+
+@scalar bool @encoding be
+def_native(bool);
+
+@scalar u64 @encoding varint64
+def_native(varint);
+
+@specializer array
+def_native(array) {
+	variant(inline) {
+		type(Count);
+
+		virtual_field(size) => Count;
+	};
+
+	variant(sized) {
+		argument(count);
+
+		virtual_field(size) => varint;
+	};
+
+	type(Value);
+};
+
+@specializer container
+def_native(container) {
+	body {
+		item(field) {
+			type(Value);
+		};
+
+		item(virtual_field) {
+			argument(value);
+
+			type(Value);
+		};
+	};
+};
+
+@specializer resource
+def_native(resource) {
+	type(Value);
+};
+
+namespace(test) {
+	service(Pinger) {
+		request(ping, id: 1, cancel: true) {
+			field(value) => varint;
+		} => varint;
+
+		notification(seen, id: 2, blocking: true) {
+			field(value) => varint;
+		};
+	};
+
+	service(Giver) {
+		notification(give, id: 1) {
+			field(res) => resource => varint;
+		};
+
+		notification(give_many, id: 2) {
+			field(res) => array(Count: varint) => resource => varint;
+		};
+	};
+
+	service(Taker) {
+		request(take, id: 1) {
+			field(res) => resource => varint;
+		} => varint;
+
+		request(ask, id: 2) {} => resource => varint;
+	};
+};

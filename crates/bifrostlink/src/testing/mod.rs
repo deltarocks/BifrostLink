@@ -1,13 +1,27 @@
+use std::time::Duration;
+
 use bytes::Bytes;
-use serde::Serialize;
-use tokio::sync::mpsc::unbounded_channel;
+use pds_bytes_runtime::protobuf::{read_varint, write_varint};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::error::{ListenerForYourRequestHasBeenDeadError, ResponseError};
-use crate::packet::OpaquePacketWrapper;
-use crate::{AddressT, Config, Port, Rpc, Rtt};
+use crate::{pds, AddressT, Config, Port, Rpc, Rtt};
+
+#[allow(
+	dead_code,
+	non_camel_case_types,
+	non_snake_case,
+	unused_imports,
+	unused_parens,
+	unused_variables,
+	clippy::all
+)]
+pub mod generated;
+
+use generated::test::pinger;
 
 #[derive(Debug)]
-pub struct TestError(String);
+pub struct TestError(pub String);
 impl std::fmt::Display for TestError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		write!(f, "{}", self.0)
@@ -23,8 +37,8 @@ impl From<TestError> for ResponseError {
 		ResponseError(e.0)
 	}
 }
-impl From<serde_json::Error> for TestError {
-	fn from(e: serde_json::Error) -> Self {
+impl From<pds::Error> for TestError {
+	fn from(e: pds::Error) -> Self {
 		TestError(e.to_string())
 	}
 }
@@ -35,40 +49,47 @@ impl From<ListenerForYourRequestHasBeenDeadError> for TestError {
 }
 impl crate::error::ErrorT for TestError {}
 
-impl AddressT for u32 {}
+impl AddressT for u32 {
+	fn encode(&self, output: &mut pds::Output) -> pds::Result<()> {
+		write_varint(output, u64::from(*self));
+		Ok(())
+	}
+	fn decode(input: &mut pds::Input<'_>) -> pds::Result<Self> {
+		u32::try_from(read_varint(input)?).map_err(|_| pds::Error::TooLargeInteger)
+	}
+}
 
 pub struct TestConfig;
 impl Config for TestConfig {
 	type Address = u32;
 	type Error = TestError;
-	type EncodedData = serde_json::Value;
+}
 
-	fn decode_headers(
-		data: Bytes,
-	) -> Result<(OpaquePacketWrapper<u32>, serde_json::Value), TestError> {
-		let v: serde_json::Value = serde_json::from_slice(&data)?;
-		let mut arr = match v {
-			serde_json::Value::Array(a) => a,
-			_ => return Err(TestError("expected [header, data]".into())),
-		};
-		let data = arr.pop().ok_or_else(|| TestError("no data".into()))?;
-		let header = arr.pop().ok_or_else(|| TestError("no header".into()))?;
-		Ok((serde_json::from_value(header)?, data))
+#[derive(Default)]
+pub struct Pinger {
+	pub delay: Option<Duration>,
+	pub seen: Option<UnboundedSender<u64>>,
+}
+impl pinger::Server<TestConfig> for Pinger {
+	async fn ping(&self, _from: u32, value: u64) -> Result<u64, TestError> {
+		if let Some(delay) = self.delay {
+			tokio::time::sleep(delay).await;
+		}
+		Ok(value + 1)
 	}
+	async fn seen(&self, _from: u32, value: u64) {
+		if let Some(seen) = &self.seen {
+			let _ = seen.send(value);
+		}
+	}
+}
 
-	fn decode_data<T: serde::de::DeserializeOwned>(
-		data: serde_json::Value,
-	) -> Result<T, TestError> {
-		Ok(serde_json::from_value(data)?)
-	}
+pub fn answering(rpc: &Rpc<TestConfig>) {
+	pinger::Server::register_endpoints(Pinger::default(), rpc);
+}
 
-	fn encode_data<T: Serialize>(headers: OpaquePacketWrapper<u32>, data: T) -> Bytes {
-		let arr = serde_json::Value::Array(vec![
-			serde_json::to_value(headers).expect("header"),
-			serde_json::to_value(data).expect("data"),
-		]);
-		Bytes::from(serde_json::to_vec(&arr).expect("encode"))
-	}
+pub fn pinger(rpc: &Rpc<TestConfig>, to: u32) -> pinger::Client<TestConfig> {
+	pinger::Client::new(rpc.remote(to))
 }
 
 pub fn connect() -> (Port, Port) {

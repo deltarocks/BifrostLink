@@ -12,7 +12,7 @@ pub trait ErrorT:
 	+ Display
 	+ From<ResponseError>
 	+ Into<ResponseError>
-	+ From<serde_json::Error>
+	+ From<crate::pds::Error>
 	+ From<ListenerForYourRequestHasBeenDeadError>
 {
 }

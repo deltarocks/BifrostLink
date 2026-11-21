@@ -1,5 +1,7 @@
 use bytes::Bytes;
-use serde::{Deserialize, Serialize};
+
+use crate::generated::view::{header, Header, Header0, Header1};
+use crate::{decode_body, encode_address, pds, AddressT};
 
 #[derive(Debug)]
 pub struct OutgoingMessage<Address> {
@@ -73,30 +75,57 @@ pub struct OutgoingMessage<Address> {
 // 	}
 // }
 
-#[derive(Deserialize, Serialize, Debug)]
-#[serde(untagged)]
-pub enum OpaquePacketWrapper<Address> {
-	Response {
-		rid: RequestId,
-		response_from: Address,
-		// It is possible to only have `rid` field,
-		// but it makes it important for the whole bifrost network to generate really unique response ids,
-		// while with it, every requester will handle this on its own.
-		request_origin: Address,
-		error: Option<String>,
-	},
-	Request {
-		sender: Address,
-		receiver: Address,
-		request: u16,
-		response: Option<ResponseTo>,
-	},
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct ResponseTo {
-	pub(crate) rid: RequestId,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RequestId(pub u64);
+
+fn envelope(value: &Header<'_>) -> Bytes {
+	let mut output = pds::Output::new();
+	header::serialize(value, &mut output).expect("envelope should be encodable");
+	output.into_inner().into()
+}
+
+pub(crate) fn request<A: AddressT>(
+	sender: &A,
+	receiver: &A,
+	service: u32,
+	method: u64,
+	rid: Option<&RequestId>,
+	body: &[u8],
+) -> OutgoingMessage<A> {
+	let (sender_bytes, receiver_bytes) = (encode_address(sender), encode_address(receiver));
+	OutgoingMessage {
+		to: receiver.clone(),
+		message: envelope(&Header::Request(Header0 {
+			sender: &sender_bytes,
+			receiver: &receiver_bytes,
+			service,
+			method,
+			rid: rid.map(|r| r.0),
+			body,
+		})),
+	}
+}
+
+pub(crate) fn response<A: AddressT>(
+	rid: &RequestId,
+	from: &A,
+	to: &A,
+	error: Option<&str>,
+	body: &[u8],
+) -> OutgoingMessage<A> {
+	let (from_bytes, to_bytes) = (encode_address(from), encode_address(to));
+	OutgoingMessage {
+		to: to.clone(),
+		message: envelope(&Header::Response(Header1 {
+			rid: rid.0,
+			from: &from_bytes,
+			to: &to_bytes,
+			error,
+			body,
+		})),
+	}
+}
+
+pub(crate) fn decode(message: &[u8]) -> pds::Result<Header<'_>> {
+	decode_body(message, |input| header::deserialize(input))
+}

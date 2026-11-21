@@ -1,0 +1,149 @@
+@scalar u8 @encoding be
+def_native(u8);
+
+@scalar u32 @encoding be
+def_native(u32);
+
+@scalar bool @encoding be
+def_native(bool);
+
+@scalar u64 @encoding varint64
+def_native(varint);
+
+@scalar bytes @encoding raw
+def_native(restBuffer);
+
+@specializer buffer
+def_native(buffer) {
+	variant(inline) {
+		type(Count);
+	};
+
+	variant(sized) {
+		argument(count);
+	};
+};
+
+@specializer pstring
+def_native(pstring) {
+	type(Count);
+};
+
+@specializer option
+def_native(option) {
+	type(Value);
+};
+
+@specializer array
+def_native(array) {
+	variant(inline) {
+		type(Count);
+
+		virtual_field(size) => Count;
+	};
+
+	variant(sized) {
+		argument(count);
+
+		virtual_field(size) => varint;
+	};
+
+	type(Value);
+};
+
+@specializer container
+def_native(container) {
+	body {
+		item(field) {
+			type(Value);
+		};
+
+		item(virtual_field) {
+			argument(value);
+
+			type(Value);
+		};
+	};
+};
+
+@specializer union
+def_native(union) {
+	body {
+		item(variant) {
+			argument(match);
+
+			type(Value) => void;
+		};
+
+		item(default) {
+			anonymous;
+
+			type(Value) => void;
+		};
+	};
+
+	variant(external) {
+		argument(tag);
+	};
+
+	variant(inline) {
+		type(Tag);
+	};
+};
+
+def_native(void) {
+	is_void;
+};
+
+def(Address) {
+	export;
+} => buffer(Count: varint);
+
+def(Header) {
+	export;
+} => union(Tag: u8) {
+	variant(request, match: 0) => container {
+		field(sender) => Address;
+		field(receiver) => Address;
+		field(service) => u32;
+		field(method) => varint;
+		field(rid) => option => varint;
+		field(body) => restBuffer;
+	};
+
+	variant(response, match: 1) => container {
+		field(rid) => varint;
+		field(from) => Address;
+		field(to) => Address;
+		field(error) => option => pstring(Count: varint);
+		field(body) => restBuffer;
+	};
+};
+
+namespace(bifrostlink) {
+	service(Internal) {
+		notification(add_forwarded, id: 0) {
+			field(to) => Address;
+			field(rtt) => varint;
+			field(path) => array(Count: varint) => Address;
+		};
+
+		notification(update_forwarded, id: 1) {
+			field(to) => Address;
+			field(rtt) => varint;
+			field(path) => array(Count: varint) => Address;
+		};
+
+		notification(remove_forwarded, id: 2) {
+			field(to) => Address;
+		};
+
+		notification(cancel_request, id: 3) {
+			field(rid) => varint;
+		};
+
+		notification(resource_dropped, id: 4) {
+			field(id) => varint;
+		};
+	};
+};
