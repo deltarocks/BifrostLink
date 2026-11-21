@@ -39,10 +39,42 @@ def_native(container) {
 	};
 };
 
+@specializer union
+def_native(union) {
+	body {
+		item(variant) {
+			argument(match);
+
+			type(Value) => void;
+		};
+
+		item(default) {
+			anonymous;
+
+			type(Value) => void;
+		};
+	};
+
+	variant(external) {
+		argument(tag);
+	};
+
+	variant(inline) {
+		type(Tag);
+	};
+};
+
+def_native(void) {
+	is_void;
+};
+
 @specializer resource
 def_native(resource) {
 	type(Value);
 };
+
+@specializer pipe
+def_native(pipe);
 
 namespace(test) {
 	service(Pinger) {
@@ -71,5 +103,33 @@ namespace(test) {
 		} => varint;
 
 		request(ask, id: 2) {} => resource => varint;
+	};
+
+	def(Stdio) {
+		export;
+	} => union(Tag: u8) {
+		variant(null, match: 0);
+
+		variant(pipe, match: 1) => pipe;
+	};
+
+	service(Piper) {
+		request(echo, id: 1) {
+			field(io) => pipe;
+		} => varint;
+
+		request(ignore, id: 2) {
+			field(io) => pipe;
+		} => varint;
+
+		request(hold, id: 3) {
+			field(io) => pipe;
+		} => varint;
+
+		request(spawn, id: 4) {
+			field(stdin) => Stdio;
+		} => varint;
+
+		request(offer, id: 5) {} => pipe;
 	};
 };

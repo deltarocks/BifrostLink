@@ -120,6 +120,21 @@ def(Header) {
 	};
 };
 
+def(PipeCandidate) {
+	export;
+} => container {
+	field(provider) => pstring(Count: varint);
+	field(ticket) => buffer(Count: varint);
+};
+
+def(PipeHandle) {
+	export;
+} => container {
+	field(id) => varint;
+	field(hint) => pstring(Count: varint);
+	field(candidates) => array(Count: varint) => PipeCandidate;
+};
+
 namespace(bifrostlink) {
 	service(Internal) {
 		notification(add_forwarded, id: 0) {
@@ -144,6 +159,16 @@ namespace(bifrostlink) {
 
 		notification(resource_dropped, id: 4) {
 			field(id) => varint;
+		};
+
+		notification(pipe_connected, id: 5) {
+			field(id) => varint;
+			field(provider) => pstring(Count: varint);
+		};
+
+		notification(pipe_failed, id: 6) {
+			field(id) => varint;
+			field(error) => pstring(Count: varint);
 		};
 	};
 };

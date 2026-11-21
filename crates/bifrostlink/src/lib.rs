@@ -16,6 +16,9 @@ mod packet;
 mod resource;
 pub use resource::{Resource, ResourceId};
 
+mod pipe;
+pub use pipe::{Pipe, PipeAccept, PipeOffer, PipeProvider, PipeStream};
+
 // pub(crate) mod polling;
 // pub use polling::request::PollingRequest;
 

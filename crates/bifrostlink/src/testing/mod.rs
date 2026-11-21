@@ -1,11 +1,18 @@
+use std::collections::HashMap;
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use pds_bytes_runtime::protobuf::{read_varint, write_varint};
+use tokio::io::DuplexStream;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::oneshot;
 
 use crate::error::{ListenerForYourRequestHasBeenDeadError, ResponseError};
-use crate::{pds, AddressT, Config, Port, Rpc, Rtt};
+use crate::{pds, AddressT, Config, PipeOffer, PipeProvider, PipeStream, Port, Rpc, Rtt};
 
 #[allow(
 	dead_code,
@@ -90,6 +97,87 @@ pub fn answering(rpc: &Rpc<TestConfig>) {
 
 pub fn pinger(rpc: &Rpc<TestConfig>, to: u32) -> pinger::Client<TestConfig> {
 	pinger::Client::new(rpc.remote(to))
+}
+
+#[derive(Clone, Default)]
+pub struct MemProvider {
+	waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<DuplexStream>>>>,
+	next: Arc<AtomicU64>,
+	delay: Option<Duration>,
+}
+impl MemProvider {
+	pub fn delayed(&self, delay: Duration) -> Self {
+		Self {
+			delay: Some(delay),
+			..self.clone()
+		}
+	}
+}
+impl PipeProvider<TestConfig> for MemProvider {
+	fn offer<'a>(
+		&'a self,
+		_to: &'a u32,
+		_hint: &'a str,
+	) -> BoxFuture<'a, io::Result<Option<PipeOffer>>> {
+		let key = self.next.fetch_add(1, Ordering::Relaxed);
+		let (tx, rx) = oneshot::channel();
+		self.waiting.lock().unwrap().insert(key, tx);
+		Box::pin(async move {
+			Ok(Some(PipeOffer {
+				ticket: key.to_be_bytes().to_vec(),
+				accept: Box::pin(async move {
+					rx.await
+						.map(PipeStream::new)
+						.map_err(|_| io::Error::other("mem pipe abandoned"))
+				}),
+			}))
+		})
+	}
+	fn connect<'a>(
+		&'a self,
+		_from: &'a u32,
+		ticket: &'a [u8],
+		_hint: &'a str,
+	) -> BoxFuture<'a, io::Result<PipeStream>> {
+		Box::pin(async move {
+			let key = u64::from_be_bytes(
+				ticket
+					.try_into()
+					.map_err(|_| io::Error::other("bad mem ticket"))?,
+			);
+			let tx = self
+				.waiting
+				.lock()
+				.unwrap()
+				.remove(&key)
+				.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such mem pipe"))?;
+			let (ours, theirs) = tokio::io::duplex(64 * 1024);
+			match self.delay {
+				Some(delay) => {
+					tokio::spawn(async move {
+						tokio::time::sleep(delay).await;
+						let _ = tx.send(theirs);
+					});
+				}
+				None => tx
+					.send(theirs)
+					.map_err(|_| io::Error::other("mem pipe accept gone"))?,
+			}
+			Ok(PipeStream::new(ours))
+		})
+	}
+}
+
+pub struct FailingProvider;
+impl PipeProvider<TestConfig> for FailingProvider {
+	fn connect<'a>(
+		&'a self,
+		_from: &'a u32,
+		_ticket: &'a [u8],
+		_hint: &'a str,
+	) -> BoxFuture<'a, io::Result<PipeStream>> {
+		Box::pin(async { Err(io::Error::other("refused by the test provider")) })
+	}
 }
 
 pub fn connect() -> (Port, Port) {

@@ -1,6 +1,6 @@
 use crate::generated::bifrostlink::internal::{
-	add_forwarded, cancel_request, method, remove_forwarded, resource_dropped, update_forwarded,
-	SERVICE_ID,
+	add_forwarded, cancel_request, method, pipe_connected, pipe_failed, remove_forwarded,
+	resource_dropped, update_forwarded, SERVICE_ID,
 };
 use crate::packet::{self, OutgoingMessage, RequestId};
 use crate::resource::ResourceId;
@@ -86,12 +86,46 @@ pub(crate) fn resource_dropped<A: AddressT>(me: &A, owner: &A, id: ResourceId) -
 	)
 }
 
+pub(crate) fn pipe_connected<A: AddressT>(
+	me: &A,
+	owner: &A,
+	id: ResourceId,
+	provider: &str,
+) -> OutgoingMessage<A> {
+	let value = pipe_connected::Request {
+		id: id.0,
+		provider: provider.to_owned(),
+	};
+	message(
+		me,
+		owner,
+		method::PIPE_CONNECTED,
+		&value,
+		pipe_connected::request::serialize,
+	)
+}
+
+pub(crate) fn pipe_failed<A: AddressT>(
+	me: &A,
+	owner: &A,
+	id: ResourceId,
+	error: &str,
+) -> OutgoingMessage<A> {
+	let value = pipe_failed::Request {
+		id: id.0,
+		error: error.to_owned(),
+	};
+	message(me, owner, method::PIPE_FAILED, &value, pipe_failed::request::serialize)
+}
+
 pub(crate) enum Incoming<A> {
 	AddForwarded { to: A, rtt: Rtt, path: Vec<A> },
 	UpdateForwarded { to: A, rtt: Rtt, path: Vec<A> },
 	RemoveForwarded { to: A },
 	CancelRequest { rid: RequestId },
 	ResourceDropped { id: ResourceId },
+	PipeConnected { id: ResourceId, provider: String },
+	PipeFailed { id: ResourceId, error: String },
 }
 
 fn rtt(value: u64) -> Rtt {
@@ -136,6 +170,20 @@ pub(crate) fn decode<A: AddressT>(method: u64, body: &[u8]) -> pds::Result<Incom
 			let r = decode_body(body, resource_dropped::request::deserialize)?;
 			Incoming::ResourceDropped {
 				id: ResourceId(r.id),
+			}
+		}
+		method::PIPE_CONNECTED => {
+			let r = decode_body(body, pipe_connected::request::deserialize)?;
+			Incoming::PipeConnected {
+				id: ResourceId(r.id),
+				provider: r.provider,
+			}
+		}
+		method::PIPE_FAILED => {
+			let r = decode_body(body, pipe_failed::request::deserialize)?;
+			Incoming::PipeFailed {
+				id: ResourceId(r.id),
+				error: r.error,
 			}
 		}
 		_ => return Err(pds::Error::InvalidValue),

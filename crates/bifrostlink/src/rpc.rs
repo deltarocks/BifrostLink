@@ -1,6 +1,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::io;
 use std::sync::{Arc, RwLock, Weak};
 
 use crate::connection::{Connection, ConnectionMessage};
@@ -9,12 +10,13 @@ use crate::event::RootEvent;
 use crate::generated::view::Header;
 use crate::internal::{self, Incoming};
 use crate::packet::{self, OutgoingMessage, RequestId};
+use crate::pipe::{Forget, Outcome, Pipe, PipeAccept, PipeHost, PipeProvider, PipeStream};
 use crate::resource::{self, Cleanup, RegisterResources, ResourceId};
 // use crate::polling::notification::OpaquePollingNotification;
 // use crate::polling::request::OpaquePollingRequest;
 use crate::route::{RouteEvent, RouteSet, Rtt};
 use crate::util::AbortOnDrop;
-use crate::{decode_address, decode_body, pds, Config, Port};
+use crate::{decode_address, decode_body, encode_address, pds, Config, Port};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::Future;
@@ -91,6 +93,60 @@ pub(crate) struct RpcInner<C: Config> {
 	resources: HashMap<ResourceId, (C::Address, Cleanup)>,
 
 	parked: HashMap<C::Address, VecDeque<Bytes>>,
+
+	pipe_providers: Vec<(&'static str, i32, Arc<dyn PipeProvider<C>>)>,
+	offered_pipes: HashMap<ResourceId, OfferedPipe<C::Address>>,
+}
+
+struct OfferedPipe<Address> {
+	peer: Address,
+	outcome: tokio::sync::mpsc::UnboundedSender<Outcome>,
+}
+
+struct Host<C: Config> {
+	rpc: Weak<RwLock<RpcInner<C>>>,
+	me: C::Address,
+	peer: C::Address,
+	tx: Sender<RootEvent<C::Address>>,
+}
+impl<C: Config> PipeHost for Host<C> {
+	fn connect<'a>(
+		&'a self,
+		provider: &'a str,
+		ticket: &'a [u8],
+		hint: &'a str,
+	) -> Option<BoxFuture<'a, io::Result<PipeStream>>> {
+		let rpc = self.rpc.upgrade()?;
+		let provider = rpc
+			.read()
+			.expect("read")
+			.pipe_providers
+			.iter()
+			.find(|(name, ..)| *name == provider)?
+			.2
+			.clone();
+		Some(Box::pin(async move {
+			provider.connect(&self.peer, ticket, hint).await
+		}))
+	}
+	fn report(&self, id: ResourceId, result: Result<&str, &str>) {
+		let message = match result {
+			Ok(provider) => internal::pipe_connected(&self.me, &self.peer, id, provider),
+			Err(error) => internal::pipe_failed(&self.me, &self.peer, id, error),
+		};
+		if self.tx.send(message.into()).is_err() {
+			warn!("pipe {id:?} outcome lost: the rpc stopped");
+		}
+	}
+}
+
+fn pipe_host<C: Config>(
+	rpc: Weak<RwLock<RpcInner<C>>>,
+	me: C::Address,
+	peer: C::Address,
+	tx: Sender<RootEvent<C::Address>>,
+) -> Arc<dyn PipeHost> {
+	Arc::new(Host { rpc, me, peer, tx })
 }
 
 struct PendingResponse<C: Config> {
@@ -107,9 +163,10 @@ pub struct Encoded {
 }
 
 fn encode<E: From<pds::Error>>(
+	destination: Vec<u8>,
 	serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
 ) -> Result<Encoded, E> {
-	let (body, parked) = resource::with_encode(|| {
+	let (body, parked) = resource::with_encode(destination, || {
 		let mut output = pds::Output::new();
 		serialize(&mut output).map(|()| output.into_inner())
 	});
@@ -125,6 +182,7 @@ fn encode<E: From<pds::Error>>(
 }
 
 pub struct Call<C: Config> {
+	rpc: Weak<RwLock<RpcInner<C>>>,
 	me: C::Address,
 	from: C::Address,
 	body: Bytes,
@@ -136,7 +194,13 @@ impl<C: Config> Call<C> {
 		deserialize: impl FnOnce(&mut pds::Input<'_>) -> pds::Result<T>,
 	) -> Result<T, C::Error> {
 		let make = resource::drop_notifier::<C>(self.me.clone(), self.from.clone(), self.tx.clone());
-		resource::with_decode(make, || decode_body(&self.body, deserialize)).map_err(|e| {
+		let pipes = pipe_host(
+			self.rpc.clone(),
+			self.me.clone(),
+			self.from.clone(),
+			self.tx.clone(),
+		);
+		resource::with_decode(make, pipes, || decode_body(&self.body, deserialize)).map_err(|e| {
 			warn!("malformed message from {:?}: {e}", self.from);
 			e.into()
 		})
@@ -145,7 +209,7 @@ impl<C: Config> Call<C> {
 		&self,
 		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
 	) -> Result<Encoded, C::Error> {
-		encode(serialize)
+		encode(encode_address(&self.from), serialize)
 	}
 }
 
@@ -426,6 +490,13 @@ impl<C: Config> RpcInner<C> {
 	}
 	fn on_unreachable(&mut self, to: C::Address) {
 		self.responses.retain(|_, pending| pending.target != to);
+		self.offered_pipes.retain(|_, pipe| {
+			if pipe.peer != to {
+				return true;
+			}
+			let _ = pipe.outcome.send(Outcome::Unreachable);
+			false
+		});
 		let cleanups: Vec<Cleanup> = {
 			let dead: Vec<ResourceId> = self
 				.resources
@@ -476,8 +547,38 @@ impl<C: Config> RpcInner<C> {
 				self.received_resource_dropped(source, id);
 				return;
 			}
+			Incoming::PipeConnected { id, provider } => {
+				self.received_pipe_outcome(source, id, Outcome::Connected(provider));
+				return;
+			}
+			Incoming::PipeFailed { id, error } => {
+				self.received_pipe_outcome(source, id, Outcome::Failed(error));
+				return;
+			}
 		};
 		self.apply(events);
+	}
+	fn received_pipe_outcome(&mut self, source: C::Address, id: ResourceId, outcome: Outcome) {
+		match self.offered_pipes.entry(id) {
+			Entry::Occupied(e) if e.get().peer == source => {
+				let _ = e.remove().outcome.send(outcome);
+			}
+			Entry::Occupied(_) => warn!("pipe {id:?} outcome from {source:?}, which it wasn't offered to"),
+			Entry::Vacant(_) => debug!("pipe {id:?} outcome from {source:?} arrived after it was settled"),
+		}
+	}
+	fn add_pipe_provider(
+		&mut self,
+		name: &'static str,
+		priority: i32,
+		provider: Arc<dyn PipeProvider<C>>,
+	) {
+		assert!(
+			self.pipe_providers.iter().all(|(n, ..)| *n != name),
+			"pipe provider {name} is already registered"
+		);
+		self.pipe_providers.push((name, priority, provider));
+		self.pipe_providers.sort_by_key(|(_, priority, _)| std::cmp::Reverse(*priority));
 	}
 	pub fn handle_register_resources(&mut self, reg: RegisterResources<C::Address>) {
 		for (id, cleanup) in reg.items {
@@ -602,6 +703,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 				.get(&(service, method))
 				.cloned();
 			let call = Call {
+				rpc: Arc::downgrade(&inner),
 				me: me.clone(),
 				from: sender.clone(),
 				body: message.slice_ref(request.body),
@@ -789,7 +891,7 @@ impl<C: Config> Remote<C> {
 		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
 		deserialize: impl FnOnce(&mut pds::Input<'_>) -> pds::Result<T>,
 	) -> Result<T, C::Error> {
-		let encoded = encode::<C::Error>(serialize)?;
+		let encoded = encode::<C::Error>(encode_address(&self.address), serialize)?;
 		let (ch, mut guard, me, tx) = {
 			let mut inner = self.rpc.inner.write().expect("write");
 			let me = inner.me.clone();
@@ -801,8 +903,10 @@ impl<C: Config> Remote<C> {
 		guard.defuse();
 		match res {
 			Ok(Ok(body)) => {
-				let make = resource::drop_notifier::<C>(me, self.address.clone(), tx);
-				resource::with_decode(make, || decode_body(&body, deserialize)).map_err(Into::into)
+				let make = resource::drop_notifier::<C>(me.clone(), self.address.clone(), tx.clone());
+				let pipes = pipe_host(Arc::downgrade(&self.rpc.inner), me, self.address.clone(), tx);
+				resource::with_decode(make, pipes, || decode_body(&body, deserialize))
+					.map_err(Into::into)
 			}
 			Ok(Err(e)) => Err(e),
 			Err(_) => Err(From::from(ListenerForYourRequestHasBeenDeadError)),
@@ -816,10 +920,59 @@ impl<C: Config> Remote<C> {
 		method: u64,
 		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
 	) -> Result<(), C::Error> {
-		let encoded = encode::<C::Error>(serialize)?;
+		let encoded = encode::<C::Error>(encode_address(&self.address), serialize)?;
 		let mut inner = self.rpc.inner.write().expect("write");
 		inner.notify(self.address.clone(), service, method, encoded);
 		Ok(())
+	}
+
+	pub async fn pipe(&self, hint: &str) -> io::Result<(Pipe, PipeAccept)> {
+		let providers = self.rpc.inner.read().expect("read").pipe_providers.clone();
+		let mut chosen = None;
+		for (name, _, provider) in providers {
+			match provider.offer(&self.address, hint).await {
+				Ok(Some(offer)) => {
+					chosen = Some((name, offer));
+					break;
+				}
+				Ok(None) => {}
+				Err(e) => warn!(
+					"pipe provider {name} could not offer a pipe to {:?}: {e}",
+					self.address
+				),
+			}
+		}
+		let Some((name, offer)) = chosen else {
+			return Err(io::Error::new(
+				io::ErrorKind::NotConnected,
+				format!("no pipe provider can reach {:?}", self.address),
+			));
+		};
+		let id = resource::next_id();
+		let (outcome_tx, outcome) = unbounded_channel();
+		let tx = {
+			let mut inner = self.rpc.inner.write().expect("write");
+			inner.offered_pipes.insert(
+				id,
+				OfferedPipe {
+					peer: self.address.clone(),
+					outcome: outcome_tx,
+				},
+			);
+			inner.tx.clone()
+		};
+		let forget: Forget = Arc::new(move || {
+			let _ = tx.send(RootEvent::PipeForget(id));
+		});
+		let pipe = Pipe::offered(
+			id,
+			encode_address(&self.address),
+			hint,
+			vec![(name.to_owned(), offer.ticket)],
+			forget.clone(),
+		);
+		let accept = PipeAccept::new(vec![(name.to_owned(), offer.accept)], outcome, forget);
+		Ok((pipe, accept))
 	}
 }
 
@@ -886,6 +1039,9 @@ impl<C: Config> Rpc<C> {
 					RootEvent::OutgoingMessage(out) => {
 						inner.write().expect("write").deliver(out.to, out.message);
 					}
+					RootEvent::PipeForget(id) => {
+						inner.write().expect("write").offered_pipes.remove(&id);
+					}
 				}
 			}
 			warn!("rpc worker finished")
@@ -907,6 +1063,8 @@ impl<C: Config> Rpc<C> {
 			last_request_id: Default::default(),
 			resources: Default::default(),
 			parked: Default::default(),
+			pipe_providers: Vec::new(),
+			offered_pipes: Default::default(),
 		}));
 		set_pending
 			.send(inner.clone())
@@ -962,6 +1120,18 @@ impl<C: Config> Rpc<C> {
 			method,
 			Endpoint::Notification { blocking, handler },
 		);
+	}
+
+	pub fn add_pipe_provider(
+		&self,
+		name: &'static str,
+		priority: i32,
+		provider: impl PipeProvider<C>,
+	) {
+		self.inner
+			.write()
+			.expect("write")
+			.add_pipe_provider(name, priority, Arc::new(provider));
 	}
 
 	pub async fn wait_for_connection_to(&self, address: C::Address) -> Result<(), WaitError> {

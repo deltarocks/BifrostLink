@@ -1,6 +1,7 @@
 use crate::{
 	connection::{ConnectionEnding, ConnectionMessage},
 	packet::OutgoingMessage,
+	resource::ResourceId,
 };
 
 pub enum RootEvent<Address> {
@@ -10,6 +11,8 @@ pub enum RootEvent<Address> {
 	OutgoingMessage(OutgoingMessage<Address>),
 
 	NotifyConnectionWaiters(Address),
+
+	PipeForget(ResourceId),
 }
 macro_rules! fr {
     ($($ident:ident),+) => {$(

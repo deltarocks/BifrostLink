@@ -3,12 +3,13 @@ use std::fmt;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::mpsc::UnboundedSender as Sender;
 use tracing::warn;
 
 use crate::event::RootEvent;
+use crate::pipe::PipeHost;
 use crate::{internal, Config};
 
 pub(crate) type Cleanup = Box<dyn FnOnce() + Send + Sync>;
@@ -25,8 +26,22 @@ static NEXT_RESOURCE_ID: AtomicU64 = AtomicU64::new(1);
 thread_local! {
 	// Set during encode, drained into resource registry afterwards
 	static SER_PARKED: RefCell<Option<Vec<(ResourceId, Cleanup)>>> = const { RefCell::new(None) };
+	static SER_DEST: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
 	// Set during decode, Resource::deserialize pulls drop notifier from here
 	static DE_MAKE_DROP: RefCell<Option<MakeDrop>> = const { RefCell::new(None) };
+	static DE_PIPES: RefCell<Option<Arc<dyn PipeHost>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn next_id() -> ResourceId {
+	ResourceId(NEXT_RESOURCE_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+pub(crate) fn destination<R>(f: impl FnOnce(Option<&Vec<u8>>) -> R) -> R {
+	SER_DEST.with(|d| f(d.borrow().as_ref()))
+}
+
+pub(crate) fn pipe_host() -> Option<Arc<dyn PipeHost>> {
+	DE_PIPES.with(|p| p.borrow().clone())
 }
 
 /// A handle to a resource owned elsewhere (or here, until serialized).
@@ -66,9 +81,7 @@ impl<T> Resource<T> {
 	}
 
 	fn id(&self) -> ResourceId {
-		*self
-			.id
-			.get_or_init(|| ResourceId(NEXT_RESOURCE_ID.fetch_add(1, Ordering::Relaxed)))
+		*self.id.get_or_init(next_id)
 	}
 }
 
@@ -151,31 +164,38 @@ pub(crate) struct RegisterResources<Address> {
 	pub(crate) items: Vec<(ResourceId, Cleanup)>,
 }
 
-pub(crate) fn with_encode<R>(f: impl FnOnce() -> R) -> (R, Vec<(ResourceId, Cleanup)>) {
+pub(crate) fn with_encode<R>(
+	destination: Vec<u8>,
+	f: impl FnOnce() -> R,
+) -> (R, Vec<(ResourceId, Cleanup)>) {
 	struct Guard;
 	impl Drop for Guard {
 		fn drop(&mut self) {
 			SER_PARKED.with(|p| *p.borrow_mut() = None);
+			SER_DEST.with(|d| *d.borrow_mut() = None);
 		}
 	}
 	SER_PARKED.with(|p| {
 		let prev = p.borrow_mut().replace(Vec::new());
 		debug_assert!(prev.is_none(), "nested with_encode");
 	});
+	SER_DEST.with(|d| *d.borrow_mut() = Some(destination));
 	let _g = Guard;
 	let r = f();
 	let parked = SER_PARKED.with(|p| p.borrow_mut().take().unwrap_or_default());
 	(r, parked)
 }
 
-pub(crate) fn with_decode<R>(make: MakeDrop, f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_decode<R>(make: MakeDrop, pipes: Arc<dyn PipeHost>, f: impl FnOnce() -> R) -> R {
 	struct Guard;
 	impl Drop for Guard {
 		fn drop(&mut self) {
 			DE_MAKE_DROP.with(|m| *m.borrow_mut() = None);
+			DE_PIPES.with(|p| *p.borrow_mut() = None);
 		}
 	}
 	DE_MAKE_DROP.with(|m| *m.borrow_mut() = Some(make));
+	DE_PIPES.with(|p| *p.borrow_mut() = Some(pipes));
 	let _g = Guard;
 	f()
 }
@@ -457,7 +477,7 @@ mod tests {
 	fn double_serialize_errors() {
 		let res = Resource::new(1u64, || {});
 		let mut output = crate::pds::Output::new();
-		let (results, _parked) = super::with_encode(|| {
+		let (results, _parked) = super::with_encode(vec![], || {
 			let first = super::wire::serialize(&res, &mut output);
 			let second = super::wire::serialize(&res, &mut output);
 			(first, second)
@@ -471,7 +491,7 @@ mod tests {
 		let res = Resource::new(1u64, || {});
 		let size = super::wire::id_size(&res);
 		let mut output = crate::pds::Output::new();
-		let (result, _parked) = super::with_encode(|| super::wire::serialize(&res, &mut output));
+		let (result, _parked) = super::with_encode(vec![], || super::wire::serialize(&res, &mut output));
 		result.expect("serialized");
 		assert_eq!(output.into_inner().len(), size);
 	}
