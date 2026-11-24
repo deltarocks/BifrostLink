@@ -4,8 +4,8 @@ use std::process::Stdio;
 
 use bifrostlink::Port;
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::process::{ChildStdout, Command};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::process::Command;
 use tokio::task::spawn_blocking;
 use tokio::{join, spawn};
 use tracing::{debug, error};
@@ -46,7 +46,7 @@ fn write_bytes_sync<W: Write>(mut stdin: W, msg: Bytes) -> io::Result<()> {
 			"message shouldn't be larger than 4GB",
 		)
 	})?;
-	let len = u32::to_be_bytes(len);
+	let len = u32::to_le_bytes(len);
 	stdin.write_all(&len)?;
 	stdin.write_all(&msg)?;
 	Ok(())
@@ -59,7 +59,7 @@ async fn write_bytes<W: AsyncWrite>(stdin: W, msg: Bytes) -> io::Result<()> {
 			"message shouldn't be larger than 4GB",
 		)
 	})?;
-	let len = u32::to_be_bytes(len);
+	let len = u32::to_le_bytes(len);
 	stdin.write_all(&len).await?;
 	stdin.write_all(&msg).await?;
 	Ok(())
@@ -67,15 +67,15 @@ async fn write_bytes<W: AsyncWrite>(stdin: W, msg: Bytes) -> io::Result<()> {
 fn read_bytes_sync<R: Read>(mut stdout: R) -> io::Result<BytesMut> {
 	let mut size = [0; 4];
 	stdout.read_exact(&mut size)?;
-	let size = u32::from_ne_bytes(size) as usize;
+	let size = u32::from_le_bytes(size) as usize;
 	let mut buf = BytesMut::zeroed(size);
 	stdout.read_exact(&mut buf)?;
 	Ok(buf)
 }
-async fn read_bytes(stdout: &mut ChildStdout) -> io::Result<BytesMut> {
+async fn read_bytes<R: AsyncRead + Unpin>(stdout: &mut R) -> io::Result<BytesMut> {
 	let mut size = [0; 4];
 	stdout.read_exact(&mut size).await?;
-	let size = u32::from_ne_bytes(size) as usize;
+	let size = u32::from_le_bytes(size) as usize;
 	let mut buf = BytesMut::zeroed(size);
 	stdout.read_exact(&mut buf).await?;
 	Ok(buf)
@@ -83,7 +83,7 @@ async fn read_bytes(stdout: &mut ChildStdout) -> io::Result<BytesMut> {
 
 /// Run if this process is intended to be started as native messaging plugin.
 /// stdin/stdout will be unusable after performing this call.
-pub fn native_messaging_port() -> Port {
+pub fn binary_native_messaging_port() -> Port {
 	Port::new(|mut rx, tx| async move {
 		let stdout_printer = spawn_blocking(move || {
 			let mut stdout = std::io::stdout().lock();
@@ -127,7 +127,7 @@ pub fn native_messaging_port() -> Port {
 }
 
 // FIXME: Windows is not supported due to missing _setmode calls.
-pub async fn start_native_messaging_extension(mut cmd: Command) -> io::Result<Port> {
+pub async fn start_binary_native_messaging_extension(mut cmd: Command) -> io::Result<Port> {
 	cmd.stdin(Stdio::piped());
 	cmd.stdout(Stdio::piped());
 	cmd.stderr(Stdio::inherit());
@@ -166,4 +166,28 @@ pub async fn start_native_messaging_extension(mut cmd: Command) -> io::Result<Po
 		a.unwrap();
 		b.unwrap();
 	}))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn sync_frames_are_little_endian() {
+		let mut out = Vec::new();
+		write_bytes_sync(&mut out, Bytes::from_static(b"abc")).unwrap();
+		assert_eq!(out, b"\x03\x00\x00\x00abc");
+		assert_eq!(&read_bytes_sync(out.as_slice()).unwrap()[..], b"abc");
+	}
+
+	#[tokio::test]
+	async fn async_frames_are_little_endian() {
+		let mut out = Vec::new();
+		write_bytes(&mut out, Bytes::from(vec![7; 258]))
+			.await
+			.unwrap();
+		assert_eq!(&out[..4], &[0x02, 0x01, 0x00, 0x00]);
+		let read = read_bytes(&mut out.as_slice()).await.unwrap();
+		assert_eq!(&read[..], &[7; 258][..]);
+	}
 }
