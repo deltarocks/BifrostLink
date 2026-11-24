@@ -211,7 +211,7 @@ fn service(s: &ServiceData, located: &Located, output: &mut GeneratorOutput) -> 
 	);
 	output.insert(
 		service_file,
-		tokens.to_file_string().context("formatting the service")?,
+		pds2_core::generator::render(&tokens).context("formatting the service")?,
 	);
 	let index = output.entry(file("mod.ts")).or_default();
 	if !index.is_empty() && !index.ends_with('\n') {
