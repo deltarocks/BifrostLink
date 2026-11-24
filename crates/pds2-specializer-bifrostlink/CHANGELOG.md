@@ -2,6 +2,20 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.1.3] 2026-11-24
+
+### Added features
+
+- Disable fmt for codegen outut
+- Pretty generated code
+- Use import type for types
+
+### Dependencies
+
+- Updated `pds2-core` to 0.2.1
+- Updated `pds2-specializer-bytes` to 0.1.3
+- Updated `pds2-specializer-protodef` to 0.1.3
+
 ## [v0.1.2] 2026-11-24
 
 ### Added features
