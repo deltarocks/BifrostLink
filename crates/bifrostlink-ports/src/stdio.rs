@@ -44,7 +44,7 @@ pub fn from_stdio() -> Port {
 					}
 					break;
 				}
-				if tx.send(buf.freeze()).is_err() {
+				if tx.send(buf.freeze()).await.is_err() {
 					break;
 				}
 			}

@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "bifrostlink"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "futures",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "bifrostlink-ports"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "bifrostlink",
  "bytes",

@@ -2,6 +2,40 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.0] 2026-11-24
+
+### Breaking changes
+
+- Webext messaging
+- Backpressure for inbound packets and slow peers
+
+### Added features
+
+- Webext messaging
+- Update typescript version
+- Backpressure for inbound packets and slow peers
+
+### Dependencies
+
+- Updated `bifrostlink` to 0.4.0
+
+## [v0.3.0] 2026-11-24
+
+### Breaking changes
+
+- Webext messaging
+- Backpressure for inbound packets and slow peers
+
+### Added features
+
+- Webext messaging
+- Update typescript version
+- Backpressure for inbound packets and slow peers
+
+### Dependencies
+
+- Updated `bifrostlink` to 0.4.0
+
 ## [v0.2.9] 2026-11-23
 
 ### Other changes

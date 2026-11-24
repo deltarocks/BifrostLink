@@ -4,37 +4,36 @@ use bifrostlink::Port;
 use bytes::Bytes;
 use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
 use tokio::select;
-use tokio::sync::mpsc::{Receiver, UnboundedSender};
+use tokio::sync::mpsc::{Receiver, Sender};
 use tracing::{debug, error};
 
 pub fn from_stream<S, E>(stream: S) -> Port
 where
 	S: Stream<Item = Result<Bytes, E>> + Sink<Bytes> + Send + 'static,
-	E: Display + 'static,
+	E: Display + Send + 'static,
 	<S as Sink<Bytes>>::Error: Display,
 {
 	Port::new(|rx, tx| run(stream, rx, tx))
 }
 
-async fn run<S, E>(stream: S, mut rx: Receiver<Bytes>, tx: UnboundedSender<Bytes>)
+async fn run<S, E>(stream: S, mut rx: Receiver<Bytes>, tx: Sender<Bytes>)
 where
 	S: Stream<Item = Result<Bytes, E>> + Sink<Bytes>,
-	E: Display,
+	E: Display + Send,
 	<S as Sink<Bytes>>::Error: Display,
 {
 	let (mut sink, mut stream) = stream.split();
 	let input = async move {
 		while let Some(item) = stream.next().await {
-			match item {
-				Ok(msg) => {
-					if tx.send(msg).is_err() {
-						break;
-					}
-				}
+			let msg = match item {
+				Ok(msg) => msg,
 				Err(e) => {
 					error!("stream read failed: {e}");
 					break;
 				}
+			};
+			if tx.send(msg).await.is_err() {
+				break;
 			}
 		}
 		debug!("input stream end");
@@ -63,7 +62,7 @@ mod tests {
 	use std::task::{Context, Poll};
 
 	use futures::channel::mpsc::{self, SendError};
-	use tokio::sync::mpsc::{channel, unbounded_channel};
+	use tokio::sync::mpsc::channel;
 	use tokio::task::JoinHandle;
 
 	use super::*;
@@ -107,7 +106,7 @@ mod tests {
 		remote_tx: mpsc::UnboundedSender<Result<Bytes, String>>,
 		remote_rx: mpsc::UnboundedReceiver<Bytes>,
 		port_tx: tokio::sync::mpsc::Sender<Bytes>,
-		port_rx: tokio::sync::mpsc::UnboundedReceiver<Bytes>,
+		port_rx: tokio::sync::mpsc::Receiver<Bytes>,
 		task: JoinHandle<()>,
 	}
 
@@ -124,7 +123,7 @@ mod tests {
 	fn start() -> Harness {
 		let (stream, remote_tx, remote_rx) = pair();
 		let (port_tx, rx) = channel(1);
-		let (tx, port_rx) = unbounded_channel();
+		let (tx, port_rx) = channel(16);
 		let task = tokio::spawn(run(stream, rx, tx));
 		Harness {
 			remote_tx,

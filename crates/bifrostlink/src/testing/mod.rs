@@ -267,7 +267,7 @@ pub fn connect_throttled(per_message: Duration) -> (Port, Port) {
 		};
 		let down = async move {
 			while let Some(m) = b_out_rx.recv().await {
-				let _ = tx.send(m);
+				let _ = tx.send(m).await;
 			}
 		};
 		tokio::select! {
@@ -279,7 +279,7 @@ pub fn connect_throttled(per_message: Duration) -> (Port, Port) {
 		loop {
 			tokio::select! {
 				msg = rx.recv() => match msg { Some(m) => { let _ = b_out.send(m); }, None => break },
-				msg = a_out_rx.recv() => match msg { Some(m) => { let _ = tx.send(m); }, None => break },
+				msg = a_out_rx.recv() => match msg { Some(m) => { let _ = tx.send(m).await; }, None => break },
 			}
 		}
 	});
@@ -294,7 +294,7 @@ pub fn connect() -> (Port, Port) {
 		loop {
 			tokio::select! {
 				msg = rx.recv() => match msg { Some(m) => { let _ = a_out.send(m); }, None => break },
-				msg = b_out_rx.recv() => match msg { Some(m) => { let _ = tx.send(m); }, None => break },
+				msg = b_out_rx.recv() => match msg { Some(m) => { let _ = tx.send(m).await; }, None => break },
 			}
 		}
 	});
@@ -302,7 +302,7 @@ pub fn connect() -> (Port, Port) {
 		loop {
 			tokio::select! {
 				msg = rx.recv() => match msg { Some(m) => { let _ = b_out.send(m); }, None => break },
-				msg = a_out_rx.recv() => match msg { Some(m) => { let _ = tx.send(m); }, None => break },
+				msg = a_out_rx.recv() => match msg { Some(m) => { let _ = tx.send(m).await; }, None => break },
 			}
 		}
 	});

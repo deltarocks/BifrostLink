@@ -43,7 +43,7 @@ pub fn from_socket(mut socket: UnixStream) -> Port {
 			loop {
 				match read_bytes(&mut srx).await {
 					Ok(buf) => {
-						if tx.send(buf.freeze()).is_err() {
+						if tx.send(buf.freeze()).await.is_err() {
 							break;
 						}
 					}

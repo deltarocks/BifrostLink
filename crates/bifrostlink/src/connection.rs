@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::sync::mpsc::{Sender, UnboundedSender};
+use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
 use crate::{AddressT, Port, event::RootEvent, outbox::Outbox, util::AbortOnDrop};
@@ -31,33 +32,52 @@ impl<Address: AddressT> Connection<Address> {
 			abort_handle: port_abort,
 		} = port;
 
+		let outbox = Arc::new(Outbox::default());
 		let packet_source = address.clone();
-		let join_handle = tokio::task::spawn(async move {
-			while let Some(input) = receiver.recv().await {
+		let join_handle = tokio::task::spawn({
+			let outbox = outbox.clone();
+			async move {
+				loop {
+					let input = tokio::select! {
+						input = receiver.recv() => input,
+						_ = outbox.closed() => None,
+					};
+					let Some(input) = input else {
+						break;
+					};
+					let (done, processed) = oneshot::channel();
+					if let Err(e) = output.send(
+						ConnectionMessage {
+							packet_source: packet_source.clone(),
+							message: input,
+							done,
+						}
+						.into(),
+					) {
+						warn!("port to rpc sender failed: {e}");
+						break;
+					}
+					tokio::select! {
+						_ = processed => {}
+						_ = outbox.closed() => break,
+					}
+				}
+				if outbox.overflowed() {
+					warn!("{packet_source:?} stopped reading, dropping its connection");
+				}
+				debug!("port data ended");
 				if let Err(e) = output.send(
-					ConnectionMessage {
-						packet_source: packet_source.clone(),
-						message: input,
+					ConnectionEnding {
+						from: packet_source,
 					}
 					.into(),
 				) {
-					warn!("port to rpc sender failed: {e}");
-					break;
+					warn!("port to rpc ending sender failed: {e}");
 				}
-			}
-			debug!("port data ended");
-			if let Err(e) = output.send(
-				ConnectionEnding {
-					from: packet_source,
-				}
-				.into(),
-			) {
-				warn!("port to rpc ending sender failed: {e}");
 			}
 		});
 		let abort = AbortOnDrop(join_handle.abort_handle());
 
-		let outbox = Arc::new(Outbox::default());
 		let pump = tokio::task::spawn({
 			let outbox = outbox.clone();
 			let sender = sender.clone();
@@ -99,6 +119,7 @@ pub struct ConnectionMessage<Address> {
 	/// Not the one, from which the message is originally set from
 	pub(crate) packet_source: Address,
 	pub(crate) message: Bytes,
+	pub(crate) done: oneshot::Sender<()>,
 }
 #[derive(Debug)]
 pub struct ConnectionEnding<Address> {

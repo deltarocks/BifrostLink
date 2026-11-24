@@ -6,7 +6,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, stdin, stdout};
 use tokio::process::Command;
 use tokio::select;
-use tokio::sync::mpsc::{Receiver, UnboundedSender};
+use tokio::sync::mpsc::{Receiver, Sender};
 use tracing::{debug, error};
 
 use crate::k8;
@@ -60,12 +60,8 @@ async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, msg: &[u8]) -> io:
 	writer.flush().await
 }
 
-async fn run<R, W>(
-	mut reader: R,
-	mut writer: W,
-	mut rx: Receiver<Bytes>,
-	tx: UnboundedSender<Bytes>,
-) where
+async fn run<R, W>(mut reader: R, mut writer: W, mut rx: Receiver<Bytes>, tx: Sender<Bytes>)
+where
 	R: AsyncRead + Unpin,
 	W: AsyncWrite + Unpin,
 {
@@ -73,7 +69,7 @@ async fn run<R, W>(
 		loop {
 			match read_message(&mut reader).await {
 				Ok(msg) => {
-					if tx.send(msg).is_err() {
+					if tx.send(msg).await.is_err() {
 						break;
 					}
 				}
@@ -132,7 +128,7 @@ pub async fn start_browser_native_messaging_extension(mut cmd: Command) -> io::R
 #[cfg(test)]
 mod tests {
 	use tokio::io::duplex;
-	use tokio::sync::mpsc::{channel, unbounded_channel};
+	use tokio::sync::mpsc::channel;
 
 	use super::*;
 
@@ -221,7 +217,7 @@ mod tests {
 		let (host_in, _browser_out) = duplex(1024);
 		let (host_out, mut browser_in) = duplex(1024);
 		let (port_tx, rx) = channel(1);
-		let (tx, _port_rx) = unbounded_channel();
+		let (tx, _port_rx) = channel(16);
 		let task = tokio::spawn(run(host_in, host_out, rx, tx));
 
 		port_tx
@@ -240,7 +236,7 @@ mod tests {
 		let (host_in, mut browser_out) = duplex(1024);
 		let (host_out, mut browser_in) = duplex(1024);
 		let (port_tx, rx) = channel(1);
-		let (tx, mut port_rx) = unbounded_channel();
+		let (tx, mut port_rx) = channel(16);
 		let task = tokio::spawn(run(host_in, host_out, rx, tx));
 
 		browser_out.write_all(&frame(LATIN1_JSON)).await.unwrap();

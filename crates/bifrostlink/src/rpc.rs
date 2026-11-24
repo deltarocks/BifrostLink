@@ -803,6 +803,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 	let ConnectionMessage {
 		packet_source,
 		message,
+		done: _done,
 	} = input;
 	let header = match packet::decode(&message) {
 		Ok(v) => v,
@@ -1556,7 +1557,7 @@ mod tests {
 
 	use bytes::Bytes;
 	use pds_bytes_runtime::protobuf::write_varint;
-	use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+	use tokio::sync::mpsc::{Receiver, UnboundedReceiver, unbounded_channel};
 	use tokio::time::{sleep, timeout};
 
 	use super::{Encoded, MAX_REQUEST_ID};
@@ -1792,7 +1793,7 @@ mod tests {
 		let events = inner.set.advertised(from, to, Rtt(rtt), vec![to]);
 		inner.apply(events);
 	}
-	async fn forwarded_rid(rx: &mut UnboundedReceiver<Bytes>, to: u32) -> RequestId {
+	async fn forwarded_rid(rx: &mut Receiver<Bytes>, to: u32) -> RequestId {
 		loop {
 			let bytes = timeout(WAIT, rx.recv())
 				.await
@@ -1877,6 +1878,78 @@ mod tests {
 			.expect("completed")
 			.expect("joined");
 		assert_eq!(result.expect("response"), 2);
+	}
+
+	#[tokio::test]
+	async fn stalled_peer_is_dropped() {
+		let a = Rpc::<TestConfig>::new(1);
+		let deaf = Port::new(|rx, tx| async move {
+			let _held = (rx, tx);
+			std::future::pending::<()>().await
+		});
+		a.add_direct(2, deaf, Rtt(0));
+		assert!(has(&a, 2));
+		let remote = a.remote(2);
+		for _ in 0..(crate::outbox::CONTROL_HIGH / (64 << 10) + 4) {
+			remote
+				.__notify(pinger::SERVICE_ID, pinger::method::SEEN, |output| {
+					output.write(&[0; 64 << 10]);
+					Ok(())
+				})
+				.expect("queued");
+		}
+		timeout(WAIT, async {
+			while has(&a, 2) {
+				sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("the deaf peer was dropped");
+	}
+
+	struct Stuck;
+	impl pinger::Server<TestConfig> for Stuck {
+		async fn ping(&self, _from: u32, value: u64) -> Result<u64, crate::testing::TestError> {
+			Ok(value)
+		}
+		async fn seen(&self, _from: u32, _value: u64) {
+			std::future::pending::<()>().await
+		}
+	}
+
+	#[tokio::test]
+	async fn inbound_is_bounded_while_the_rpc_is_busy() {
+		let b = Rpc::<TestConfig>::new(2);
+		pinger::Server::register_endpoints(Stuck, &b);
+		let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let port = Port::new({
+			let accepted = accepted.clone();
+			move |rx, tx| async move {
+				let _rx = rx;
+				for i in 0..1000u64 {
+					let message = packet::request(
+						&1u32,
+						&2u32,
+						pinger::SERVICE_ID,
+						pinger::method::SEEN,
+						None,
+						&varint(i),
+					)
+					.message;
+					if tx.send(message).await.is_err() {
+						return;
+					}
+					accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				}
+			}
+		});
+		b.add_direct(1, port, Rtt(0));
+		sleep(SETTLE).await;
+		let accepted = accepted.load(std::sync::atomic::Ordering::SeqCst);
+		assert!(
+			accepted <= crate::port::INBOUND + 2,
+			"{accepted} packets were accepted while the rpc was blocked"
+		);
 	}
 
 	fn empty() -> Encoded {

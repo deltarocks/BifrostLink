@@ -1,25 +1,25 @@
 use std::future::Future;
 
 use bytes::Bytes;
-use tokio::sync::mpsc::{
-	Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
-};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::util::AbortOnDrop;
 
 /// Transport abstraction, duplex message-based stream
+pub(crate) const INBOUND: usize = 16;
+
 pub struct Port {
 	pub(crate) sender: Sender<Bytes>,
-	pub(crate) receiver: UnboundedReceiver<Bytes>,
+	pub(crate) receiver: Receiver<Bytes>,
 	pub(crate) abort_handle: AbortOnDrop,
 }
 impl Port {
 	pub fn new<F: Future<Output = ()> + Send + 'static>(
-		handle: impl FnOnce(Receiver<Bytes>, UnboundedSender<Bytes>) -> F,
+		handle: impl FnOnce(Receiver<Bytes>, Sender<Bytes>) -> F,
 	) -> Self {
 		// Bounded should work just fine, due to OS stdio backpressure?
 		let (sender, rx) = channel(1);
-		let (tx, receiver) = unbounded_channel();
+		let (tx, receiver) = channel(INBOUND);
 
 		let join_handle = tokio::task::spawn(handle(rx, tx));
 		let abort_handle = AbortOnDrop(join_handle.abort_handle());

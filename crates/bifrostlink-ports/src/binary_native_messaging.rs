@@ -106,7 +106,7 @@ pub fn binary_native_messaging_port() -> Port {
 			loop {
 				match read_bytes_sync(&mut stdin) {
 					Ok(buf) => {
-						if tx.send(buf.freeze()).is_err() {
+						if tx.blocking_send(buf.freeze()).is_err() {
 							break;
 						}
 					}
@@ -148,7 +148,7 @@ pub async fn start_binary_native_messaging_extension(mut cmd: Command) -> io::Re
 			loop {
 				match read_bytes(&mut stdout).await {
 					Ok(buf) => {
-						if tx.send(buf.freeze()).is_err() {
+						if tx.send(buf.freeze()).await.is_err() {
 							break;
 						}
 					}

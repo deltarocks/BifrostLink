@@ -2,6 +2,26 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.4.0] 2026-11-24
+
+### Breaking changes
+
+- Backpressure for inbound packets and slow peers
+
+### Added features
+
+- Backpressure for inbound packets and slow peers
+
+## [v0.4.0] 2026-11-24
+
+### Breaking changes
+
+- Backpressure for inbound packets and slow peers
+
+### Added features
+
+- Backpressure for inbound packets and slow peers
+
 ## [v0.3.0] 2026-11-23
 
 ### Breaking changes

@@ -100,7 +100,7 @@ fn connect() -> (Port, Port) {
 		loop {
 			tokio::select! {
 				msg = rx.recv() => match msg { Some(m) => { let _ = a_out.send(m); }, None => break },
-				msg = b_out_rx.recv() => match msg { Some(m) => { let _ = tx.send(m); }, None => break },
+				msg = b_out_rx.recv() => match msg { Some(m) => { let _ = tx.send(m).await; }, None => break },
 			}
 		}
 	});
@@ -108,7 +108,7 @@ fn connect() -> (Port, Port) {
 		loop {
 			tokio::select! {
 				msg = rx.recv() => match msg { Some(m) => { let _ = b_out.send(m); }, None => break },
-				msg = a_out_rx.recv() => match msg { Some(m) => { let _ = tx.send(m); }, None => break },
+				msg = a_out_rx.recv() => match msg { Some(m) => { let _ = tx.send(m).await; }, None => break },
 			}
 		}
 	});
