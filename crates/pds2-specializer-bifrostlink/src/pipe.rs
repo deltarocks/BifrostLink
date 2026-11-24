@@ -32,13 +32,17 @@ impl NativeCodegen<Rust> for PipeNative {
 		let (pinput, poutput, presult) = (&pinput, &poutput, &presult);
 		Ok(quote! {
 			$((ctx.args_struct)())
+
 			pub type Ty = ::bifrostlink::Pipe;
+
 			pub fn serialize(_0: &Ty, output: &mut $poutput) -> $presult<()> {
 				::bifrostlink::__private::pipe::serialize(_0, output)
 			}
-			pub fn deserialize(input: &mut $pinput, $((ctx.args_param)())) -> $presult<Ty> {
+
+			pub fn deserialize$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty> {
 				::bifrostlink::__private::pipe::deserialize(input)
 			}
+
 			pub fn size_of(_0: &Ty) -> usize {
 				::bifrostlink::__private::pipe::size_of(_0)
 			}
@@ -60,13 +64,17 @@ impl NativeCodegen<JavaScript> for PipeNative {
 		let (pinput, poutput) = (&ctx.runtime("Input"), &ctx.runtime("Output"));
 		Ok(quote! {
 			$((ctx.args_struct)())
+
 			export type Ty = $(ctx.runtime("Pipe"));
+
 			export function serialize(_0: Ty, output: $poutput): void {
 				$pipe.serialize(_0, output);
 			}
-			export function deserialize(input: $pinput$(if !ctx.params.is_empty() => , $((ctx.args_param)()))): Ty {
+
+			export function deserialize$(ctx.de_params(quote!(input: $pinput))): Ty {
 				return $pipe.deserialize(input);
 			}
+
 			export function size_of(_0: Ty): number {
 				return $pipe.size_of(_0);
 			}

@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use genco::lang::js;
+use genco::lang::{JavaScript, js};
 use genco::prelude::*;
 use pds2_core::ast::Path;
 use pds2_core::definition::DefinitionUse;
 use pds2_core::generator::GeneratorOutput;
+use pds2_core::generator::layout::{self, Layout as _};
 use pds2_core::generator::naming::{self, Modules};
 use pds2_core::hir::TypeId;
 use pds2_core::mir::{TypeKind, TypeMap};
@@ -172,7 +173,7 @@ fn service(s: &ServiceData, located: &Located, output: &mut GeneratorOutput) -> 
 
 	let constants = methods
 		.iter()
-		.map(|g| quote!($(quoted(&g.name)): $(format!("{}n", g.id)),));
+		.map(|g| quote!($(&g.name): $(format!("{}n", g.id)),));
 	let signatures = methods.iter().map(signature);
 	let registrations = methods.iter().map(|g| registration(g, call));
 	let calls = methods.iter().map(client_call);
@@ -180,19 +181,24 @@ fn service(s: &ServiceData, located: &Located, output: &mut GeneratorOutput) -> 
 	let tokens: js::Tokens = quote! {
 		export const SERVICE_NAME = $(quoted(s.full_name.as_str()));
 		export const SERVICE_ID = $(format!("{:#010x}", s.id()));
+
 		export const method = {
 			$(for c in constants join ($['\r']) => $c)
 		} as const;
+
 		export interface Server<A> {
 			$(for s in signatures join ($['\r']) => $s)
 		}
+
 		export function register_endpoints<A>(server: Server<A>, rpc: $rpc<A>): void {
 			rpc.registerService(SERVICE_ID, SERVICE_NAME);
 			$(for r in registrations join ($['\r']) => $r)
 		}
+
 		export class Client<A> {
 			constructor(readonly remote: $remote<A>) {}
-			$(for c in calls join ($['\r']) => $c)
+
+			$(for c in calls join ($['\n']) => $c)
 		}
 	};
 	let dir = here.join("/");
@@ -221,6 +227,116 @@ fn service(s: &ServiceData, located: &Located, output: &mut GeneratorOutput) -> 
 	Ok(())
 }
 
+const TAB: usize = layout::TS_TAB;
+
+fn fits(col: usize, t: &js::Tokens, tail: usize) -> bool {
+	layout::width(t).is_some_and(|w| col + w + tail <= JavaScript::MAX_WIDTH)
+}
+
+enum Arg {
+	Plain(js::Tokens),
+	Arrow(js::Tokens, js::Tokens),
+}
+
+impl Arg {
+	fn flat(&self) -> js::Tokens {
+		match self {
+			Arg::Plain(t) => t.clone(),
+			Arg::Arrow(params, body) => quote!($params => $body),
+		}
+	}
+}
+
+fn call(
+	indent: usize,
+	prefix: usize,
+	callee: js::Tokens,
+	args: Vec<Arg>,
+	tail: usize,
+) -> js::Tokens {
+	let flat = quote!($(&callee)($(for a in &args join (, ) => $(a.flat()))));
+	if fits(indent * TAB + prefix, &flat, tail) {
+		return flat;
+	}
+	let mut out = callee;
+	out.append("(");
+	if let [Arg::Arrow(params, body)] = args.as_slice() {
+		out.append(quote!($params =>));
+		out.indent();
+		out.append(body.clone());
+		out.unindent();
+		out.append(")");
+		return out;
+	}
+	out.indent();
+	for a in args {
+		match a {
+			Arg::Plain(t) => {
+				out.append(t);
+				out.append(",");
+			}
+			Arg::Arrow(params, body) => {
+				let flat = quote!($(&params) => $(&body));
+				if fits((indent + 1) * TAB, &flat, 1) {
+					out.append(flat);
+					out.append(",");
+				} else {
+					out.append(quote!($params =>));
+					out.indent();
+					out.append(body);
+					out.append(",");
+					out.unindent();
+				}
+			}
+		}
+		out.push();
+	}
+	out.unindent();
+	out.append(")");
+	out
+}
+
+fn method_signature(
+	head: js::Tokens,
+	params: Vec<js::Tokens>,
+	ret: Vec<js::Tokens>,
+	tail: &'static str,
+	extra: usize,
+) -> js::Tokens {
+	let union = quote!($(for r in &ret join ( | ) => $r));
+	let flat = quote!($(&head)($(for p in &params join (, ) => $p)): $(&union)$tail);
+	if fits(TAB, &flat, extra) {
+		return flat;
+	}
+	let mut out = head;
+	out.append("(");
+	out.indent();
+	for p in params {
+		out.append(p);
+		out.append(",");
+		out.push();
+	}
+	out.unindent();
+	out.append(")");
+	let close = quote!($(")"): $(&union)$tail);
+	if fits(TAB, &close, extra) || ret.len() < 2 {
+		out.append(quote!(: $union$tail));
+		return out;
+	}
+	out.append(":");
+	out.indent();
+	let last = ret.len() - 1;
+	for (i, r) in ret.into_iter().enumerate() {
+		out.append(quote!(| $r));
+		if i == last {
+			out.append(tail);
+		}
+		out.push();
+	}
+	out.unindent();
+	out
+}
+
 fn response_ty(g: &Gen) -> js::Tokens {
 	match &g.response {
 		Some(r) => quote!($r.Ty),
@@ -234,38 +350,118 @@ fn signature(g: &Gen) -> js::Tokens {
 	match g.kind {
 		MethodKind::Request { .. } => {
 			let response = response_ty(g);
-			quote!($name(from: A, request: $request.Ty, signal: AbortSignal): Promise<$(&response)> | $(&response);)
+			method_signature(
+				quote!($name),
+				vec![
+					quote!(from: A),
+					quote!(request: $request.Ty),
+					quote!(signal: AbortSignal),
+				],
+				vec![quote!(Promise<$(&response)>), response],
+				";",
+				0,
+			)
 		}
-		MethodKind::Notification { .. } => {
-			quote!($name(from: A, request: $request.Ty): Promise<void> | void;)
-		}
+		MethodKind::Notification { .. } => method_signature(
+			quote!($name),
+			vec![quote!(from: A), quote!(request: $request.Ty)],
+			vec![quote!(Promise<void>), quote!(void)],
+			";",
+			0,
+		),
 	}
 }
 
-fn registration(g: &Gen, call: &js::Import) -> js::Tokens {
+fn registration(g: &Gen, call_ty: &js::Import) -> js::Tokens {
 	let name = &g.name;
 	let request = &g.request;
-	match g.kind {
-		MethodKind::Request { cancel } => {
+	let (register, flag, params) = match g.kind {
+		MethodKind::Request { cancel } => (
+			"registerRequest",
+			cancel,
+			quote!((from: A, call: $call_ty<A>, signal: AbortSignal)),
+		),
+		MethodKind::Notification { blocking } => (
+			"registerNotification",
+			blocking,
+			quote!((from: A, call: $call_ty<A>)),
+		),
+	};
+	let head = vec![
+		quote!(SERVICE_ID),
+		quote!(method.$name),
+		quote!($(flag.to_string())),
+	];
+	let handler = quote!(async $params =>);
+	let open = quote!(rpc.$register($(for h in &head join (, ) => $h), $(&handler) $("{")));
+	let overflow = fits(TAB, &open, 0);
+	let indent = if overflow { 2 } else { 3 };
+	let decode = call(
+		indent,
+		16,
+		quote!(call.decode),
+		vec![Arg::Plain(quote!($request.deserialize))],
+		1,
+	);
+	let body = match g.kind {
+		MethodKind::Request { .. } => {
+			let invoke = call(
+				indent,
+				23,
+				quote!(server.$name),
+				vec![
+					Arg::Plain(quote!(from)),
+					Arg::Plain(quote!(request)),
+					Arg::Plain(quote!(signal)),
+				],
+				1,
+			);
 			let encode = match &g.response {
-				Some(r) => quote!(call.encode((output) => $r.serialize(response, output))),
+				Some(r) => call(
+					indent,
+					7,
+					quote!(call.encode),
+					vec![Arg::Arrow(
+						quote!((output)),
+						quote!($r.serialize(response, output)),
+					)],
+					1,
+				),
 				None => quote!(call.encode(() => {})),
 			};
-			quote! {
-				rpc.registerRequest(SERVICE_ID, method.$name, $(cancel.to_string()), async (from: A, call: $call<A>, signal: AbortSignal) => {
-					const request = call.decode($request.deserialize);
-					const response = await server.$name(from, request, signal);
-					return $encode;
-				});
-			}
+			vec![
+				quote!(const request = $decode;),
+				quote!(const response = await $invoke;),
+				quote!(return $encode;),
+			]
 		}
-		MethodKind::Notification { blocking } => quote! {
-			rpc.registerNotification(SERVICE_ID, method.$name, $(blocking.to_string()), async (from: A, call: $call<A>) => {
-				const request = call.decode($request.deserialize);
-				await server.$name(from, request);
-			});
-		},
+		MethodKind::Notification { .. } => {
+			let invoke = call(
+				indent,
+				6,
+				quote!(server.$name),
+				vec![Arg::Plain(quote!(from)), Arg::Plain(quote!(request))],
+				1,
+			);
+			vec![quote!(const request = $decode;), quote!(await $invoke;)]
+		}
+	};
+	let handler = quote!($handler $(layout::block(body)));
+	if overflow {
+		return quote!(rpc.$register($(for h in head join (, ) => $h), $handler););
 	}
+	let mut out = quote!(rpc.$register$("("));
+	out.indent();
+	for h in head {
+		out.append(h);
+		out.append(",");
+		out.push();
+	}
+	out.append(handler);
+	out.append(",");
+	out.unindent();
+	out.append(");");
+	out
 }
 
 fn client_call(g: &Gen) -> js::Tokens {
@@ -276,6 +472,7 @@ fn client_call(g: &Gen) -> js::Tokens {
 	} else {
 		(vec![quote!(request: $request.Ty)], quote!(request))
 	};
+	let encode = Arg::Arrow(quote!((output)), quote!($request.serialize($value, output)));
 	match g.kind {
 		MethodKind::Request { .. } => {
 			let decode = match &g.response {
@@ -283,16 +480,48 @@ fn client_call(g: &Gen) -> js::Tokens {
 				None => quote!(() => undefined),
 			};
 			params.push(quote!(signal?: AbortSignal));
+			let sig = method_signature(
+				quote!($name),
+				params,
+				vec![quote!(Promise<$(response_ty(g))>)],
+				"",
+				2,
+			);
+			let send = call(
+				2,
+				7,
+				quote!(this.remote.request),
+				vec![
+					Arg::Plain(quote!(SERVICE_ID)),
+					Arg::Plain(quote!(method.$name)),
+					encode,
+					Arg::Plain(decode),
+					Arg::Plain(quote!(signal)),
+				],
+				1,
+			);
 			quote! {
-				$name($(for p in params join (, ) => $p)): Promise<$(response_ty(g))> {
-					return this.remote.request(SERVICE_ID, method.$name, (output) => $request.serialize($value, output), $decode, signal);
+				$sig {
+					return $send;
 				}
 			}
 		}
 		MethodKind::Notification { .. } => {
+			let sig = method_signature(quote!($name), params, vec![quote!(void)], "", 2);
+			let send = call(
+				2,
+				0,
+				quote!(this.remote.notify),
+				vec![
+					Arg::Plain(quote!(SERVICE_ID)),
+					Arg::Plain(quote!(method.$name)),
+					encode,
+				],
+				1,
+			);
 			quote! {
-				$name($(for p in params join (, ) => $p)): void {
-					this.remote.notify(SERVICE_ID, method.$name, (output) => $request.serialize($value, output));
+				$sig {
+					$send;
 				}
 			}
 		}

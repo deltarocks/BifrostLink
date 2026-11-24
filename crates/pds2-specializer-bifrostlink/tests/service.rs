@@ -148,19 +148,19 @@ fn generates_typescript_server_and_client() {
 	let module = squash(service);
 	for expected in [
 		"import * as pds$remowt$Pty$open_shell$Request from \"./open_shell/Request.ts\";".to_owned(),
-		"import {Call, Remote, Rpc} from \"../../../pds.ts\";".to_owned(),
+		"import { Call, Remote, Rpc } from \"../../../pds.ts\";".to_owned(),
 		"export const SERVICE_NAME = \"remowt::Pty\";".to_owned(),
 		format!("export const SERVICE_ID = {:#010x};", service_id("remowt::Pty")),
-		"\"open_shell\": 1n,".to_owned(),
-		"\"exited\": 3n,".to_owned(),
-		"open_shell(from: A, request: pds$remowt$Pty$open_shell$Request.Ty, signal: AbortSignal): Promise<pds$remowt$Pty$open_shell$Response.Ty> | pds$remowt$Pty$open_shell$Response.Ty;".to_owned(),
-		"exited(from: A, request: pds$remowt$Pty$exited$Request.Ty): Promise<void> | void;".to_owned(),
+		"open_shell: 1n,".to_owned(),
+		"exited: 3n,".to_owned(),
+		"open_shell(from: A, request: pds$remowt$Pty$open_shell$Request.Ty, signal: AbortSignal,): | Promise<pds$remowt$Pty$open_shell$Response.Ty> | pds$remowt$Pty$open_shell$Response.Ty;".to_owned(),
+		"exited(from: A, request: pds$remowt$Pty$exited$Request.Ty,): Promise<void> | void;".to_owned(),
 		"rpc.registerRequest(SERVICE_ID, method.open_shell, true,".to_owned(),
 		"rpc.registerRequest(SERVICE_ID, method.resize, false,".to_owned(),
 		"rpc.registerNotification(SERVICE_ID, method.exited, true,".to_owned(),
 		"return call.encode(() => {});".to_owned(),
-		"resize(request: pds$remowt$Pty$resize$Request.Ty, signal?: AbortSignal): Promise<void> {".to_owned(),
-		"(output) => pds$remowt$Pty$resize$Request.serialize(request, output), () => undefined, signal);".to_owned(),
+		"resize(request: pds$remowt$Pty$resize$Request.Ty, signal?: AbortSignal,): Promise<void> {".to_owned(),
+		"(output) => pds$remowt$Pty$resize$Request.serialize(request, output), () => undefined, signal,);".to_owned(),
 		"exited(request: pds$remowt$Pty$exited$Request.Ty): void {".to_owned(),
 	] {
 		assert!(module.contains(&squash(&expected)), "{expected:?} missing from:\n{service}");
@@ -195,7 +195,9 @@ fn typescript_client_omits_empty_requests() {
 	);
 	assert!(service.contains(&squash("b(): void {")), "{service}");
 	assert!(
-		service.contains(&squash("import {Call, Remote, Rpc} from \"../../pds.ts\";")),
+		service.contains(&squash(
+			"import { Call, Remote, Rpc } from \"../../pds.ts\";"
+		)),
 		"{service}"
 	);
 }

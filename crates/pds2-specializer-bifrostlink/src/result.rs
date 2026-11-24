@@ -2,6 +2,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use genco::lang::{JavaScript, Rust, js, rust};
 use genco::prelude::*;
 use pds2_core::ast::Ident;
+use pds2_core::generator::layout::{self, Layout as _};
 use pds2_core::hir::TypeId;
 use pds2_core::mir::{self, Construction};
 use pds2_core::specializer::eval::{Target, Val};
@@ -32,10 +33,9 @@ impl NativeCodegen<Rust> for ResultNative {
 	) -> Option<rust::Tokens> {
 		let ok = specialization_use(native, OK)?.target;
 		let err = specialization_use(native, ERR)?.target;
-		Some(quote!(::core::result::Result<
-			$(names.slot_ty(id, &Ident::new(OK), ok)),
-			$(names.slot_ty(id, &Ident::new(ERR), err))
-		>))
+		let ok = names.slot_ty(id, &Ident::new(OK), ok);
+		let err = names.slot_ty(id, &Ident::new(ERR), err);
+		Some(quote!(::core::result::Result<$ok, $err>))
 	}
 	fn generate(&self, ctx: &NativeCodegenCtx<Rust>) -> Result<rust::Tokens> {
 		let ok_use = ctx.specialization_use(OK).context("result ok type")?;
@@ -48,34 +48,58 @@ impl NativeCodegen<Rust> for ResultNative {
 		let (pinput, poutput, presult) = pds_io();
 		let (pinput, poutput, presult) = (&pinput, &poutput, &presult);
 		let names = ctx.names;
+		let wrap = |variant: &str, value: rust::Tokens| {
+			let inner = layout::call(quote!(::core::result::Result::$variant), vec![value]);
+			layout::call(quote!(::core::result::Result::Ok), vec![inner])
+		};
+		let serialize = |pat: rust::Tokens, n: &str, slot: TypeId, v: &str| {
+			layout::arm(
+				pat,
+				vec![quote!($(names.serialize(tag))(&$n, output)?;)],
+				quote!($(names.serialize(slot))($v, output)),
+				2,
+			)
+		};
+		let deserialize = [
+			layout::arm(quote!(0), vec![], wrap(OK, read_ok), 2),
+			layout::arm(quote!(1), vec![], wrap(ERR, read_err), 2),
+			layout::arm(
+				quote!(_),
+				vec![],
+				quote!(::core::result::Result::Err($(ctx.runtime("Error"))::InvalidValue)),
+				2,
+			),
+		];
+		let size = layout::binary(
+			vec![
+				quote!($(names.size_of(tag))(&0)),
+				quote!(match _0 $(layout::block(vec![
+					layout::arm(quote!(::core::result::Result::Ok(v)), vec![], quote!($(names.size_of(ok))(v)), 2),
+					layout::arm(quote!(::core::result::Result::Err(e)), vec![], quote!($(names.size_of(err))(e)), 2),
+				]))),
+			],
+			"+",
+			Rust::MAX_WIDTH - layout::TAB,
+			quote!(),
+		);
 		Ok(quote! {
 			$((ctx.args_struct)())
+
 			pub type Ty = ::core::result::Result<$(ctx.slot_ty(&ok_slot, ok)), $(ctx.slot_ty(&err_slot, err))>;
+
 			pub fn serialize(_0: &Ty, output: &mut $poutput) -> $presult<()> {
 				match _0 {
-					::core::result::Result::Ok(v) => {
-						$(names.serialize(tag))(&0, output)?;
-						$(names.serialize(ok))(v, output)
-					}
-					::core::result::Result::Err(e) => {
-						$(names.serialize(tag))(&1, output)?;
-						$(names.serialize(err))(e, output)
-					}
+					$(serialize(quote!(::core::result::Result::Ok(v)), "0", ok, "v"))
+					$(serialize(quote!(::core::result::Result::Err(e)), "1", err, "e"))
 				}
 			}
-			pub fn deserialize(input: &mut $pinput, $((ctx.args_param)())) -> $presult<Ty> {
-				match $(names.deserialize(tag))(input)? {
-					0 => ::core::result::Result::Ok(::core::result::Result::Ok($read_ok)),
-					1 => ::core::result::Result::Ok(::core::result::Result::Err($read_err)),
-					_ => ::core::result::Result::Err($(ctx.runtime("Error"))::InvalidValue),
-				}
+
+			pub fn deserialize$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty> {
+				match $(names.deserialize(tag))(input)? $(layout::block(deserialize.into_iter().collect()))
 			}
+
 			pub fn size_of(_0: &Ty) -> usize {
-				$(names.size_of(tag))(&0)
-					+ match _0 {
-						::core::result::Result::Ok(v) => $(names.size_of(ok))(v),
-						::core::result::Result::Err(e) => $(names.size_of(err))(e),
-					}
+				$size
 			}
 		})
 	}
@@ -99,15 +123,51 @@ impl NativeCodegen<JavaScript> for ResultNative {
 		let err_use = ctx.specialization_use(ERR).context("result err type")?;
 		let (ok, err) = (ok_use.target, err_use.target);
 		let tag = (ctx.resolve)("u8").ok_or_else(|| anyhow!("result needs the `u8` native"))?;
-		let ty = self
-			.inline_ty(ctx.id, ctx.native, ctx.names)
-			.context("result type")?;
 		let (pinput, poutput) = (&ctx.runtime("Input"), &ctx.runtime("Output"));
 		let perror = &ctx.runtime("PdsError");
 		let names = ctx.names;
+		let arms = [
+			quote!({ kind: "ok"; value: $(names.ty(ok)) }),
+			quote!({ kind: "err"; value: $(names.ty(err)) }),
+		];
+		let flat = quote!($(for a in &arms join ( | ) => $a));
+		let ty = if layout::width(&flat).is_some_and(|w| w + 18 <= JavaScript::MAX_WIDTH) {
+			quote!($flat;)
+		} else {
+			let mut ty = Tokens::new();
+			ty.indent();
+			for (i, a) in arms.into_iter().enumerate() {
+				ty.append(quote!(| $a));
+				if i == 1 {
+					ty.append(";");
+				}
+				ty.push();
+			}
+			ty.unindent();
+			ty
+		};
+		let value = |kind: &str, read: js::Tokens| {
+			layout::record_within(
+				quote!(),
+				vec![quote!(kind: $(quoted(kind))), quote!(value: $read)],
+				JavaScript::MAX_WIDTH - 3 * layout::TS_TAB - 12,
+			)
+		};
+		let size = layout::fill(
+			vec![
+				quote!($(names.size_of(tag))(0)),
+				quote!((_0.kind === "ok" ? $(names.size_of(ok))(_0.value) : $(names.size_of(err))(_0.value))),
+			],
+			"+",
+			layout::TS_TAB + 7,
+			1,
+			quote!(;),
+		);
 		Ok(quote! {
 			$((ctx.args_struct)())
-			export type Ty = $ty;
+
+			export type Ty = $ty
+
 			export function serialize(_0: Ty, output: $poutput): void {
 				if (_0.kind === "ok") {
 					$(names.serialize(tag))(0, output);
@@ -117,15 +177,20 @@ impl NativeCodegen<JavaScript> for ResultNative {
 					$(names.serialize(err))(_0.value, output);
 				}
 			}
-			export function deserialize(input: $pinput$(if !ctx.params.is_empty() => , $((ctx.args_param)()))): Ty {
+
+			export function deserialize$(ctx.de_params(quote!(input: $pinput))): Ty {
 				switch ($(names.deserialize(tag))(input)) {
-					case 0: return { kind: "ok", value: $(ctx.deserialize_call(ok_use)) };
-					case 1: return { kind: "err", value: $(ctx.deserialize_call(err_use)) };
-					default: throw new $perror("InvalidValue", "result tag");
+					case 0:
+						return $(value("ok", ctx.deserialize_call(ok_use)));
+					case 1:
+						return $(value("err", ctx.deserialize_call(err_use)));
+					default:
+						throw new $perror("InvalidValue", "result tag");
 				}
 			}
+
 			export function size_of(_0: Ty): number {
-				return $(names.size_of(tag))(0) + (_0.kind === "ok" ? $(names.size_of(ok))(_0.value) : $(names.size_of(err))(_0.value));
+				return $size
 			}
 		})
 	}

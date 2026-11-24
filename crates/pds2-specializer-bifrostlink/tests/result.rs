@@ -75,7 +75,7 @@ fn result_is_tagged_in_typescript() {
 		.map(|(_, v)| v)
 		.expect("result module");
 	assert!(
-		result.contains("case 1: return { kind: \"err\""),
+		result.contains("case 1:\n\t\t\treturn { kind: \"err\""),
 		"{result}"
 	);
 }

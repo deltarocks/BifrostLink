@@ -2,6 +2,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use genco::lang::{JavaScript, Rust, js, rust};
 use genco::prelude::*;
 use pds2_core::ast::Ident;
+use pds2_core::generator::layout::{self, Layout as _};
 use pds2_core::hir::TypeId;
 use pds2_core::mir::{self, Construction};
 use pds2_core::specializer::eval::{Target, Val};
@@ -42,20 +43,33 @@ impl NativeCodegen<Rust> for ResourceNative {
 		let read = ctx.slot_new(&slot, quote!($(ctx.deserialize_call(value_use))?));
 		let (pinput, poutput, presult) = pds_io();
 		let (pinput, poutput, presult) = (&pinput, &poutput, &presult);
+		let size = layout::binary(
+			vec![
+				quote!(::bifrostlink::__private::resource::id_size(_0)),
+				quote!($(ctx.names.size_of(value))(&**_0)),
+			],
+			"+",
+			Rust::MAX_WIDTH - layout::TAB,
+			quote!(),
+		);
 		Ok(quote! {
 			$((ctx.args_struct)())
+
 			pub type Ty = ::bifrostlink::Resource<$payload>;
+
 			pub fn serialize(_0: &Ty, output: &mut $poutput) -> $presult<()> {
 				::bifrostlink::__private::resource::serialize(_0, output)?;
 				$(ctx.names.serialize(value))(&**_0, output)
 			}
-			pub fn deserialize(input: &mut $pinput, $((ctx.args_param)())) -> $presult<Ty> {
+
+			pub fn deserialize$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty> {
 				let id = ::bifrostlink::__private::resource::read_id(input)?;
 				let payload = $read;
 				::bifrostlink::__private::resource::adopt(id, payload)
 			}
+
 			pub fn size_of(_0: &Ty) -> usize {
-				::bifrostlink::__private::resource::id_size(_0) + $(ctx.names.size_of(value))(&**_0)
+				$size
 			}
 		})
 	}
@@ -79,20 +93,34 @@ impl NativeCodegen<JavaScript> for ResourceNative {
 		let resource = &ctx.runtime("resource");
 		let (pinput, poutput) = (&ctx.runtime("Input"), &ctx.runtime("Output"));
 		let names = ctx.names;
+		let size = layout::fill(
+			vec![
+				quote!($resource.id_size(_0)),
+				quote!($(names.size_of(value))(_0.value)),
+			],
+			"+",
+			layout::TS_TAB + 7,
+			1,
+			quote!(;),
+		);
 		Ok(quote! {
 			$((ctx.args_struct)())
+
 			export type Ty = $(ctx.runtime("Resource"))<$(names.ty(value))>;
+
 			export function serialize(_0: Ty, output: $poutput): void {
 				$resource.serialize(_0, output);
 				$(names.serialize(value))(_0.value, output);
 			}
-			export function deserialize(input: $pinput$(if !ctx.params.is_empty() => , $((ctx.args_param)()))): Ty {
+
+			export function deserialize$(ctx.de_params(quote!(input: $pinput))): Ty {
 				const id = $resource.read_id(input);
 				const payload = $(ctx.deserialize_call(value_use));
 				return $resource.adopt(id, payload);
 			}
+
 			export function size_of(_0: Ty): number {
-				return $resource.id_size(_0) + $(names.size_of(value))(_0.value);
+				return $size
 			}
 		})
 	}
