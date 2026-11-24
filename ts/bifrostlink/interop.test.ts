@@ -1,0 +1,152 @@
+import { assert, assertEquals } from '@std/assert';
+import { lengthPrefixed } from './ports.ts';
+import { Resource } from './resource.ts';
+import type { Rpc } from './rpc.ts';
+import {
+	link,
+	node,
+	pattern,
+	Pinger,
+	Piper,
+	readAll,
+	test,
+	within,
+	writeAll,
+} from './testing/mod.ts';
+
+const BINARY = new URL(
+	'../../target/debug/examples/interop_peer',
+	import.meta.url,
+).pathname;
+
+async function peer(me: number, rust: number) {
+	try {
+		await Deno.stat(BINARY);
+	} catch {
+		throw new Error(
+			`${BINARY} is missing, run \`cargo build -p bifrostlink-ports --example interop_peer\``,
+		);
+	}
+	const child = new Deno.Command(BINARY, {
+		args: [String(rust), String(me)],
+		stdin: 'piped',
+		stdout: 'piped',
+		stderr: 'inherit',
+	}).spawn();
+	const rpc = node(me);
+	const pinger = new Pinger();
+	test.Pinger.register_endpoints(pinger, rpc);
+	test.Piper.register_endpoints(new Piper(rpc), rpc);
+	rpc.addDirect(
+		rust,
+		lengthPrefixed({ readable: child.stdout, writable: child.stdin }),
+	);
+	return {
+		rpc,
+		pinger,
+		async [Symbol.asyncDispose]() {
+			rpc.close();
+			child.kill();
+			await child.status;
+		},
+	};
+}
+
+async function until(f: () => boolean) {
+	await within((async () => {
+		while (!f()) {
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+	})());
+}
+
+function piper(rpc: Rpc<number>, to: number) {
+	return new test.Piper.Client(rpc.remote(to));
+}
+
+async function roundTrip(
+	stream: {
+		readable: ReadableStream<Uint8Array>;
+		writable: WritableStream<Uint8Array>;
+	},
+	payload: Uint8Array,
+): Promise<Uint8Array> {
+	const [, got] = await Promise.all([
+		writeAll(stream.writable, payload),
+		within(readAll(stream.readable), 30_000),
+	]);
+	return got;
+}
+
+Deno.test('requests and notifications cross the language boundary', async () => {
+	await using js = await peer(1, 2);
+	const client = new test.Pinger.Client(js.rpc.remote(2));
+	assertEquals(await within(client.ping({ value: 41n })), 42n);
+	assertEquals(await within(client.ping({ value: 1005n })), 1006n);
+	client.seen({ value: 7n });
+	await until(() => js.pinger.observed.includes(7n));
+});
+
+Deno.test('resources cross the language boundary', async () => {
+	await using js = await peer(1, 2);
+	let given = 0;
+	new test.Giver.Client(js.rpc.remote(2)).give({
+		res: new Resource(1n, () => given++),
+	});
+	await until(() => given === 1);
+	const taker = new test.Taker.Client(js.rpc.remote(2));
+	let taken = 0;
+	assertEquals(
+		await within(taker.take({ res: new Resource(41n, () => taken++) })),
+		42n,
+	);
+	await until(() => taken === 1);
+	const asked = await within(taker.ask());
+	assertEquals(asked.value, 99n);
+	asked.dispose();
+	await until(() => js.pinger.observed.includes(9999n));
+});
+
+Deno.test('pipes cross the language boundary', async () => {
+	await using js = await peer(1, 2);
+	const [pipe, accept] = await js.rpc.remote(2).pipe('echo');
+	assertEquals(await within(piper(js.rpc, 2).echo({ io: pipe })), 1n);
+	const echoed = pattern(4 << 20);
+	const got = await roundTrip(await within(accept.accept()), echoed);
+	assertEquals(got.length, echoed.length);
+	assert(got.every((v, i) => v === echoed[i]));
+
+	const offered = await within(piper(js.rpc, 2).offer());
+	const back = new TextEncoder().encode('back');
+	assertEquals(await roundTrip(await within(offered.connect()), back), back);
+
+	const [drained, drainAccept] = await js.rpc.remote(2).pipe('drain');
+	const draining = piper(js.rpc, 2).drain({ io: drained });
+	const drainStream = await within(drainAccept.accept());
+	drainStream.readable.cancel().catch(() => {});
+	await writeAll(drainStream.writable, pattern(192 << 10));
+	assertEquals(await within(draining), BigInt(192 << 10));
+
+	const [sent, sendAccept] = await js.rpc.remote(2).pipe('send');
+	assertEquals(
+		await within(piper(js.rpc, 2).send({ io: sent, len: BigInt(300 << 10) })),
+		BigInt(300 << 10),
+	);
+	const sendStream = await within(sendAccept.accept());
+	sendStream.writable.close().catch(() => {});
+	assertEquals(await within(readAll(sendStream.readable)), pattern(300 << 10));
+});
+
+Deno.test('rust peer routes through a JS forwarder', async () => {
+	await using js = await peer(1, 2);
+	const far = node(3);
+	const pinger = new Pinger();
+	test.Pinger.register_endpoints(pinger, far);
+	link(js.rpc, far);
+	const client = new test.Pinger.Client(far.remote(2));
+	assertEquals(await within(client.ping({ value: 1n })), 2n);
+	assertEquals(await within(client.ping({ value: 1009n })), 1010n);
+	client.seen({ value: 3n });
+	await until(() => pinger.observed.includes(3n));
+	far.close();
+});

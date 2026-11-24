@@ -1,0 +1,505 @@
+import { Output } from '@deltarocks/pds-bytes-runtime';
+import {
+	assert,
+	assertEquals,
+	assertRejects,
+	assertStringIncludes,
+} from '@std/assert';
+import { Resource } from './resource.ts';
+import * as internal from './internal.ts';
+import { CONTROL_HIGH } from './outbox.ts';
+import { ListenerDeadError, ResponseError, type Rpc } from './rpc.ts';
+import {
+	Giver,
+	link,
+	node,
+	pattern,
+	Pinger,
+	Piper,
+	readAll,
+	sleep,
+	test,
+	unlink,
+	within,
+	writeAll,
+} from './testing/mod.ts';
+
+function pinger(rpc: Rpc<number>, to: number) {
+	return new test.Pinger.Client(rpc.remote(to));
+}
+
+function piper(rpc: Rpc<number>, to: number) {
+	return new test.Piper.Client(rpc.remote(to));
+}
+
+function closeAll(...rpcs: Rpc<number>[]) {
+	for (const rpc of rpcs) {
+		rpc.close();
+	}
+}
+
+function signal(): {
+	done: Promise<void>;
+	fire: () => void;
+	count: () => number;
+} {
+	let fire!: () => void;
+	let n = 0;
+	const done = new Promise<void>((resolve) => fire = resolve);
+	return {
+		done,
+		fire: () => {
+			n++;
+			fire();
+		},
+		count: () => n,
+	};
+}
+
+Deno.test('ping over a direct link', async () => {
+	const a = node(1);
+	const b = node(2);
+	test.Pinger.register_endpoints(new Pinger(), b);
+	link(a, b);
+	assertEquals(await within(pinger(a, 2).ping({ value: 1n })), 2n);
+	closeAll(a, b);
+});
+
+Deno.test('request waits for a route', async () => {
+	const a = node(1);
+	const b = node(2);
+	test.Pinger.register_endpoints(new Pinger(), b);
+	const pending = pinger(a, 2).ping({ value: 1n });
+	let settled = false;
+	pending.finally(() => settled = true);
+	await sleep(50);
+	assert(!settled);
+	link(a, b);
+	assertEquals(await within(pending), 2n);
+	closeAll(a, b);
+});
+
+Deno.test('request waits for a reconnect', async () => {
+	const a = node(1);
+	const b = node(2);
+	test.Pinger.register_endpoints(new Pinger(), b);
+	link(a, b);
+	assertEquals(await within(pinger(a, 2).ping({ value: 1n })), 2n);
+	unlink(a, b);
+	const pending = pinger(a, 2).ping({ value: 5n });
+	await sleep(50);
+	link(a, b);
+	assertEquals(await within(pending), 6n);
+	closeAll(a, b);
+});
+
+Deno.test('held messages keep their order', async () => {
+	const a = node(1);
+	const b = node(2);
+	const server = new Pinger();
+	test.Pinger.register_endpoints(server, b);
+	const client = pinger(a, 2);
+	for (let i = 0n; i < 10n; i++) {
+		client.seen({ value: i });
+	}
+	await sleep(50);
+	link(a, b);
+	client.seen({ value: 10n });
+	await within((async () => {
+		while (server.observed.length < 11) {
+			await sleep(5);
+		}
+	})());
+	assertEquals(server.observed, [...Array(11).keys()].map(BigInt));
+	closeAll(a, b);
+});
+
+Deno.test('requests are forwarded over two hops', async () => {
+	const a = node(1);
+	const b = node(2);
+	const c = node(3);
+	test.Pinger.register_endpoints(new Pinger(), c);
+	link(a, b);
+	link(b, c);
+	assertEquals(await within(pinger(a, 3).ping({ value: 41n })), 42n);
+	unlink(b, c);
+	link(a, c);
+	assertEquals(await within(pinger(a, 3).ping({ value: 1n })), 2n);
+	closeAll(a, b, c);
+});
+
+Deno.test('missing handler answers with an error', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	const e = await assertRejects(
+		() => within(pinger(a, 2).ping({ value: 1n })),
+		ResponseError,
+	);
+	assertStringIncludes(e.message, 'no handler defined for 0x');
+	closeAll(a, b);
+});
+
+Deno.test('handler errors reach the caller', async () => {
+	const a = node(1);
+	const b = node(2);
+	test.Pinger.register_endpoints({
+		ping: () => {
+			throw new Error('nope');
+		},
+		seen: () => {},
+	}, b);
+	link(a, b);
+	const e = await assertRejects(
+		() => within(pinger(a, 2).ping({ value: 1n })),
+		ResponseError,
+	);
+	assertEquals(e.message, 'nope');
+	closeAll(a, b);
+});
+
+Deno.test('abort cancels a cancellable request on the server', async () => {
+	const a = node(1);
+	const b = node(2);
+	const server = new Pinger(10_000);
+	test.Pinger.register_endpoints(server, b);
+	link(a, b);
+	const controller = new AbortController();
+	const pending = pinger(a, 2).ping({ value: 1n }, controller.signal);
+	await sleep(50);
+	controller.abort(new Error('stop'));
+	await assertRejects(() => pending, Error, 'stop');
+	await within((async () => {
+		while (server.cancelled === 0) {
+			await sleep(5);
+		}
+	})());
+	closeAll(a, b);
+});
+
+Deno.test('unreachable peer fails pending requests', async () => {
+	const a = node(1);
+	const b = node(2);
+	const server = new Pinger(10_000);
+	test.Pinger.register_endpoints(server, b);
+	link(a, b);
+	const pending = pinger(a, 2).ping({ value: 1n });
+	await sleep(50);
+	unlink(a, b);
+	await assertRejects(() => within(pending), ListenerDeadError);
+	closeAll(a, b);
+});
+
+Deno.test('datagrams reach their handler', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	const got = new Promise<[number, Uint8Array]>((resolve) =>
+		b.onDatagram(7n, (from, payload) => resolve([from, payload]))
+	);
+	assert(a.remote(2).datagram(7n, new Uint8Array([1, 2, 3])));
+	const [from, payload] = await within(got);
+	assertEquals(from, 1);
+	assertEquals(payload, new Uint8Array([1, 2, 3]));
+	closeAll(a, b);
+});
+
+Deno.test('remote drop runs the cleanup', async () => {
+	const a = node(1);
+	const b = node(2);
+	test.Giver.register_endpoints(new Giver((res) => res.dispose()), b);
+	link(a, b);
+	const done = signal();
+	new test.Giver.Client(a.remote(2)).give({
+		res: new Resource(42n, done.fire),
+	});
+	await within(done.done);
+	await sleep(20);
+	assertEquals(done.count(), 1);
+	closeAll(a, b);
+});
+
+Deno.test('unreachable holder runs the cleanup', async () => {
+	const a = node(1);
+	const b = node(2);
+	const kept: Resource<bigint>[] = [];
+	test.Giver.register_endpoints(new Giver((res) => kept.push(res)), b);
+	link(a, b);
+	const done = signal();
+	new test.Giver.Client(a.remote(2)).give({ res: new Resource(7n, done.fire) });
+	await within((async () => {
+		while (kept.length === 0) {
+			await sleep(5);
+		}
+	})());
+	unlink(a, b);
+	await within(done.done);
+	kept[0].leak();
+	closeAll(a, b);
+});
+
+Deno.test('resources travel in requests and responses', async () => {
+	const a = node(1);
+	const b = node(2);
+	const asked = signal();
+	test.Taker.register_endpoints({
+		take: (_from, { res }) => res.dispose() + 1n,
+		ask: () => new Resource(99n, asked.fire),
+	}, b);
+	link(a, b);
+	const taker = new test.Taker.Client(a.remote(2));
+	const taken = signal();
+	assertEquals(
+		await within(taker.take({ res: new Resource(41n, taken.fire) })),
+		42n,
+	);
+	await within(taken.done);
+	const res = await within(taker.ask());
+	assertEquals(res.value, 99n);
+	res.dispose();
+	await within(asked.done);
+	closeAll(a, b);
+});
+
+Deno.test('resources unwind through a proxy chain', async () => {
+	const a = node(1);
+	const b = node(2);
+	const c = node(3);
+	link(a, b);
+	link(b, c);
+	const toC = new test.Giver.Client(b.remote(3));
+	test.Giver.register_endpoints(new Giver((res) => toC.give({ res })), b);
+	test.Giver.register_endpoints(new Giver((res) => res.dispose()), c);
+	const done = signal();
+	new test.Giver.Client(a.remote(2)).give({ res: new Resource(5n, done.fire) });
+	await within(done.done);
+	closeAll(a, b, c);
+});
+
+Deno.test('several resources in one message', async () => {
+	const a = node(1);
+	const b = node(2);
+	test.Giver.register_endpoints(new Giver((res) => res.dispose()), b);
+	link(a, b);
+	const signals = [signal(), signal(), signal()];
+	new test.Giver.Client(a.remote(2)).give_many({
+		res: signals.map((s, i) => new Resource(BigInt(i), s.fire)),
+	});
+	await within(Promise.all(signals.map((s) => s.done)));
+	closeAll(a, b);
+});
+
+Deno.test('serializing a resource twice fails', () => {
+	const a = node(1);
+	const b = node(2);
+	test.Giver.register_endpoints(new Giver((res) => res.dispose()), b);
+	link(a, b);
+	const res = new Resource(1n, () => {});
+	const giver = new test.Giver.Client(a.remote(2));
+	giver.give({ res });
+	let failed = false;
+	try {
+		giver.give({ res });
+	} catch {
+		failed = true;
+	}
+	assert(failed);
+	closeAll(a, b);
+});
+
+async function roundTrip(
+	stream: {
+		readable: ReadableStream<Uint8Array>;
+		writable: WritableStream<Uint8Array>;
+	},
+	payload: Uint8Array,
+): Promise<Uint8Array> {
+	const [, got] = await Promise.all([
+		writeAll(stream.writable, payload),
+		within(readAll(stream.readable)),
+	]);
+	return got;
+}
+
+Deno.test('session pipe echoes', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	test.Piper.register_endpoints(new Piper(b), b);
+	const [pipe, accept] = await a.remote(2).pipe('session');
+	assertEquals(pipe.providers, ['session']);
+	assertEquals(await within(piper(a, 2).echo({ io: pipe })), 1n);
+	const stream = await within(accept.accept());
+	const payload = new TextEncoder().encode('inband');
+	assertEquals(await roundTrip(stream, payload), payload);
+	closeAll(a, b);
+});
+
+Deno.test('pipe in a response', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	test.Piper.register_endpoints(new Piper(b), b);
+	const pipe = await within(piper(a, 2).offer());
+	const stream = await within(pipe.connect());
+	const payload = new TextEncoder().encode('back');
+	assertEquals(await roundTrip(stream, payload), payload);
+	closeAll(a, b);
+});
+
+Deno.test('pipe inside a union', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	test.Piper.register_endpoints(new Piper(b), b);
+	const [pipe, accept] = await a.remote(2).pipe('stdin');
+	assertEquals(
+		await within(piper(a, 2).spawn({ stdin: { kind: 'pipe', value: pipe } })),
+		1n,
+	);
+	const stream = await within(accept.accept());
+	const payload = new TextEncoder().encode('union');
+	assertEquals(await roundTrip(stream, payload), payload);
+	closeAll(a, b);
+});
+
+Deno.test('dropped pipe fails the accept', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	test.Piper.register_endpoints(new Piper(b), b);
+	const [pipe, accept] = await a.remote(2).pipe('ignored');
+	await within(piper(a, 2).ignore({ io: pipe }));
+	await assertRejects(
+		() => within(accept.accept()),
+		Error,
+		'dropped without connecting',
+	);
+	closeAll(a, b);
+});
+
+Deno.test('unsent pipe fails the accept', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	const [pipe, accept] = await a.remote(2).pipe('unsent');
+	pipe.dispose();
+	await assertRejects(
+		() => within(accept.accept()),
+		Error,
+		'dropped before the peer connected',
+	);
+	closeAll(a, b);
+});
+
+Deno.test('unreachable peer fails a pending accept', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	test.Piper.register_endpoints(new Piper(b), b);
+	const [pipe, accept] = await a.remote(2).pipe('held');
+	await within(piper(a, 2).hold({ io: pipe }));
+	unlink(a, b);
+	await assertRejects(() => within(accept.accept()), Error, 'unreachable');
+	closeAll(a, b);
+});
+
+Deno.test('pipe only goes to its peer', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	const [pipe, accept] = await a.remote(2).pipe('misdirected');
+	await assertRejects(() => piper(a, 3).echo({ io: pipe }));
+	pipe.dispose();
+	accept.dispose();
+	closeAll(a, b);
+});
+
+Deno.test('session transfer over two hops', async () => {
+	const a = node(1);
+	const b = node(2);
+	const c = node(3);
+	link(a, b);
+	link(b, c);
+	test.Piper.register_endpoints(new Piper(c), c);
+	await sleep(50);
+	const [pipe, accept] = await a.remote(3).pipe('transfer');
+	await within(piper(a, 3).echo({ io: pipe }));
+	const stream = await within(accept.accept());
+	const data = pattern(1 << 20);
+	const [, got] = await Promise.all([
+		writeAll(stream.writable, data),
+		within(readAll(stream.readable), 20_000),
+	]);
+	assertEquals(got.length, data.length);
+	assert(got.every((v, i) => v === data[i]));
+	closeAll(a, b, c);
+});
+
+Deno.test('one way session drains and closes', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	test.Piper.register_endpoints(new Piper(b), b);
+	const [pipe, accept] = await a.remote(2).pipe('one way');
+	assertEquals(
+		await within(piper(a, 2).send({ io: pipe, len: BigInt(300 << 10) })),
+		BigInt(300 << 10),
+	);
+	const stream = await within(accept.accept());
+	stream.writable.close().catch(() => {});
+	const got = await within(readAll(stream.readable));
+	assertEquals(got, pattern(300 << 10));
+	closeAll(a, b);
+});
+
+Deno.test('a peer that stops reading is dropped', async () => {
+	const a = node(1);
+	a.addDirect(2, {
+		readable: new ReadableStream({ pull: () => new Promise(() => {}) }),
+		writable: new WritableStream({ write: () => new Promise(() => {}) }),
+	});
+	const pending = pinger(a, 2).ping({ value: 1n });
+	for (let i = 0; i < CONTROL_HIGH / (64 << 10) + 4; i++) {
+		a.__notify(
+			2,
+			test.Pinger.SERVICE_ID,
+			test.Pinger.method.seen,
+			(output) => output.write(new Uint8Array(64 << 10)),
+		);
+	}
+	await assertRejects(() => within(pending), ListenerDeadError);
+	a.close();
+});
+
+Deno.test('inbound is bounded while the rpc is busy', async () => {
+	const b = node(2);
+	test.Pinger.register_endpoints({
+		ping: (_from, { value }) => value,
+		seen: () => new Promise(() => {}),
+	}, b);
+	let pulls = 0;
+	const packet = (value: bigint) => {
+		const body = new Output();
+		test.Pinger.seen.Request.serialize({ value }, body);
+		return internal.request(
+			new Uint8Array([1]),
+			new Uint8Array([2]),
+			test.Pinger.SERVICE_ID,
+			test.Pinger.method.seen,
+			null,
+			body.into_inner(),
+		);
+	};
+	b.addDirect(1, {
+		readable: new ReadableStream({
+			pull(controller) {
+				controller.enqueue(packet(BigInt(pulls++)));
+			},
+		}),
+		writable: new WritableStream(),
+	});
+	await sleep(100);
+	assert(pulls <= 4, `${pulls} packets were pulled while the rpc was blocked`);
+	b.close();
+});

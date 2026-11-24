@@ -1,0 +1,236 @@
+import { k8Decode, k8Encode } from './k8.ts';
+import { log } from './log.ts';
+import { ByteReader, type Duplex } from './stream.ts';
+
+export type Port = Duplex;
+
+export interface MessageTarget {
+	postMessage(message: unknown): void;
+	addEventListener(
+		type: 'message',
+		listener: (event: MessageEvent) => void,
+	): void;
+	removeEventListener(
+		type: 'message',
+		listener: (event: MessageEvent) => void,
+	): void;
+	start?(): void;
+}
+
+function bytes(data: unknown): Uint8Array | null {
+	if (data instanceof Uint8Array) {
+		return data;
+	}
+	if (data instanceof ArrayBuffer) {
+		return new Uint8Array(data);
+	}
+	return null;
+}
+
+export function messagePort(
+	target: MessageTarget | PromiseLike<MessageTarget>,
+): Port {
+	const ready = Promise.resolve(target);
+	let stopped = false;
+	let listener: ((event: MessageEvent) => void) | null = null;
+	const stop = () => {
+		stopped = true;
+		ready.then((target) => {
+			if (listener !== null) {
+				target.removeEventListener('message', listener);
+				listener = null;
+			}
+			if (typeof MessagePort !== 'undefined' && target instanceof MessagePort) {
+				target.close();
+			}
+		}, () => {});
+	};
+	const readable = new ReadableStream<Uint8Array>({
+		async start(controller) {
+			const port = await ready;
+			if (stopped) {
+				return;
+			}
+			listener = (event) => {
+				const data = bytes(event.data);
+				if (data === null) {
+					log.debug('ignoring a non-binary message');
+					return;
+				}
+				controller.enqueue(data);
+			};
+			port.addEventListener('message', listener);
+			port.start?.();
+		},
+		cancel: stop,
+	});
+	const writable = new WritableStream<Uint8Array>({
+		async write(chunk) {
+			(await ready).postMessage(chunk);
+		},
+		close: stop,
+		abort: stop,
+	});
+	return { readable, writable };
+}
+
+export function webSocket(socket: WebSocket): Port {
+	socket.binaryType = 'arraybuffer';
+	const opened = socket.readyState === WebSocket.OPEN
+		? Promise.resolve()
+		: new Promise<void>((resolve, reject) => {
+			socket.addEventListener('open', () => resolve(), { once: true });
+			socket.addEventListener(
+				'close',
+				() => reject(new Error('websocket closed before opening')),
+				{ once: true },
+			);
+		});
+	opened.catch(() => {});
+	const close = () => {
+		if (
+			socket.readyState === WebSocket.CONNECTING ||
+			socket.readyState === WebSocket.OPEN
+		) {
+			socket.close();
+		}
+	};
+	const readable = new ReadableStream<Uint8Array>({
+		start(controller) {
+			socket.addEventListener('message', (event) => {
+				const data = bytes(event.data);
+				if (data === null) {
+					log.warn('ignoring a text websocket frame');
+					return;
+				}
+				controller.enqueue(data);
+			});
+			socket.addEventListener('close', () => {
+				try {
+					controller.close();
+				} catch {
+					return;
+				}
+			});
+		},
+		cancel: close,
+	});
+	const writable = new WritableStream<Uint8Array>({
+		async write(chunk) {
+			await opened;
+			socket.send(chunk as Uint8Array<ArrayBuffer>);
+		},
+		close,
+		abort: close,
+	});
+	return { readable, writable };
+}
+
+export type StringPort = {
+	readable: ReadableStream<string>;
+	writable: WritableStream<string>;
+};
+
+export function k8Port(port: StringPort): Port {
+	const decode = new TransformStream<string, Uint8Array>({
+		transform(chunk, controller) {
+			controller.enqueue(k8Decode(chunk));
+		},
+	});
+	const encode = new TransformStream<Uint8Array, string>({
+		transform(chunk, controller) {
+			controller.enqueue(k8Encode(chunk));
+		},
+	});
+	encode.readable.pipeTo(port.writable).catch(() => {});
+	return {
+		readable: port.readable.pipeThrough(decode),
+		writable: encode.writable,
+	};
+}
+
+export interface ExtensionEvent<F> {
+	addListener(listener: F): void;
+	removeListener(listener: F): void;
+}
+
+export interface ExtensionPort {
+	postMessage(message: unknown): void;
+	disconnect(): void;
+	onMessage: ExtensionEvent<(message: unknown) => void>;
+	onDisconnect: ExtensionEvent<() => void>;
+}
+
+export function extensionPort(port: ExtensionPort): Port {
+	let connected = true;
+	const disconnect = () => {
+		if (connected) {
+			connected = false;
+			port.disconnect();
+		}
+	};
+	const readable = new ReadableStream<Uint8Array>({
+		start(controller) {
+			port.onMessage.addListener((message) => {
+				if (typeof message !== 'string') {
+					log.warn('ignoring a non-string extension message');
+					return;
+				}
+				try {
+					controller.enqueue(k8Decode(message));
+				} catch (e) {
+					controller.error(e);
+					disconnect();
+				}
+			});
+			port.onDisconnect.addListener(() => {
+				connected = false;
+				try {
+					controller.close();
+				} catch {
+					return;
+				}
+			});
+		},
+		cancel: disconnect,
+	});
+	const writable = new WritableStream<Uint8Array>({
+		write(chunk) {
+			port.postMessage(k8Encode(chunk));
+		},
+		close: disconnect,
+		abort: disconnect,
+	});
+	return { readable, writable };
+}
+
+export function lengthPrefixed(stream: Duplex): Port {
+	const reader = new ByteReader(stream.readable);
+	const readable = new ReadableStream<Uint8Array>({
+		async pull(controller) {
+			const first = await reader.byte();
+			if (first === null) {
+				controller.close();
+				return;
+			}
+			const rest = await reader.exact(3);
+			const len =
+				((first << 24) | (rest[0] << 16) | (rest[1] << 8) | rest[2]) >>>
+				0;
+			controller.enqueue(await reader.exact(len));
+		},
+		cancel: (reason) => reader.cancel(reason),
+	}, { highWaterMark: 0 });
+	const writer = stream.writable.getWriter();
+	const writable = new WritableStream<Uint8Array>({
+		async write(chunk) {
+			const out = new Uint8Array(4 + chunk.length);
+			new DataView(out.buffer).setUint32(0, chunk.length);
+			out.set(chunk, 4);
+			await writer.write(out);
+		},
+		close: () => writer.close(),
+		abort: (reason) => writer.abort(reason),
+	});
+	return { readable, writable };
+}

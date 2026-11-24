@@ -1,0 +1,14 @@
+packages:
+  - ts/bifrostlink
+
+catalog:
+  '@deltarocks/pds-bytes-runtime': ^0.2.0
+  '@std/assert': jsr:^1.0.19
+
+catalogMode: strict
+cleanupUnusedCatalogs: true
+
+enableGlobalVirtualStore: true
+
+minimumReleaseAgeExclude:
+  - '@deltarocks/*'

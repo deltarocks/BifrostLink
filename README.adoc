@@ -51,3 +51,37 @@ pty::Client::new(rpc.remote(Address::Agent)).resize(1, 80, 24).await?;
 
 `Config` names the address type, which encodes itself with `AddressT::encode`/`decode`, and the
 error type.
+
+== TypeScript
+
+`@deltarocks/bifrostlink` is the same runtime for Deno and browsers, wire compatible with the
+crate. `pds2 compile schema.pds typescript --to generated` produces, per service, a `Server`
+interface, `register_endpoints` and a `Client`. Generated code imports its runtime from `pds.ts`
+and `pds_native.ts` next to the output directory:
+
+[source,ts]
+----
+// pds.ts
+export * from '@deltarocks/bifrostlink/pds';
+// pds_native.ts
+export * from '@deltarocks/bifrostlink/pds_native';
+----
+
+[source,ts]
+----
+const rpc = new Rpc<Address>('user', address);
+remowt.Pty.register_endpoints({
+	resize: (from, { id, cols, rows }) => {},
+}, rpc);
+rpc.addDirect('agent', webSocket(new WebSocket(url)));
+await new remowt.Pty.Client(rpc.remote('agent')).resize({ id: 1n, cols: 80, rows: 24 });
+----
+
+Ports wrap a `MessagePort` or worker (`messagePort`), a `WebSocket` (`webSocket`), a byte
+stream framed like the Rust stdio port (`lengthPrefixed`), or a string channel such as a
+WebExtension port (`extensionPort`, `k8Port`). `messagePort` also takes a promise of the
+`MessagePort`, holding writes until it is handed over: a worker can post its end once it is
+ready, since a browser drops messages that reach a worker before it listens. String channels carry packets k8 encoded: the low
+7 bits of every byte, then the top bits packed 8 per character, so each character fits in Latin-1.
+The `browser_native_messaging` port of `bifrostlink-ports` speaks the same encoding, so a
+native messaging host built on it talks to `extensionPort(browser.runtime.connectNative(...))`.

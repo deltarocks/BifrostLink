@@ -1,0 +1,33 @@
+{
+	"nodeModulesDir": "manual",
+	"exclude": [
+		"**/dist",
+		"target"
+	],
+	"compilerOptions": {
+		"lib": [
+			"deno.ns",
+			"dom",
+			"dom.iterable"
+		]
+	},
+	"fmt": {
+		"useTabs": true,
+		"singleQuote": true,
+		"exclude": [
+			"ts/bifrostlink/generated",
+			"ts/bifrostlink/testing/generated"
+		]
+	},
+	"lint": {
+		"exclude": [
+			"ts/bifrostlink/generated",
+			"ts/bifrostlink/testing/generated"
+		]
+	},
+	"test": {
+		"sanitizeOps": true,
+		"sanitizeResources": true
+	},
+	"private": true
+}

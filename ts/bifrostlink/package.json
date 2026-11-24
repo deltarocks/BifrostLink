@@ -1,0 +1,32 @@
+{
+	"name": "@deltarocks/bifrostlink",
+	"version": "0.1.0",
+	"description": "Topology-aware RPC library",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/CertainLach/BifrostLink"
+	},
+	"license": "MIT",
+	"type": "module",
+	"exports": {
+		".": "./mod.ts",
+		"./k8": "./k8.ts",
+		"./pds": "./runtime.ts",
+		"./pds_native": "./pds_native.ts",
+		"./ports": "./ports.ts"
+	},
+	"scripts": {
+		"prepack": "raphus"
+	},
+	"dependencies": {
+		"@deltarocks/pds-bytes-runtime": "catalog:"
+	},
+	"devDependencies": {
+		"@std/assert": "catalog:"
+	},
+	"publishConfig": {
+		"access": "public",
+		"directory": "dist",
+		"linkDirectory": false
+	}
+}

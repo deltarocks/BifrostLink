@@ -1,0 +1,14 @@
+{
+	"name": "@deltarocks/bifrostlink-workspace",
+	"private": true,
+	"type": "module",
+	"workspaces": [
+		"ts/bifrostlink"
+	],
+	"scripts": {
+		"build": "pnpm -r run prepack"
+	},
+	"devDependencies": {
+		"@deltarocks/raphus": "^0.1.1"
+	}
+}
