@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use genco::lang::{JavaScript, js};
 use genco::prelude::*;
 use pds2_core::ast::Path;
 use pds2_core::definition::DefinitionUse;
@@ -10,6 +9,7 @@ use pds2_core::generator::GeneratorOutput;
 use pds2_core::generator::layout::{self, Layout as _};
 use pds2_core::generator::naming::{self, Modules};
 use pds2_core::hir::TypeId;
+use pds2_core::lang::{JavaScript, js};
 use pds2_core::mir::{TypeKind, TypeMap};
 use pds2_specializer_protodef::container;
 
@@ -166,7 +166,7 @@ fn service(s: &ServiceData, located: &Located, output: &mut GeneratorOutput) -> 
 		.collect::<Result<Vec<_>>>()?;
 
 	let up = "../".repeat(here.len() + 1);
-	let runtime = |item: &str| js::import(format!("{up}pds.ts"), item);
+	let runtime = |item: &str| js::import(format!("{up}pds.ts"), item).into_type();
 	let rpc = &runtime("Rpc");
 	let remote = &runtime("Remote");
 	let call = &runtime("Call");
@@ -337,16 +337,21 @@ fn method_signature(
 	out
 }
 
+fn ty(module: &js::Import) -> js::Tokens {
+	let module = module.clone().into_type();
+	quote!($module.Ty)
+}
+
 fn response_ty(g: &Gen) -> js::Tokens {
 	match &g.response {
-		Some(r) => quote!($r.Ty),
+		Some(r) => ty(r),
 		None => quote!(void),
 	}
 }
 
 fn signature(g: &Gen) -> js::Tokens {
 	let name = &g.name;
-	let request = &g.request;
+	let request = ty(&g.request);
 	match g.kind {
 		MethodKind::Request { .. } => {
 			let response = response_ty(g);
@@ -354,7 +359,7 @@ fn signature(g: &Gen) -> js::Tokens {
 				quote!($name),
 				vec![
 					quote!(from: A),
-					quote!(request: $request.Ty),
+					quote!(request: $request),
 					quote!(signal: AbortSignal),
 				],
 				vec![quote!(Promise<$(&response)>), response],
@@ -364,7 +369,7 @@ fn signature(g: &Gen) -> js::Tokens {
 		}
 		MethodKind::Notification { .. } => method_signature(
 			quote!($name),
-			vec![quote!(from: A), quote!(request: $request.Ty)],
+			vec![quote!(from: A), quote!(request: $request)],
 			vec![quote!(Promise<void>), quote!(void)],
 			";",
 			0,
@@ -470,7 +475,7 @@ fn client_call(g: &Gen) -> js::Tokens {
 	let (mut params, value) = if g.empty {
 		(vec![], quote!({}))
 	} else {
-		(vec![quote!(request: $request.Ty)], quote!(request))
+		(vec![quote!(request: $(ty(request)))], quote!(request))
 	};
 	let encode = Arg::Arrow(quote!((output)), quote!($request.serialize($value, output)));
 	match g.kind {

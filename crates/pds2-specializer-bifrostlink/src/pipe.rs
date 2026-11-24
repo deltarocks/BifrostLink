@@ -1,7 +1,8 @@
 use anyhow::{Result, anyhow, bail};
-use genco::lang::{JavaScript, Rust, js, rust};
+use genco::lang::{Rust, rust};
 use genco::prelude::*;
 use pds2_core::hir::TypeId;
+use pds2_core::lang::{JavaScript, js};
 use pds2_core::mir::{self, Construction};
 use pds2_core::specializer::eval::{Target, Val};
 use pds2_core::specializer::{
@@ -57,15 +58,15 @@ impl NativeCodegen<JavaScript> for PipeNative {
 		_native: &mir::NativeType,
 		names: &dyn Names<JavaScript>,
 	) -> Option<js::Tokens> {
-		Some(quote!($(names.runtime("Pipe"))))
+		Some(quote!($(names.runtime_type("Pipe"))))
 	}
 	fn generate(&self, ctx: &NativeCodegenCtx<JavaScript>) -> Result<js::Tokens> {
 		let pipe = &ctx.runtime("pipe");
-		let (pinput, poutput) = (&ctx.runtime("Input"), &ctx.runtime("Output"));
+		let (pinput, poutput) = (&ctx.runtime_type("Input"), &ctx.runtime_type("Output"));
 		Ok(quote! {
 			$((ctx.args_struct)())
 
-			export type Ty = $(ctx.runtime("Pipe"));
+			export type Ty = $(ctx.runtime_type("Pipe"));
 
 			export function serialize(_0: Ty, output: $poutput): void {
 				$pipe.serialize(_0, output);

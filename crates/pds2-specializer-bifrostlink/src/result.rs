@@ -1,9 +1,10 @@
 use anyhow::{Context as _, Result, anyhow, bail};
-use genco::lang::{JavaScript, Rust, js, rust};
+use genco::lang::{Rust, rust};
 use genco::prelude::*;
 use pds2_core::ast::Ident;
 use pds2_core::generator::layout::{self, Layout as _};
 use pds2_core::hir::TypeId;
+use pds2_core::lang::{JavaScript, js};
 use pds2_core::mir::{self, Construction};
 use pds2_core::specializer::eval::{Target, Val};
 use pds2_core::specializer::{
@@ -123,7 +124,7 @@ impl NativeCodegen<JavaScript> for ResultNative {
 		let err_use = ctx.specialization_use(ERR).context("result err type")?;
 		let (ok, err) = (ok_use.target, err_use.target);
 		let tag = (ctx.resolve)("u8").ok_or_else(|| anyhow!("result needs the `u8` native"))?;
-		let (pinput, poutput) = (&ctx.runtime("Input"), &ctx.runtime("Output"));
+		let (pinput, poutput) = (&ctx.runtime_type("Input"), &ctx.runtime_type("Output"));
 		let perror = &ctx.runtime("PdsError");
 		let names = ctx.names;
 		let arms = [

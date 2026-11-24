@@ -72,7 +72,7 @@ fn typescript_resources_go_through_the_runtime() {
 		.map(|(_, v)| v)
 		.expect("resource module");
 	for expected in [
-		"import { Input, Output, Resource, resource } from \"../pds.ts\";",
+		"import { type Input, type Output, type Resource, resource } from \"../pds.ts\";",
 		"resource.serialize(_0, output);",
 		"return resource.adopt(id, payload);",
 		"return resource.id_size(_0) + pds$u8.size_of(_0.value);",

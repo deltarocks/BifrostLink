@@ -1,9 +1,10 @@
 use anyhow::{Context as _, Result, anyhow, bail};
-use genco::lang::{JavaScript, Rust, js, rust};
+use genco::lang::{Rust, rust};
 use genco::prelude::*;
 use pds2_core::ast::Ident;
 use pds2_core::generator::layout::{self, Layout as _};
 use pds2_core::hir::TypeId;
+use pds2_core::lang::{JavaScript, js};
 use pds2_core::mir::{self, Construction};
 use pds2_core::specializer::eval::{Target, Val};
 use pds2_core::specializer::{
@@ -83,7 +84,7 @@ impl NativeCodegen<JavaScript> for ResourceNative {
 		names: &dyn Names<JavaScript>,
 	) -> Option<js::Tokens> {
 		let value = specialization_use(native, VALUE)?.target;
-		Some(quote!($(names.runtime("Resource"))<$(names.ty(value))>))
+		Some(quote!($(names.runtime_type("Resource"))<$(names.ty(value))>))
 	}
 	fn generate(&self, ctx: &NativeCodegenCtx<JavaScript>) -> Result<js::Tokens> {
 		let value_use = ctx
@@ -91,7 +92,7 @@ impl NativeCodegen<JavaScript> for ResourceNative {
 			.context("resource payload type")?;
 		let value = value_use.target;
 		let resource = &ctx.runtime("resource");
-		let (pinput, poutput) = (&ctx.runtime("Input"), &ctx.runtime("Output"));
+		let (pinput, poutput) = (&ctx.runtime_type("Input"), &ctx.runtime_type("Output"));
 		let names = ctx.names;
 		let size = layout::fill(
 			vec![
@@ -106,7 +107,7 @@ impl NativeCodegen<JavaScript> for ResourceNative {
 		Ok(quote! {
 			$((ctx.args_struct)())
 
-			export type Ty = $(ctx.runtime("Resource"))<$(names.ty(value))>;
+			export type Ty = $(ctx.runtime_type("Resource"))<$(names.ty(value))>;
 
 			export function serialize(_0: Ty, output: $poutput): void {
 				$resource.serialize(_0, output);

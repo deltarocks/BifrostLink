@@ -115,7 +115,7 @@ fn typescript_pipes_go_through_the_runtime() {
 	assert!(stdio.contains("{ kind: \"pipe\"; value: Pipe }"), "{stdio}");
 	let pipe = &out[&PathBuf::from("pipe.ts")];
 	for expected in [
-		"import { Input, Output, Pipe, pipe } from \"../pds.ts\";",
+		"import { type Input, type Output, type Pipe, pipe } from \"../pds.ts\";",
 		"export type Ty = Pipe;",
 		"pipe.serialize(_0, output);",
 		"return pipe.deserialize(input);",
