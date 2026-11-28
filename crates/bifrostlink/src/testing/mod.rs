@@ -14,8 +14,8 @@ use tokio::task::AbortHandle;
 
 use crate::error::{ListenerForYourRequestHasBeenDeadError, ResponseError};
 use crate::{
-	AddressT, Config, PipeCarrier, PipeOffer, PipeProvider, PipeStream, Port, Rpc, Rtt, WeakRpc,
-	pds,
+	AddressT, Config, PipeCarrier, PipeOffer, PipeProvider, PipeStream, Port, Rpc, Rtt, Transit,
+	WeakRpc, pds,
 };
 
 #[allow(
@@ -70,10 +70,28 @@ impl AddressT for u32 {
 	}
 }
 
+pub const UNROUTED: u32 = 9001;
+pub const SEALED: u32 = 9002;
+
 pub struct TestConfig;
 impl Config for TestConfig {
 	type Address = u32;
 	type Error = TestError;
+
+	fn import_route(_me: &u32, _neighbor: &u32, to: &u32, _path: &[u32]) -> bool {
+		*to != UNROUTED
+	}
+
+	fn forward(
+		_me: &u32,
+		_arrived_from: &u32,
+		_sender: &u32,
+		receiver: &u32,
+		transit: Transit,
+	) -> bool {
+		*receiver != SEALED
+			|| matches!(transit, Transit::Request { service, .. } if service == crate::INTERNAL_SERVICE_ID)
+	}
 }
 
 #[derive(Default)]

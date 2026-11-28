@@ -23,7 +23,7 @@ use crate::resource::{self, Cleanup, RegisterResources, ResourceId};
 // use crate::polling::request::OpaquePollingRequest;
 use crate::route::{RouteEvent, RouteSet, Rtt};
 use crate::util::AbortOnDrop;
-use crate::{Config, Port, decode_body, encode_address, pds};
+use crate::{Config, Port, Transit, decode_body, encode_address, pds};
 use bytes::Bytes;
 use futures::Future;
 use futures::future::BoxFuture;
@@ -572,10 +572,11 @@ impl<C: Config> RpcInner<C> {
 		};
 		let (to, flushed) = outbox.forget(index);
 		match to {
-			Some(to) => {
+			Some(to) if self.set.learned_from(&source, &to) => {
 				let events = self.set.withdrawn(source.clone(), to);
 				self.apply(events);
 			}
+			Some(to) => debug!("{source:?} withdrew the refused route to {to:?}"),
 			None => warn!("{source:?} withdrew unknown address index {index}"),
 		}
 		tokio::spawn(async move {
@@ -710,6 +711,10 @@ impl<C: Config> RpcInner<C> {
 					warn!("{source:?} advertised {to:?} under unusable address index {index}");
 					return;
 				}
+				if !C::import_route(&self.me, &source, &to, &path) {
+					debug!("refused the route to {to:?} advertised by {source:?}");
+					return;
+				}
 				self.set.advertised(source, to, rtt, path)
 			}
 			(Incoming::UpdateForwarded { index, rtt, path }, None) => {
@@ -717,7 +722,19 @@ impl<C: Config> RpcInner<C> {
 					warn!("{source:?} updated unknown address index {index}");
 					return;
 				};
-				self.set.updated(source, to, rtt, path)
+				let known = self.set.learned_from(&source, &to);
+				match (C::import_route(&self.me, &source, &to, &path), known) {
+					(true, true) => self.set.updated(source, to, rtt, path),
+					(true, false) => self.set.advertised(source, to, rtt, path),
+					(false, true) => {
+						debug!("refused the updated route to {to:?} from {source:?}");
+						self.set.withdrawn(source, to)
+					}
+					(false, false) => {
+						debug!("refused the route to {to:?} updated by {source:?}");
+						return;
+					}
+				}
 			}
 			(Incoming::RemoveForwarded { index }, Some(rid)) => {
 				self.removed_forwarded(source, index, rid);
@@ -984,6 +1001,10 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 				inner.complete_response(from, rid, data);
 				return;
 			}
+			if !C::forward(&me, &packet_source, &from, &origin, Transit::Response) {
+				warn!("refused to forward a response from {from:?} to {origin:?}");
+				return;
+			}
 			let inner = inner.write().expect("write");
 			let Some(forwarder) = inner.forwarder_for(&origin) else {
 				warn!("could not forward a response to {origin:?}");
@@ -1017,6 +1038,17 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 			}
 			if receiver != me {
 				let mut inner = inner.write().expect("write");
+				let transit = Transit::Request {
+					service: request.service,
+					method: request.method,
+				};
+				if !C::forward(&me, &packet_source, &sender, &receiver, transit) {
+					warn!("refused to forward a message from {sender:?} to {receiver:?}");
+					if let Some(rid) = rid {
+						inner.respond_with_error(rid, sender, "could not forward message: refused");
+					};
+					return;
+				}
 				let Some(outbox) = inner.outbox_for(&receiver) else {
 					if let Some(rid) = rid {
 						inner.respond_with_error(
@@ -1815,6 +1847,70 @@ mod tests {
 			);
 		}
 		assert_eq!(got, (0..=10).collect::<Vec<_>>());
+	}
+
+	#[tokio::test]
+	async fn refused_transit_is_reported_to_the_sender() {
+		use crate::testing::SEALED;
+
+		let (a, hub) = linked();
+		let sealed = Rpc::<TestConfig>::new(SEALED);
+		let open = Rpc::<TestConfig>::new(3);
+		link(&hub, &sealed);
+		link(&hub, &open);
+		answering(&sealed);
+		answering(&open);
+		for to in [SEALED, 3] {
+			assert!(
+				timeout(WAIT, a.wait_for_connection_to(to))
+					.await
+					.expect("routed")
+					.is_ok()
+			);
+		}
+
+		let refused = timeout(WAIT, client(&a, SEALED).ping(1))
+			.await
+			.expect("refusal reported");
+		assert!(refused.expect_err("refused").0.contains("refused"));
+		let through = timeout(WAIT, client(&a, 3).ping(1))
+			.await
+			.expect("answered");
+		assert_eq!(through.expect("response"), 2);
+		let direct = timeout(WAIT, client(&hub, SEALED).ping(1))
+			.await
+			.expect("answered");
+		assert_eq!(direct.expect("response"), 2);
+	}
+
+	#[tokio::test]
+	async fn refused_routes_are_not_learned() {
+		use crate::testing::UNROUTED;
+
+		let (a, hub) = linked();
+		let unrouted = Rpc::<TestConfig>::new(UNROUTED);
+		let open = Rpc::<TestConfig>::new(3);
+		link(&hub, &unrouted);
+		link(&hub, &open);
+		answering(&unrouted);
+		assert!(
+			timeout(WAIT, a.wait_for_connection_to(3))
+				.await
+				.expect("routed")
+				.is_ok()
+		);
+		assert!(
+			timeout(WAIT, hub.wait_for_connection_to(UNROUTED))
+				.await
+				.expect("linked")
+				.is_ok()
+		);
+		sleep(Duration::from_millis(100)).await;
+		assert!(!a.inner.read().expect("read").set.has(&UNROUTED));
+
+		drop(unrouted);
+		sleep(Duration::from_millis(100)).await;
+		assert!(a.inner.read().expect("read").set.has(&3));
 	}
 
 	#[tokio::test]

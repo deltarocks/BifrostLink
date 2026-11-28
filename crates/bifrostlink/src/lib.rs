@@ -60,9 +60,36 @@ pub trait AddressT: Clone + Hash + Eq + fmt::Debug + Send + Sync + 'static {
 	fn decode(input: &mut pds::Input<'_>) -> pds::Result<Self>;
 }
 
+pub const INTERNAL_SERVICE_ID: u32 = internal::ID;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Transit {
+	Request { service: u32, method: u64 },
+	Response,
+}
+
 pub trait Config: 'static {
 	type Address: AddressT;
 	type Error: ErrorT;
+
+	fn import_route(
+		_me: &Self::Address,
+		_neighbor: &Self::Address,
+		_to: &Self::Address,
+		_path: &[Self::Address],
+	) -> bool {
+		true
+	}
+
+	fn forward(
+		_me: &Self::Address,
+		_arrived_from: &Self::Address,
+		_sender: &Self::Address,
+		_receiver: &Self::Address,
+		_transit: Transit,
+	) -> bool {
+		true
+	}
 }
 
 pub(crate) fn encode_address<A: AddressT>(address: &A) -> Vec<u8> {

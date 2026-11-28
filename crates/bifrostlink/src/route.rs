@@ -214,6 +214,12 @@ where
 		})
 	}
 
+	pub fn learned_from(&self, neighbor: &Address, to: &Address) -> bool {
+		self.routes
+			.get(to)
+			.is_some_and(|vias| vias.contains_key(&Via::Address(neighbor.clone())))
+	}
+
 	pub fn may_be_forwarder_for(&self, forwarder: &Address, sender: &Address) -> bool {
 		if forwarder == sender {
 			return true;
