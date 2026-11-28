@@ -2,6 +2,7 @@ use std::fmt;
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -14,6 +15,7 @@ use crate::resource::ResourceId;
 
 pub(crate) mod driver;
 pub(crate) mod frame;
+pub(crate) mod rendezvous;
 pub(crate) mod session;
 
 pub(crate) const SESSION: &str = "session";
@@ -122,6 +124,10 @@ pub(crate) trait PipeHost: Send + Sync {
 		hint: &'a str,
 	) -> Option<BoxFuture<'a, io::Result<PipeStream>>>;
 	fn report(&self, id: ResourceId, result: Result<&str, &str>);
+	fn join<'a>(&'a self, ticket: &'a [u8], hint: &'a str)
+	-> BoxFuture<'a, io::Result<PipeStream>>;
+	fn leave(&self, ticket: &[u8]);
+	fn sent(&self, ticket: &[u8], destination: &[u8]);
 }
 
 pub(crate) type Forget = Arc<dyn Fn() + Send + Sync>;
@@ -145,6 +151,12 @@ enum State {
 		candidates: Vec<Candidate>,
 		host: Arc<dyn PipeHost>,
 		armed: bool,
+	},
+	End {
+		hint: String,
+		candidates: Vec<Candidate>,
+		host: Arc<dyn PipeHost>,
+		armed: AtomicBool,
 	},
 }
 
@@ -170,7 +182,46 @@ impl Pipe {
 		})
 	}
 
+	pub(crate) fn end(ticket: Vec<u8>, hint: &str, host: Arc<dyn PipeHost>) -> Self {
+		Self(State::End {
+			hint: hint.to_owned(),
+			candidates: vec![Candidate {
+				provider: rendezvous::RENDEZVOUS.to_owned(),
+				ticket,
+			}],
+			host,
+			armed: AtomicBool::new(true),
+		})
+	}
+
+	pub(crate) fn received(handle: crate::generated::PipeHandle, host: Arc<dyn PipeHost>) -> Self {
+		Self(State::Received {
+			id: ResourceId(handle.id),
+			hint: handle.hint,
+			candidates: handle
+				.candidates
+				.into_iter()
+				.map(|c| Candidate {
+					provider: c.provider,
+					ticket: c.ticket,
+				})
+				.collect(),
+			host,
+			armed: true,
+		})
+	}
+
 	pub async fn connect(mut self) -> io::Result<PipeStream> {
+		if let State::End {
+			hint,
+			candidates,
+			host,
+			armed,
+		} = &mut self.0
+		{
+			*armed.get_mut() = false;
+			return host.join(&candidates[0].ticket, hint).await;
+		}
 		let State::Received {
 			id,
 			hint,
@@ -181,7 +232,7 @@ impl Pipe {
 		else {
 			return Err(io::Error::new(
 				io::ErrorKind::InvalidInput,
-				"only a pipe received from a peer can be connected",
+				"only a pipe end or a pipe received from a peer can be connected",
 			));
 		};
 		let mut errors = Vec::new();
@@ -223,7 +274,35 @@ impl Pipe {
 				candidates,
 				..
 			} => (*id, hint, candidates),
+			State::End {
+				hint, candidates, ..
+			} => (ResourceId(0), hint, candidates),
 		}
+	}
+
+	pub(crate) fn take_offer(&self) -> Option<crate::generated::PipeHandle> {
+		let State::Offered {
+			id,
+			hint,
+			candidates,
+			forget,
+			..
+		} = &self.0
+		else {
+			return None;
+		};
+		forget.lock().ok().and_then(|mut f| f.take())?;
+		Some(crate::generated::PipeHandle {
+			id: id.0,
+			hint: hint.clone(),
+			candidates: candidates
+				.iter()
+				.map(|c| crate::generated::PipeCandidate {
+					provider: c.provider.clone(),
+					ticket: c.ticket.clone(),
+				})
+				.collect(),
+		})
 	}
 }
 
@@ -256,6 +335,16 @@ impl Drop for Pipe {
 				..
 			} => host.report(*id, Err("dropped without connecting")),
 			State::Received { .. } => {}
+			State::End {
+				candidates,
+				host,
+				armed,
+				..
+			} => {
+				if *armed.get_mut() {
+					host.leave(&candidates[0].ticket)
+				}
+			}
 		}
 	}
 }
@@ -377,10 +466,13 @@ impl Drop for PipeAccept {
 pub mod wire {
 	use tracing::warn;
 
-	use super::{Candidate, Pipe, State};
+	use std::sync::atomic::Ordering;
+
+	use super::rendezvous::RENDEZVOUS;
+	use super::{Pipe, State};
 	use crate::generated::{self, view};
 	use crate::pds::{Error, Input, Output, Result};
-	use crate::resource::{self, ResourceId};
+	use crate::resource;
 
 	fn handle(pipe: &Pipe) -> view::PipeHandle<'_> {
 		let (id, hint, candidates) = pipe.parts();
@@ -398,6 +490,24 @@ pub mod wire {
 	}
 
 	pub fn serialize(pipe: &Pipe, output: &mut Output) -> Result<()> {
+		if let State::End {
+			candidates,
+			host,
+			armed,
+			..
+		} = &pipe.0
+		{
+			let Some(destination) = resource::destination(|dest| dest.cloned()) else {
+				warn!("Pipe can only be serialized inside a bifrostlink message");
+				return Err(Error::InvalidValue);
+			};
+			if !armed.swap(false, Ordering::Relaxed) {
+				warn!("pipe end already sent or connected");
+				return Err(Error::InvalidValue);
+			}
+			host.sent(&candidates[0].ticket, &destination);
+			return view::pipe_handle::serialize(&handle(pipe), output);
+		}
 		let State::Offered { to, forget, .. } = &pipe.0 else {
 			warn!("a received pipe can't be sent on");
 			return Err(Error::InvalidValue);
@@ -430,20 +540,12 @@ pub mod wire {
 			warn!("Pipe can only be deserialized inside a bifrostlink message");
 			return Err(Error::InvalidValue);
 		};
-		Ok(Pipe(State::Received {
-			id: ResourceId(handle.id),
-			hint: handle.hint,
-			candidates: handle
-				.candidates
-				.into_iter()
-				.map(|c| Candidate {
-					provider: c.provider,
-					ticket: c.ticket,
-				})
-				.collect(),
-			host,
-			armed: true,
-		}))
+		if let [candidate] = handle.candidates.as_slice()
+			&& candidate.provider == RENDEZVOUS
+		{
+			return Ok(Pipe::end(candidate.ticket.clone(), &handle.hint, host));
+		}
+		Ok(Pipe::received(handle, host))
 	}
 }
 
@@ -1055,5 +1157,302 @@ mod tests {
 				started.elapsed()
 			);
 		}
+	}
+
+	fn isolated() -> (Rpc<TestConfig>, Rpc<TestConfig>, Rpc<TestConfig>) {
+		let hub = Rpc::<TestConfig>::new(1);
+		let a = Rpc::<TestConfig>::new(9101);
+		let b = Rpc::<TestConfig>::new(9102);
+		link(&hub, &a);
+		link(&hub, &b);
+		(hub, a, b)
+	}
+
+	async fn settled(rpcs: &[&Rpc<TestConfig>]) {
+		let idle = || {
+			rpcs.iter().all(|rpc| {
+				let inner = rpc.inner.read().expect("read");
+				inner.rendezvous_empty() && inner.sessions_empty()
+			})
+		};
+		for _ in 0..80 {
+			if idle() {
+				return;
+			}
+			sleep(Duration::from_millis(100)).await;
+		}
+		panic!("rendezvous state left behind");
+	}
+
+	#[tokio::test]
+	async fn brokered_pipe_crosses_a_refusing_hub() {
+		let (hub, a, b) = isolated();
+		serve(&a);
+		serve(&b);
+		assert!(
+			timeout(WAIT, a.wait_for_connection_to(9102))
+				.await
+				.expect("routed")
+				.is_ok()
+		);
+		let direct = timeout(WAIT, client(&a, 9102).offer())
+			.await
+			.expect("refusal reported");
+		assert!(direct.is_err());
+
+		let (x, y) = hub.pipe_pair("brokered");
+		let len = 1u64 << 20;
+		let to_a = client(&hub, 9101);
+		let to_b = client(&hub, 9102);
+		let (sent, drained) = timeout(WAIT, async {
+			tokio::join!(to_a.send(x, len), to_b.drain(y))
+		})
+		.await
+		.expect("transferred");
+		assert_eq!(sent.expect("sent"), len);
+		assert_eq!(drained.expect("drained"), len);
+
+		let direct = timeout(WAIT, client(&a, 9102).offer())
+			.await
+			.expect("refusal reported");
+		assert!(direct.is_err());
+		settled(&[&hub, &a, &b]).await;
+	}
+
+	#[tokio::test]
+	async fn brokered_pipe_carries_both_directions() {
+		let (hub, a, b) = isolated();
+		serve(&a);
+		let held = serve(&b);
+		let (x, y) = hub.pipe_pair("brokered");
+		assert_eq!(client(&hub, 9102).hold(y).await.expect("held"), 0);
+		let y = held.held.lock().unwrap().pop().expect("held");
+		let to_a = client(&hub, 9101);
+		let (echoing, stream) = timeout(WAIT, async { tokio::join!(to_a.echo(x), y.connect()) })
+			.await
+			.expect("connected");
+		assert_eq!(echoing.expect("echo"), 1);
+		let mut stream = stream.expect("stream");
+		assert_eq!(
+			round_trip(&mut stream, b"there and back").await,
+			b"there and back"
+		);
+		drop(stream);
+		settled(&[&hub, &a, &b]).await;
+	}
+
+	#[tokio::test]
+	async fn one_end_stays_with_the_creator() {
+		let (a, b) = linked();
+		serve(&b);
+		let (x, y) = a.pipe_pair("kept");
+		let to_b = client(&a, 2);
+		let (echoing, stream) = timeout(WAIT, async { tokio::join!(to_b.echo(y), x.connect()) })
+			.await
+			.expect("connected");
+		assert_eq!(echoing.expect("echo"), 1);
+		let mut stream = stream.expect("stream");
+		assert_eq!(round_trip(&mut stream, b"kept").await, b"kept");
+		drop(stream);
+		settled(&[&a, &b]).await;
+	}
+
+	#[tokio::test]
+	async fn both_ends_connect_locally() {
+		let a = Rpc::<TestConfig>::new(1);
+		let (x, y) = a.pipe_pair("local");
+		let (x, y) = timeout(WAIT, async { tokio::join!(x.connect(), y.connect()) })
+			.await
+			.expect("connected");
+		let (mut x, y) = (x.expect("stream"), y.expect("stream"));
+		echo(y);
+		assert_eq!(round_trip(&mut x, b"local").await, b"local");
+		settled(&[&a]).await;
+	}
+
+	#[tokio::test]
+	async fn an_end_can_be_passed_on() {
+		let a = Rpc::<TestConfig>::new(1);
+		let b = Rpc::<TestConfig>::new(2);
+		let c = Rpc::<TestConfig>::new(3);
+		link(&a, &b);
+		link(&b, &c);
+		let held = serve(&b);
+		serve(&c);
+		let (x, y) = a.pipe_pair("passed");
+		assert_eq!(client(&a, 2).hold(y).await.expect("held"), 0);
+		let y = held.held.lock().unwrap().pop().expect("held");
+		let to_c = client(&b, 3);
+		let (echoing, stream) = timeout(WAIT, async { tokio::join!(to_c.echo(y), x.connect()) })
+			.await
+			.expect("connected");
+		assert_eq!(echoing.expect("echo"), 1);
+		let mut stream = stream.expect("stream");
+		assert_eq!(round_trip(&mut stream, b"passed").await, b"passed");
+		drop(stream);
+		settled(&[&a, &b, &c]).await;
+	}
+
+	#[tokio::test]
+	async fn a_dropped_end_fails_the_other() {
+		let (a, b) = linked();
+		serve(&b);
+		let (x, y) = a.pipe_pair("dropped");
+		assert_eq!(client(&a, 2).ignore(y).await.expect("ignored"), 0);
+		let refused = timeout(WAIT, x.connect()).await.expect("failed in time");
+		assert!(refused.is_err());
+
+		let (x, y) = a.pipe_pair("dropped");
+		let waiting = tokio::spawn(x.connect());
+		sleep(Duration::from_millis(50)).await;
+		assert_eq!(client(&a, 2).ignore(y).await.expect("ignored"), 0);
+		let refused = timeout(WAIT, waiting).await.expect("failed in time");
+		assert!(refused.expect("joined").is_err());
+		settled(&[&a, &b]).await;
+	}
+
+	#[tokio::test]
+	async fn an_abandoned_connect_fails_the_other() {
+		let (a, b) = linked();
+		let held = serve(&b);
+		let (x, y) = a.pipe_pair("abandoned");
+		assert_eq!(client(&a, 2).hold(y).await.expect("held"), 0);
+		let y = held.held.lock().unwrap().pop().expect("held");
+		let waiting = tokio::spawn(y.connect());
+		sleep(Duration::from_millis(50)).await;
+		waiting.abort();
+		let refused = timeout(WAIT, x.connect()).await.expect("failed in time");
+		assert!(refused.is_err());
+		settled(&[&a, &b]).await;
+	}
+
+	#[tokio::test]
+	async fn an_unreachable_holder_fails_the_other() {
+		let (a, b) = linked();
+		let _held = serve(&b);
+		let (x, y) = a.pipe_pair("lost");
+		assert_eq!(client(&a, 2).hold(y).await.expect("held"), 0);
+		let waiting = tokio::spawn(x.connect());
+		sleep(Duration::from_millis(50)).await;
+		a.remove_direct(2);
+		let refused = timeout(WAIT, waiting).await.expect("failed in time");
+		assert!(refused.expect("joined").is_err());
+		settled(&[&a]).await;
+	}
+
+	#[tokio::test]
+	async fn an_unreachable_rendezvous_fails_the_join() {
+		let (a, b) = linked();
+		let held = serve(&b);
+		let (_x, y) = a.pipe_pair("lost");
+		assert_eq!(client(&a, 2).hold(y).await.expect("held"), 0);
+		let y = held.held.lock().unwrap().pop().expect("held");
+		let waiting = tokio::spawn(y.connect());
+		sleep(Duration::from_millis(50)).await;
+		b.remove_direct(1);
+		let refused = timeout(WAIT, waiting).await.expect("failed in time");
+		assert!(refused.expect("joined").is_err());
+	}
+
+	async fn brokered(
+		hub: &Rpc<TestConfig>,
+		a: &Rpc<TestConfig>,
+		b: &Rpc<TestConfig>,
+	) -> (PipeStream, PipeStream) {
+		let (held_a, held_b) = (serve(a), serve(b));
+		let (x, y) = hub.pipe_pair("brokered");
+		assert_eq!(client(hub, a.me()).hold(x).await.expect("held"), 0);
+		assert_eq!(client(hub, b.me()).hold(y).await.expect("held"), 0);
+		let x = held_a.held.lock().unwrap().pop().expect("held");
+		let y = held_b.held.lock().unwrap().pop().expect("held");
+		let (x, y) = timeout(WAIT, async { tokio::join!(x.connect(), y.connect()) })
+			.await
+			.expect("connected");
+		(x.expect("stream"), y.expect("stream"))
+	}
+
+	#[tokio::test]
+	async fn a_revoked_grant_resets_both_ends() {
+		let (hub, a, b) = isolated();
+		let (mut x, mut y) = brokered(&hub, &a, &b).await;
+		x.write_all(b"before").await.expect("write");
+		let mut got = [0u8; 6];
+		timeout(WAIT, y.read_exact(&mut got))
+			.await
+			.expect("delivered")
+			.expect("read");
+
+		hub.inner.write().expect("write").revoke_pipe_grants();
+		let _ = x.write_all(b"after").await;
+		let _ = y.write_all(b"after").await;
+		let mut rest = Vec::new();
+		let failed = timeout(WAIT, y.read_to_end(&mut rest))
+			.await
+			.expect("reset in time");
+		assert!(failed.is_err());
+		let failed = timeout(WAIT, x.read_to_end(&mut rest))
+			.await
+			.expect("reset in time");
+		assert!(failed.is_err());
+	}
+
+	#[tokio::test]
+	async fn a_brokered_stream_survives_reconnect() {
+		let (hub, a, b) = isolated();
+		let (mut x, y) = brokered(&hub, &a, &b).await;
+		echo(y);
+		hub.remove_direct(9102);
+		b.remove_direct(1);
+		sleep(Duration::from_millis(50)).await;
+		link(&hub, &b);
+		assert_eq!(round_trip(&mut x, b"still here").await, b"still here");
+	}
+
+	#[tokio::test]
+	async fn an_offerer_that_gives_up_fails_the_connector() {
+		for wait in [0, 1, 2, 5, 20] {
+			let (a, b) = linked();
+			let held = serve(&b);
+			let (x, y) = a.pipe_pair("abandoned");
+			assert_eq!(client(&a, 2).hold(y).await.expect("held"), 0);
+			let y = held.held.lock().unwrap().pop().expect("held");
+			let offering = tokio::spawn(x.connect());
+			let connecting = tokio::spawn(async move {
+				let mut stream = y.connect().await?;
+				let mut got = Vec::new();
+				stream.read_to_end(&mut got).await?;
+				Ok::<_, std::io::Error>(got)
+			});
+			sleep(Duration::from_millis(wait)).await;
+			offering.abort();
+			drop(offering.await);
+			let ended = timeout(WAIT, connecting).await.expect("ended in time");
+			let _ = ended.expect("joined");
+			settled(&[&a, &b]).await;
+		}
+	}
+
+	#[tokio::test]
+	async fn a_holder_of_both_ends_may_abandon_one() {
+		let (a, b) = linked();
+		let held = serve(&b);
+		let (x, y) = a.pipe_pair("both");
+		assert_eq!(client(&a, 2).hold(x).await.expect("held"), 0);
+		assert_eq!(client(&a, 2).hold(y).await.expect("held"), 0);
+		let y = held.held.lock().unwrap().pop().expect("held");
+		let x = held.held.lock().unwrap().pop().expect("held");
+		let offering = tokio::spawn(x.connect());
+		sleep(Duration::from_millis(50)).await;
+		let connecting = tokio::spawn(async move {
+			let mut stream = y.connect().await?;
+			let mut got = Vec::new();
+			stream.read_to_end(&mut got).await?;
+			Ok::<_, std::io::Error>(got)
+		});
+		offering.abort();
+		drop(offering.await);
+		let ended = timeout(WAIT, connecting).await.expect("ended in time");
+		let _ = ended.expect("joined");
+		settled(&[&a, &b]).await;
 	}
 }

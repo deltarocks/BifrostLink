@@ -229,5 +229,37 @@ namespace(bifrostlink) {
 			field(channel) => varint;
 			field(payload) => restBuffer;
 		};
+
+		notification(pipe_join, id: 9) {
+			field(token) => buffer(Count: varint);
+			field(offerer) => bool;
+		};
+
+		notification(pipe_joined, id: 10) {
+			field(token) => buffer(Count: varint);
+			field(offerer) => bool;
+			field(peer) => Address;
+			field(handle) => option => PipeHandle;
+		};
+
+		notification(pipe_join_failed, id: 11) {
+			field(token) => buffer(Count: varint);
+			field(offerer) => bool;
+			field(error) => pstring(Count: varint);
+		};
+
+		notification(pipe_offer, id: 12) {
+			field(token) => buffer(Count: varint);
+			field(handle) => PipeHandle;
+		};
+
+		notification(pipe_leave, id: 13) {
+			field(token) => buffer(Count: varint);
+			field(offerer) => bool;
+		};
+
+		notification(pipe_release, id: 14) {
+			field(id) => varint;
+		};
 	};
 };

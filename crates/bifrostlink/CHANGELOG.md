@@ -2,6 +2,18 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.5.0] 2026-11-28
+
+### Breaking changes
+
+- Address peers by per-link index
+
+### Added features
+
+- Address peers by per-link index
+- Route import and transit policy in Config
+- Brokered pipe ends
+
 ## [v0.4.0] 2026-11-24
 
 ### Breaking changes

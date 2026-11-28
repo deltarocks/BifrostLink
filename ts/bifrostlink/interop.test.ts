@@ -137,6 +137,38 @@ Deno.test('pipes cross the language boundary', async () => {
 	assertEquals(await within(readAll(sendStream.readable)), pattern(300 << 10));
 });
 
+Deno.test('brokered pipes cross the language boundary', async () => {
+	await using js = await peer(1, 2);
+	for (const keepOfferer of [true, false]) {
+		const [x, y] = js.rpc.pipePair('brokered');
+		const [kept, given] = keepOfferer ? [x, y] : [y, x];
+		const [echoing, stream] = await within(Promise.all([
+			piper(js.rpc, 2).echo({ io: given }),
+			kept.connect(),
+		]));
+		assertEquals(echoing, 1n);
+		const echoed = pattern(1 << 20);
+		const got = await roundTrip(stream, echoed);
+		assertEquals(got.length, echoed.length);
+		assert(got.every((v, i) => v === echoed[i]));
+	}
+
+	const [x, y] = js.rpc.pipePair('both');
+	const len = BigInt(300 << 10);
+	const [sent, drained] = await within(Promise.all([
+		piper(js.rpc, 2).send({ io: x, len }),
+		piper(js.rpc, 2).drain({ io: y }),
+	]));
+	assertEquals(sent, len);
+	assertEquals(drained, len);
+
+	const [dropped, waiting] = js.rpc.pipePair('dropped');
+	assertEquals(await within(piper(js.rpc, 2).ignore({ io: dropped })), 0n);
+	let failed = false;
+	await within(waiting.connect()).catch(() => failed = true);
+	assert(failed);
+});
+
 Deno.test('rust peer routes through a JS forwarder', async () => {
 	await using js = await peer(1, 2);
 	const far = node(3);

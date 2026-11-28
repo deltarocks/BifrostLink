@@ -27,6 +27,14 @@ import {
 	type PipeProvider,
 } from './pipe/mod.ts';
 import {
+	Broker,
+	decodeTicket,
+	encodeTicket,
+	type Message,
+	newToken,
+	type Outgoing,
+} from './pipe/rendezvous.ts';
+import {
 	defaultSessionConfig,
 	type Frame,
 	type SessionConfig,
@@ -40,7 +48,7 @@ import {
 	withEncode,
 } from './resource.ts';
 import { type RouteEvent, RouteSet } from './route.ts';
-import { AsyncQueue, ByteReader, type Duplex } from './stream.ts';
+import { AsyncQueue, ByteReader, type Duplex, duplexPair } from './stream.ts';
 
 export type Port = Duplex;
 
@@ -108,6 +116,24 @@ type PendingSession = {
 };
 
 type SessionEntry = { peer: Key; shared: Shared; stop: () => void };
+
+type Joined =
+	| { kind: 'local'; stream: PipeStream }
+	| {
+		kind: 'peer';
+		peer: Uint8Array;
+		handle: Extract<Message, { kind: 'joined' }>['handle'];
+	};
+
+type JoinWait = {
+	rendezvous: Key;
+	resolve: (joined: Joined) => void;
+	reject: (e: Error) => void;
+};
+
+function joinKey(token: Uint8Array, offerer: boolean): string {
+	return `${offerer ? 'o' : 'c'}:${keyOf(token)}`;
+}
 
 const PARKED_LIMIT = 4096;
 const MAX_REQUEST_ID = 2 ** 53 - 1;
@@ -311,6 +337,10 @@ export class Rpc<A> {
 	#offeredPipes = new Map<ResourceId, OfferedPipe>();
 	#pendingSessions = new Map<ResourceId, PendingSession>();
 	#sessions = new Map<string, SessionEntry>();
+	#broker = new Broker(bytesOf);
+	#joins = new Map<string, JoinWait>();
+	#localHalves = new Map<Key, PipeStream | null>();
+	#brokeredSessions = new Map<string, { rendezvous: Key; id: ResourceId }>();
 	#datagrams = new Map<bigint, DatagramHandler<A>>();
 	#sessionConfig: SessionConfig;
 	#incoming: Array<[Connection, Uint8Array, () => void]> = [];
@@ -339,6 +369,7 @@ export class Rpc<A> {
 			carrierUsable: (name, peer) => this.#carrierUsable(name, peer),
 			removeSession: (key) => {
 				this.#sessions.delete(key);
+				this.#releaseBrokered(key);
 			},
 			pipeFrame: (id, fromOfferer, frame) =>
 				internal.pipeFrame(id, fromOfferer, frame),
@@ -578,6 +609,18 @@ export class Rpc<A> {
 		) {
 			this.#forgetPipe(id);
 		}
+		const joins = [...this.#joins.values()];
+		this.#joins.clear();
+		for (const wait of joins) {
+			wait.reject(new Error('rpc is closed'));
+		}
+		for (const half of this.#localHalves.values()) {
+			if (half !== null) {
+				closeStream(half);
+			}
+		}
+		this.#localHalves.clear();
+		this.#brokeredSessions.clear();
 		for (const waiters of this.#waiters.values()) {
 			for (const waiter of waiters) {
 				waiter.reject(new Error('rpc is closed'));
@@ -749,6 +792,198 @@ export class Rpc<A> {
 		];
 	}
 
+	pipePair(hint: string): [Pipe, Pipe] {
+		if (this.#closed) {
+			throw new Error('rpc is closed');
+		}
+		const token = newToken();
+		this.#broker.create(token);
+		const host = this.#pipeHost(this.#meKey, this.#meBytes);
+		const end = (offerer: boolean) =>
+			Pipe.end(
+				encodeTicket({ rendezvous: this.#meBytes, token, offerer }),
+				hint,
+				host,
+			);
+		return [end(true), end(false)];
+	}
+
+	get __rendezvousEmpty(): boolean {
+		return this.#broker.isEmpty && this.#joins.size === 0 &&
+			this.#localHalves.size === 0 && this.#brokeredSessions.size === 0;
+	}
+
+	#rendezvousSend(to: Key, message: Message): void {
+		if (to === this.#meKey) {
+			this.#rendezvous(to, message);
+		} else {
+			this.#deliver(to, internal.rendezvous(message));
+		}
+	}
+
+	#rendezvousAll(out: Outgoing): void {
+		for (const [to, message] of out) {
+			this.#rendezvousSend(to, message);
+		}
+	}
+
+	#rendezvous(source: Key, message: Message): void {
+		switch (message.kind) {
+			case 'join':
+				this.#rendezvousAll(
+					this.#broker.join(source, message.token, message.offerer),
+				);
+				return;
+			case 'offer':
+				this.#rendezvousAll(
+					this.#broker.offer(source, message.token, message.handle),
+				);
+				return;
+			case 'leave':
+				this.#rendezvousAll(
+					this.#broker.leave(source, message.token, message.offerer),
+				);
+				return;
+			case 'release':
+				return;
+			case 'joined': {
+				const key = joinKey(message.token, message.offerer);
+				const token = keyOf(message.token);
+				const local = keyOf(message.peer) === this.#meKey;
+				const wait = this.#joins.get(key);
+				if (wait === undefined || wait.rendezvous !== source) {
+					log.debug('a joined pipe end is not waiting here');
+					if (local) {
+						const half = this.#localHalves.get(token);
+						if (half === undefined) {
+							this.#localHalves.set(token, null);
+						} else {
+							this.#localHalves.delete(token);
+							if (half !== null) {
+								closeStream(half);
+							}
+						}
+					} else if (message.handle !== null) {
+						this.#deliver(
+							keyOf(message.peer),
+							internal.pipeFailed(
+								message.handle.id,
+								'the other end of the pipe stopped connecting',
+							),
+						);
+					}
+					return;
+				}
+				this.#joins.delete(key);
+				if (!local) {
+					wait.resolve({
+						kind: 'peer',
+						peer: message.peer,
+						handle: message.handle,
+					});
+					return;
+				}
+				const half = this.#localHalves.get(token);
+				if (half === undefined) {
+					const [ours, theirs] = duplexPair();
+					this.#localHalves.set(token, theirs);
+					wait.resolve({ kind: 'local', stream: ours });
+					return;
+				}
+				this.#localHalves.delete(token);
+				if (half === null) {
+					const [ours, theirs] = duplexPair();
+					closeStream(theirs);
+					wait.resolve({ kind: 'local', stream: ours });
+				} else {
+					wait.resolve({ kind: 'local', stream: half });
+				}
+				return;
+			}
+			case 'join_failed': {
+				const key = joinKey(message.token, message.offerer);
+				const wait = this.#joins.get(key);
+				if (wait !== undefined && wait.rendezvous === source) {
+					this.#joins.delete(key);
+					wait.reject(new Error(message.error));
+				}
+				return;
+			}
+		}
+	}
+
+	#releaseBrokered(key: string): void {
+		const brokered = this.#brokeredSessions.get(key);
+		if (brokered === undefined || this.#sessions.has(key)) {
+			return;
+		}
+		this.#brokeredSessions.delete(key);
+		if (!this.#closed) {
+			this.#rendezvousSend(brokered.rendezvous, {
+				kind: 'release',
+				id: brokered.id,
+			});
+		}
+	}
+
+	async #join(ticketBytes: Uint8Array, hint: string): Promise<PipeStream> {
+		if (this.#closed) {
+			throw new Error('rpc is closed');
+		}
+		const ticket = decodeTicket(ticketBytes);
+		const rendezvous = keyOf(ticket.rendezvous);
+		const key = joinKey(ticket.token, ticket.offerer);
+		if (this.#joins.has(key)) {
+			throw new Error('this pipe end is already connecting');
+		}
+		const joined = await new Promise<Joined>((resolve, reject) => {
+			this.#joins.set(key, { rendezvous, resolve, reject });
+			this.#rendezvousSend(rendezvous, {
+				kind: 'join',
+				token: ticket.token,
+				offerer: ticket.offerer,
+			});
+		});
+		if (joined.kind === 'local') {
+			return joined.stream;
+		}
+		const peerKey = keyOf(joined.peer);
+		if (joined.handle !== null) {
+			const { id, candidates } = joined.handle;
+			return await Pipe.received(
+				id,
+				hint,
+				candidates,
+				this.#pipeHost(peerKey, joined.peer),
+			).connect();
+		}
+		let offered: [Pipe, PipeAccept];
+		try {
+			offered = await this.__pipe(this.#decodeAddress(joined.peer), hint);
+		} catch (e) {
+			this.#rendezvousSend(rendezvous, {
+				kind: 'leave',
+				token: ticket.token,
+				offerer: ticket.offerer,
+			});
+			throw e;
+		}
+		const [pipe, accept] = offered;
+		const handle = Pipe.takeOffer(pipe);
+		const session = sessionKey(peerKey, handle.id, 'offerer');
+		this.#brokeredSessions.set(session, { rendezvous, id: handle.id });
+		this.#rendezvousSend(rendezvous, {
+			kind: 'offer',
+			token: ticket.token,
+			handle,
+		});
+		try {
+			return await accept.accept();
+		} finally {
+			this.#releaseBrokered(session);
+		}
+	}
+
 	#forgetPipe(id: ResourceId): boolean {
 		this.#offeredPipes.get(id)?.outcome.close();
 		this.#offeredPipes.delete(id);
@@ -800,6 +1035,24 @@ export class Rpc<A> {
 						? internal.pipeConnected(id, result.ok)
 						: internal.pipeFailed(id, result.error),
 				);
+			},
+			join: (ticket, hint) => this.#join(ticket, hint),
+			leave: (ticket) => {
+				if (this.#closed) {
+					return;
+				}
+				const { rendezvous, token, offerer } = decodeTicket(ticket);
+				this.#rendezvousSend(keyOf(rendezvous), {
+					kind: 'leave',
+					token,
+					offerer,
+				});
+			},
+			sent: (ticket, destination) => {
+				const { rendezvous, token, offerer } = decodeTicket(ticket);
+				if (keyOf(rendezvous) === this.#meKey) {
+					this.#broker.sent(token, offerer, keyOf(destination));
+				}
 			},
 		};
 	}
@@ -1076,6 +1329,18 @@ export class Rpc<A> {
 	}
 
 	#onUnreachable(to: Key): void {
+		this.#rendezvousAll(this.#broker.unreachable(to));
+		for (const [key, wait] of [...this.#joins]) {
+			if (wait.rendezvous === to) {
+				this.#joins.delete(key);
+				wait.reject(new Error("the pipe's rendezvous became unreachable"));
+			}
+		}
+		for (const [key, brokered] of [...this.#brokeredSessions]) {
+			if (brokered.rendezvous === to) {
+				this.#brokeredSessions.delete(key);
+			}
+		}
 		this.#inbandCarrier(to, false);
 		for (const [id, pending] of [...this.#responses]) {
 			if (pending.target === to) {
@@ -1273,6 +1538,9 @@ export class Rpc<A> {
 				);
 				return;
 			case 'datagram':
+				return;
+			case 'rendezvous':
+				this.#rendezvous(source, incoming.message);
 				return;
 		}
 	}

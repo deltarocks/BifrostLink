@@ -1,7 +1,9 @@
 use crate::generated::bifrostlink::internal::{
-	SERVICE_ID, add_forwarded, cancel_request, method, pipe_connected, pipe_failed,
-	remove_forwarded, resource_dropped, update_forwarded,
+	SERVICE_ID, add_forwarded, cancel_request, method, pipe_connected, pipe_failed, pipe_join,
+	pipe_join_failed, pipe_joined, pipe_leave, pipe_offer, pipe_release, remove_forwarded,
+	resource_dropped, update_forwarded,
 };
+use crate::pipe::rendezvous::{self, Message};
 use std::hash::Hash;
 
 use bytes::Bytes;
@@ -169,6 +171,74 @@ pub(crate) fn datagram<A: AddressT>(to: &A, channel: u64, payload: &[u8]) -> Out
 	)
 }
 
+pub(crate) fn rendezvous<A: AddressT>(to: &A, value: &Message<A>) -> OutgoingMessage<A> {
+	match value.clone() {
+		Message::Join { token, offerer } => message(
+			to,
+			method::PIPE_JOIN,
+			&pipe_join::Request {
+				token: token.to_vec(),
+				offerer,
+			},
+			pipe_join::request::serialize,
+		),
+		Message::Joined {
+			token,
+			offerer,
+			peer,
+			handle,
+		} => message(
+			to,
+			method::PIPE_JOINED,
+			&pipe_joined::Request {
+				token: token.to_vec(),
+				offerer,
+				peer: encode_address(&peer),
+				handle,
+			},
+			pipe_joined::request::serialize,
+		),
+		Message::JoinFailed {
+			token,
+			offerer,
+			error,
+		} => message(
+			to,
+			method::PIPE_JOIN_FAILED,
+			&pipe_join_failed::Request {
+				token: token.to_vec(),
+				offerer,
+				error,
+			},
+			pipe_join_failed::request::serialize,
+		),
+		Message::Offer { token, handle } => message(
+			to,
+			method::PIPE_OFFER,
+			&pipe_offer::Request {
+				token: token.to_vec(),
+				handle,
+			},
+			pipe_offer::request::serialize,
+		),
+		Message::Leave { token, offerer } => message(
+			to,
+			method::PIPE_LEAVE,
+			&pipe_leave::Request {
+				token: token.to_vec(),
+				offerer,
+			},
+			pipe_leave::request::serialize,
+		),
+		Message::Release { id } => message(
+			to,
+			method::PIPE_RELEASE,
+			&pipe_release::Request { id },
+			pipe_release::request::serialize,
+		),
+	}
+}
+
 pub(crate) fn is_route(method: u64) -> bool {
 	matches!(
 		method,
@@ -246,6 +316,7 @@ pub(crate) enum Incoming<A> {
 		channel: u64,
 		payload: Bytes,
 	},
+	Rendezvous(Message<A>),
 }
 
 fn rtt(value: u64) -> Rtt {
@@ -325,6 +396,48 @@ pub(crate) fn decode<A: AddressT>(method: u64, body: &Bytes) -> pds::Result<Inco
 				channel: r.channel,
 				payload: body.slice_ref(r.payload),
 			}
+		}
+		method::PIPE_JOIN => {
+			let r = decode_body(body, pipe_join::request::deserialize)?;
+			Incoming::Rendezvous(Message::Join {
+				token: rendezvous::token(&r.token)?,
+				offerer: r.offerer,
+			})
+		}
+		method::PIPE_JOINED => {
+			let r = decode_body(body, pipe_joined::request::deserialize)?;
+			Incoming::Rendezvous(Message::Joined {
+				token: rendezvous::token(&r.token)?,
+				offerer: r.offerer,
+				peer: decode_address(&r.peer)?,
+				handle: r.handle,
+			})
+		}
+		method::PIPE_JOIN_FAILED => {
+			let r = decode_body(body, pipe_join_failed::request::deserialize)?;
+			Incoming::Rendezvous(Message::JoinFailed {
+				token: rendezvous::token(&r.token)?,
+				offerer: r.offerer,
+				error: r.error,
+			})
+		}
+		method::PIPE_OFFER => {
+			let r = decode_body(body, pipe_offer::request::deserialize)?;
+			Incoming::Rendezvous(Message::Offer {
+				token: rendezvous::token(&r.token)?,
+				handle: r.handle,
+			})
+		}
+		method::PIPE_LEAVE => {
+			let r = decode_body(body, pipe_leave::request::deserialize)?;
+			Incoming::Rendezvous(Message::Leave {
+				token: rendezvous::token(&r.token)?,
+				offerer: r.offerer,
+			})
+		}
+		method::PIPE_RELEASE => {
+			let r = decode_body(body, pipe_release::request::deserialize)?;
+			Incoming::Rendezvous(Message::Release { id: r.id })
 		}
 		_ => return Err(pds::Error::InvalidValue),
 	})

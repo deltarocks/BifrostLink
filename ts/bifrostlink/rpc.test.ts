@@ -10,6 +10,7 @@ import * as internal from './internal.ts';
 import { CONTROL_HIGH } from './outbox.ts';
 import { ListenerDeadError, ResponseError, type Rpc } from './rpc.ts';
 import {
+	echo,
 	Giver,
 	link,
 	node,
@@ -522,4 +523,157 @@ Deno.test('withdrawn address index is reused after the ack', async () => {
 	unlink(b, c);
 	assertEquals(await within(pending), 6n);
 	closeAll(a, b, c, d);
+});
+
+async function settled(...rpcs: Rpc<number>[]) {
+	for (let i = 0; i < 80; i++) {
+		if (rpcs.every((rpc) => rpc.__rendezvousEmpty)) {
+			return;
+		}
+		await sleep(50);
+	}
+	throw new Error('rendezvous state left behind');
+}
+
+Deno.test('brokered pipe joins two other nodes', async () => {
+	const hub = node(1);
+	const a = node(2);
+	const b = node(3);
+	link(hub, a);
+	link(hub, b);
+	test.Piper.register_endpoints(new Piper(a), a);
+	test.Piper.register_endpoints(new Piper(b), b);
+	const [x, y] = hub.pipePair('brokered');
+	assertEquals(x.providers, ['rendezvous']);
+	const len = BigInt(1 << 20);
+	const [sent, drained] = await within(Promise.all([
+		piper(hub, 2).send({ io: x, len }),
+		piper(hub, 3).drain({ io: y }),
+	]));
+	assertEquals(sent, len);
+	assertEquals(drained, len);
+	await settled(hub, a, b);
+	closeAll(hub, a, b);
+});
+
+Deno.test('brokered pipe keeps one end with its creator', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	test.Piper.register_endpoints(new Piper(b), b);
+	for (const keepOfferer of [true, false]) {
+		const [x, y] = a.pipePair('kept');
+		const [kept, given] = keepOfferer ? [x, y] : [y, x];
+		const [echoing, stream] = await within(Promise.all([
+			piper(a, 2).echo({ io: given }),
+			kept.connect(),
+		]));
+		assertEquals(echoing, 1n);
+		const payload = new TextEncoder().encode('kept');
+		assertEquals(await roundTrip(stream, payload), payload);
+	}
+	await settled(a, b);
+	closeAll(a, b);
+});
+
+Deno.test('brokered pipe connects both ends locally', async () => {
+	const a = node(1);
+	const [x, y] = a.pipePair('local');
+	const [one, other] = await within(Promise.all([x.connect(), y.connect()]));
+	echo(other);
+	const payload = new TextEncoder().encode('local');
+	assertEquals(await roundTrip(one, payload), payload);
+	await settled(a);
+	closeAll(a);
+});
+
+Deno.test('brokered pipe end can be passed on', async () => {
+	const a = node(1);
+	const b = node(2);
+	const c = node(3);
+	link(a, b);
+	link(b, c);
+	const holder = new Piper(b);
+	test.Piper.register_endpoints(holder, b);
+	test.Piper.register_endpoints(new Piper(c), c);
+	const [x, y] = a.pipePair('passed');
+	assertEquals(await within(piper(a, 2).hold({ io: y })), 0n);
+	const held = holder.held.pop()!;
+	const [echoing, stream] = await within(Promise.all([
+		piper(b, 3).echo({ io: held }),
+		x.connect(),
+	]));
+	assertEquals(echoing, 1n);
+	const payload = new TextEncoder().encode('passed');
+	assertEquals(await roundTrip(stream, payload), payload);
+	await settled(a, b, c);
+	closeAll(a, b, c);
+});
+
+Deno.test('dropped brokered end fails the other', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	test.Piper.register_endpoints(new Piper(b), b);
+	const [x, y] = a.pipePair('dropped');
+	assertEquals(await within(piper(a, 2).ignore({ io: y })), 0n);
+	await assertRejects(() => within(x.connect()));
+
+	const [x2, y2] = a.pipePair('dropped');
+	const waiting = x2.connect();
+	waiting.catch(() => {});
+	await sleep(20);
+	assertEquals(await within(piper(a, 2).ignore({ io: y2 })), 0n);
+	await assertRejects(() => within(waiting), Error, 'dropped');
+
+	const [x3, y3] = a.pipePair('dropped');
+	y3.dispose();
+	await assertRejects(() => within(x3.connect()));
+	await settled(a, b);
+	closeAll(a, b);
+});
+
+Deno.test('unreachable holder fails the other brokered end', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	test.Piper.register_endpoints(new Piper(b), b);
+	const [x, y] = a.pipePair('lost');
+	assertEquals(await within(piper(a, 2).hold({ io: y })), 0n);
+	const waiting = x.connect();
+	waiting.catch(() => {});
+	await sleep(20);
+	unlink(a, b);
+	await assertRejects(() => within(waiting), Error, 'unreachable');
+	await settled(a);
+	closeAll(a, b);
+});
+
+Deno.test('unreachable rendezvous fails the join', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	const holder = new Piper(b);
+	test.Piper.register_endpoints(holder, b);
+	const [x, y] = a.pipePair('lost');
+	assertEquals(await within(piper(a, 2).hold({ io: y })), 0n);
+	const waiting = holder.held.pop()!.connect();
+	waiting.catch(() => {});
+	await sleep(20);
+	unlink(a, b);
+	await assertRejects(() => within(waiting), Error, 'unreachable');
+	x.dispose();
+	closeAll(a, b);
+});
+
+Deno.test('brokered pipe end is sent once', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	test.Piper.register_endpoints(new Piper(b), b);
+	const [x, y] = a.pipePair('once');
+	assertEquals(await within(piper(a, 2).ignore({ io: y })), 0n);
+	await assertRejects(() => piper(a, 2).ignore({ io: y }));
+	x.dispose();
+	closeAll(a, b);
 });

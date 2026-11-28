@@ -14,6 +14,7 @@ use crate::link::{CAPACITY, PEER};
 use crate::outbox::{Addressing, BulkPush, Lane, Outbox};
 use crate::packet::{self, OutgoingMessage, RequestId};
 use crate::pipe::driver::{self, INBAND, INBAND_RANK, Link, Role, SessionKey, Shared};
+use crate::pipe::rendezvous::{Broker, Message, Ticket, Token};
 use crate::pipe::session::{Frame, SessionConfig};
 use crate::pipe::{
 	Forget, Outcome, Pipe, PipeAccept, PipeCarrier, PipeHost, PipeProvider, PipeStream, SESSION,
@@ -106,6 +107,10 @@ pub(crate) struct RpcInner<C: Config> {
 	this: Weak<RwLock<RpcInner<C>>>,
 	sessions: HashMap<SessionKey<C::Address>, Arc<Shared>>,
 	pending_sessions: HashMap<ResourceId, PendingSession<C::Address>>,
+	broker: Broker<C::Address>,
+	joins: HashMap<(Token, bool), JoinWait<C::Address>>,
+	local_halves: HashMap<Token, Option<tokio::io::DuplexStream>>,
+	brokered_sessions: HashMap<SessionKey<C::Address>, C::Address>,
 	datagram_handlers: HashMap<u64, DatagramHandler<C>>,
 	pipe_carriers: Vec<(&'static str, u8, Arc<dyn PipeCarrier<C>>)>,
 	carrier_available: HashMap<(&'static str, C::Address), bool>,
@@ -119,6 +124,53 @@ struct PendingSession<Address> {
 	peer: Address,
 	hint: String,
 	accept: oneshot::Sender<PipeStream>,
+}
+
+const LOCAL_PIPE_BUFFER: usize = 64 << 10;
+
+enum Joined<Address> {
+	Local(PipeStream),
+	Peer {
+		peer: Address,
+		handle: Option<crate::generated::PipeHandle>,
+	},
+}
+
+struct JoinWait<Address> {
+	rendezvous: Address,
+	tx: oneshot::Sender<Result<Joined<Address>, String>>,
+}
+
+struct JoinGuard<Address: Clone> {
+	tx: Sender<RootEvent<Address>>,
+	ticket: Ticket<Address>,
+	armed: bool,
+}
+impl<Address: Clone> Drop for JoinGuard<Address> {
+	fn drop(&mut self) {
+		if !self.armed {
+			return;
+		}
+		let _ = self.tx.send(RootEvent::JoinDropped {
+			rendezvous: self.ticket.rendezvous.clone(),
+			token: self.ticket.token,
+			offerer: self.ticket.offerer,
+		});
+	}
+}
+
+struct SettleGuard<Address: Clone> {
+	tx: Sender<RootEvent<Address>>,
+	peer: Address,
+	id: ResourceId,
+}
+impl<Address: Clone> Drop for SettleGuard<Address> {
+	fn drop(&mut self) {
+		let _ = self.tx.send(RootEvent::PipeSettled {
+			peer: self.peer.clone(),
+			id: self.id,
+		});
+	}
 }
 
 struct OfferedPipe<Address> {
@@ -169,6 +221,123 @@ impl<C: Config> PipeHost for Host<C> {
 		if self.tx.send(message.into()).is_err() {
 			warn!("pipe {id:?} outcome lost: the rpc stopped");
 		}
+	}
+	fn join<'a>(
+		&'a self,
+		ticket: &'a [u8],
+		hint: &'a str,
+	) -> BoxFuture<'a, io::Result<PipeStream>> {
+		Box::pin(async move {
+			let stopped = || io::Error::other("the rpc stopped");
+			let ticket = Ticket::<C::Address>::decode(ticket)
+				.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+			let (tx, rx) = oneshot::channel();
+			{
+				let rpc = self.rpc.upgrade().ok_or_else(stopped)?;
+				let mut inner = rpc.write().expect("write");
+				let key = (ticket.token, ticket.offerer);
+				if inner.joins.contains_key(&key) {
+					return Err(io::Error::other("this pipe end is already connecting"));
+				}
+				inner.joins.insert(
+					key,
+					JoinWait {
+						rendezvous: ticket.rendezvous.clone(),
+						tx,
+					},
+				);
+				inner.rendezvous_send(
+					ticket.rendezvous.clone(),
+					Message::Join {
+						token: ticket.token,
+						offerer: ticket.offerer,
+					},
+				);
+			}
+			let mut guard = JoinGuard {
+				tx: self.tx.clone(),
+				ticket: ticket.clone(),
+				armed: true,
+			};
+			let joined = rx
+				.await
+				.map_err(|_| stopped())?
+				.map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e))?;
+			match joined {
+				Joined::Local(stream) => {
+					guard.armed = false;
+					Ok(stream)
+				}
+				Joined::Peer {
+					peer,
+					handle: Some(handle),
+				} => {
+					guard.armed = false;
+					let host = pipe_host::<C>(self.rpc.clone(), peer, self.tx.clone());
+					Pipe::received(handle, host).connect().await
+				}
+				Joined::Peer { peer, handle: None } => {
+					let rpc = Rpc {
+						inner: self.rpc.upgrade().ok_or_else(stopped)?,
+					};
+					let (pipe, accept) = rpc.remote(peer.clone()).pipe(hint).await?;
+					let handle = pipe.take_offer().expect("a fresh pipe is unsent");
+					let id = ResourceId(handle.id);
+					let _settle = SettleGuard {
+						tx: self.tx.clone(),
+						peer: peer.clone(),
+						id,
+					};
+					{
+						let mut inner = rpc.inner.write().expect("write");
+						inner.brokered_sessions.insert(
+							SessionKey {
+								peer,
+								id,
+								role: Role::Offerer,
+							},
+							ticket.rendezvous.clone(),
+						);
+						inner.rendezvous_send(
+							ticket.rendezvous.clone(),
+							Message::Offer {
+								token: ticket.token,
+								handle,
+							},
+						);
+					}
+					drop(rpc);
+					guard.armed = false;
+					accept.accept().await
+				}
+			}
+		})
+	}
+	fn leave(&self, ticket: &[u8]) {
+		let Ok(ticket) = Ticket::<C::Address>::decode(ticket) else {
+			return;
+		};
+		let _ = self.tx.send(RootEvent::Rendezvous {
+			to: ticket.rendezvous,
+			message: Message::Leave {
+				token: ticket.token,
+				offerer: ticket.offerer,
+			},
+		});
+	}
+	fn sent(&self, ticket: &[u8], destination: &[u8]) {
+		let (Ok(ticket), Ok(holder)) = (
+			Ticket::<C::Address>::decode(ticket),
+			crate::decode_address::<C::Address>(destination),
+		) else {
+			return;
+		};
+		let _ = self.tx.send(RootEvent::EndSent {
+			rendezvous: ticket.rendezvous,
+			token: ticket.token,
+			offerer: ticket.offerer,
+			holder,
+		});
 	}
 }
 
@@ -475,6 +644,7 @@ impl<C: Config> RpcInner<C> {
 		for event in events {
 			match event {
 				RouteEvent::Reachable(to) => {
+					self.broker.reachable(&to, Instant::now());
 					self.inband_carrier(&to, true);
 					self.tx
 						.send(RootEvent::NotifyConnectionWaiters(to))
@@ -612,7 +782,185 @@ impl<C: Config> RpcInner<C> {
 			);
 		}
 	}
+	fn rendezvous_send(&mut self, to: C::Address, message: Message<C::Address>) {
+		if to == self.me {
+			self.rendezvous(to, message);
+		} else {
+			let _ = self.tx.send(internal::rendezvous(&to, &message).into());
+		}
+	}
+	fn rendezvous_all(&mut self, out: Vec<(C::Address, Message<C::Address>)>) {
+		for (to, message) in out {
+			self.rendezvous_send(to, message);
+		}
+	}
+	fn rendezvous(&mut self, source: C::Address, message: Message<C::Address>) {
+		match message {
+			Message::Join { token, offerer } => {
+				let out = self.broker.join(source, token, offerer);
+				self.rendezvous_all(out);
+			}
+			Message::Offer { token, handle } => {
+				let out = self.broker.offer(&source, token, handle);
+				self.rendezvous_all(out);
+			}
+			Message::Leave { token, offerer } => {
+				let out = self.broker.leave(&source, token, offerer);
+				self.rendezvous_all(out);
+			}
+			Message::Release { id } => self.broker.release(&source, id),
+			Message::Joined {
+				token,
+				offerer,
+				peer,
+				handle,
+			} => {
+				let local = peer == self.me;
+				let waiting = self
+					.joins
+					.get(&(token, offerer))
+					.is_some_and(|wait| wait.rendezvous == source);
+				if !waiting {
+					debug!("pipe end joined by {source:?} is not waiting here");
+					if local {
+						if self.local_halves.remove(&token).is_none() {
+							self.local_halves.insert(token, None);
+						}
+					} else if let Some(handle) = handle {
+						let gone = internal::pipe_failed(
+							&peer,
+							ResourceId(handle.id),
+							"the other end of the pipe stopped connecting",
+						);
+						let _ = self.tx.send(gone.into());
+					}
+					return;
+				}
+				let wait = self.joins.remove(&(token, offerer)).expect("checked");
+				let joined = if local {
+					Joined::Local(PipeStream::new(match self.local_halves.remove(&token) {
+						Some(Some(half)) => half,
+						Some(None) => tokio::io::duplex(LOCAL_PIPE_BUFFER).0,
+						None => {
+							let (ours, theirs) = tokio::io::duplex(LOCAL_PIPE_BUFFER);
+							self.local_halves.insert(token, Some(theirs));
+							ours
+						}
+					}))
+				} else {
+					Joined::Peer { peer, handle }
+				};
+				if wait.tx.send(Ok(joined)).is_err() && local {
+					self.local_halves.remove(&token);
+				}
+			}
+			Message::JoinFailed {
+				token,
+				offerer,
+				error,
+			} => {
+				let waiting = self
+					.joins
+					.get(&(token, offerer))
+					.is_some_and(|wait| wait.rendezvous == source);
+				if waiting {
+					let wait = self.joins.remove(&(token, offerer)).expect("checked");
+					let _ = wait.tx.send(Err(error));
+				}
+			}
+		}
+	}
+	fn pipe_settled(&mut self, peer: C::Address, id: ResourceId) {
+		let key = SessionKey {
+			peer,
+			id,
+			role: Role::Offerer,
+		};
+		if self.sessions.contains_key(&key) {
+			return;
+		}
+		if let Some(rendezvous) = self.brokered_sessions.remove(&key) {
+			self.rendezvous_send(rendezvous, Message::Release { id: id.0 });
+		}
+	}
+	fn pipe_transit_granted(
+		&self,
+		sender: &C::Address,
+		receiver: &C::Address,
+		service: u32,
+		method: u64,
+		body: &Bytes,
+	) -> bool {
+		if service != internal::ID {
+			return false;
+		}
+		match internal::decode::<C::Address>(method, body) {
+			Ok(Incoming::PipeFrame {
+				id,
+				from_offerer: true,
+				..
+			}) => self.broker.allows(sender, receiver, id.0),
+			Ok(
+				Incoming::PipeFrame { id, .. }
+				| Incoming::PipeConnected { id, .. }
+				| Incoming::PipeFailed { id, .. },
+			) => self.broker.allows(receiver, sender, id.0),
+			_ => false,
+		}
+	}
+	fn refuse_pipe_frame(
+		&self,
+		sender: &C::Address,
+		receiver: &C::Address,
+		service: u32,
+		method: u64,
+		body: &Bytes,
+	) {
+		if service != internal::ID {
+			return;
+		}
+		let Ok(Incoming::PipeFrame {
+			id,
+			from_offerer,
+			frame,
+		}) = internal::decode::<C::Address>(method, body)
+		else {
+			return;
+		};
+		if matches!(frame, Frame::Reset { .. }) {
+			return;
+		}
+		let Some(outbox) = self.outbox_for(sender) else {
+			return;
+		};
+		let reset = Frame::Reset {
+			error: "the pipe is not brokered here anymore".to_owned(),
+		};
+		let reply = internal::pipe_frame(sender, id, !from_offerer, &reset).message;
+		let addressing = Addressing::Transit {
+			sender: receiver,
+			receiver: sender,
+		};
+		let _ = outbox.route(reply, addressing, Lane::Control);
+	}
 	fn on_unreachable(&mut self, to: C::Address) {
+		let out = self.broker.unreachable(&to, Instant::now());
+		self.rendezvous_all(out);
+		let orphaned: Vec<(Token, bool)> = self
+			.joins
+			.iter()
+			.filter(|(_, wait)| wait.rendezvous == to)
+			.map(|(key, _)| *key)
+			.collect();
+		for key in orphaned {
+			if let Some(wait) = self.joins.remove(&key) {
+				let _ = wait
+					.tx
+					.send(Err("the pipe's rendezvous became unreachable".to_owned()));
+			}
+		}
+		self.brokered_sessions
+			.retain(|_, rendezvous| *rendezvous != to);
 		self.inband_carrier(&to, false);
 		self.responses.retain(|_, pending| pending.target != to);
 		self.offered_pipes.retain(|_, pipe| {
@@ -685,6 +1033,10 @@ impl<C: Config> RpcInner<C> {
 				return;
 			}
 			Incoming::Datagram { .. } => return,
+			Incoming::Rendezvous(message) => {
+				self.rendezvous(source, message);
+				return;
+			}
 			Incoming::PipeFailed { id, error } => {
 				self.received_pipe_outcome(source, id, Outcome::Failed(error));
 			}
@@ -784,11 +1136,25 @@ impl<C: Config> RpcInner<C> {
 		self.sessions.values().map(|s| s.retransmitted()).sum()
 	}
 	#[cfg(test)]
+	pub(crate) fn revoke_pipe_grants(&mut self) {
+		self.broker.revoke();
+	}
+	#[cfg(test)]
+	pub(crate) fn rendezvous_empty(&self) -> bool {
+		self.broker.is_empty()
+			&& self.joins.is_empty()
+			&& self.local_halves.is_empty()
+			&& self.brokered_sessions.is_empty()
+	}
+	#[cfg(test)]
 	pub(crate) fn sessions_empty(&self) -> bool {
 		self.sessions.is_empty() && self.pending_sessions.is_empty()
 	}
 	pub(crate) fn remove_session(&mut self, key: &SessionKey<C::Address>) {
 		self.sessions.remove(key);
+		if let Some(rendezvous) = self.brokered_sessions.remove(key) {
+			self.rendezvous_send(rendezvous, Message::Release { id: key.id.0 });
+		}
 	}
 	fn start_session(
 		&mut self,
@@ -1042,8 +1408,22 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 					service: request.service,
 					method: request.method,
 				};
-				if !C::forward(&me, &packet_source, &sender, &receiver, transit) {
+				if !C::forward(&me, &packet_source, &sender, &receiver, transit)
+					&& !inner.pipe_transit_granted(
+						&sender,
+						&receiver,
+						request.service,
+						request.method,
+						&message.slice_ref(request.body),
+					) {
 					warn!("refused to forward a message from {sender:?} to {receiver:?}");
+					inner.refuse_pipe_frame(
+						&sender,
+						&receiver,
+						request.service,
+						request.method,
+						&message.slice_ref(request.body),
+					);
 					if let Some(rid) = rid {
 						inner.respond_with_error(rid, sender, "could not forward message: refused");
 					};
@@ -1514,6 +1894,32 @@ impl<C: Config> Rpc<C> {
 						inner.offered_pipes.remove(&id);
 						inner.pending_sessions.remove(&id);
 					}
+					RootEvent::Rendezvous { to, message } => {
+						inner.write().expect("write").rendezvous_send(to, message);
+					}
+					RootEvent::EndSent {
+						rendezvous,
+						token,
+						offerer,
+						holder,
+					} => {
+						let mut inner = inner.write().expect("write");
+						if rendezvous == inner.me {
+							inner.broker.sent(token, offerer, holder);
+						}
+					}
+					RootEvent::JoinDropped {
+						rendezvous,
+						token,
+						offerer,
+					} => {
+						let mut inner = inner.write().expect("write");
+						inner.joins.remove(&(token, offerer));
+						inner.rendezvous_send(rendezvous, Message::Leave { token, offerer });
+					}
+					RootEvent::PipeSettled { peer, id } => {
+						inner.write().expect("write").pipe_settled(peer, id);
+					}
 				}
 			}
 			warn!("rpc worker finished")
@@ -1540,6 +1946,10 @@ impl<C: Config> Rpc<C> {
 			this: Weak::new(),
 			sessions: Default::default(),
 			pending_sessions: Default::default(),
+			broker: Broker::new(),
+			joins: Default::default(),
+			local_halves: Default::default(),
+			brokered_sessions: Default::default(),
 			datagram_handlers: Default::default(),
 			pipe_carriers: Vec::new(),
 			carrier_available: Default::default(),
@@ -1736,6 +2146,26 @@ impl<C: Config> Rpc<C> {
 				Err(_) => return Err(WaitError),
 			}
 		}
+	}
+
+	pub fn pipe_pair(&self, hint: &str) -> (Pipe, Pipe) {
+		let mut token = Token::default();
+		getrandom::fill(&mut token).expect("the system provides randomness");
+		let (me, tx, this) = {
+			let mut inner = self.inner.write().expect("write");
+			inner.broker.create(token);
+			(inner.me.clone(), inner.tx.clone(), inner.this.clone())
+		};
+		let host = pipe_host::<C>(this, me.clone(), tx);
+		let end = |offerer| {
+			let ticket = Ticket {
+				rendezvous: me.clone(),
+				token,
+				offerer,
+			};
+			Pipe::end(ticket.encode(), hint, host.clone())
+		};
+		(end(true), end(false))
 	}
 
 	pub fn remote(&self, address: C::Address) -> Remote<C> {

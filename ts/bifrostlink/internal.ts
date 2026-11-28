@@ -5,6 +5,12 @@ import * as datagram from './generated/bifrostlink/Internal/datagram/Request.ts'
 import * as pipe_connected from './generated/bifrostlink/Internal/pipe_connected/Request.ts';
 import * as pipe_failed from './generated/bifrostlink/Internal/pipe_failed/Request.ts';
 import * as pipe_frame from './generated/bifrostlink/Internal/pipe_frame/Request.ts';
+import * as pipe_join from './generated/bifrostlink/Internal/pipe_join/Request.ts';
+import * as pipe_join_failed from './generated/bifrostlink/Internal/pipe_join_failed/Request.ts';
+import * as pipe_joined from './generated/bifrostlink/Internal/pipe_joined/Request.ts';
+import * as pipe_leave from './generated/bifrostlink/Internal/pipe_leave/Request.ts';
+import * as pipe_offer from './generated/bifrostlink/Internal/pipe_offer/Request.ts';
+import * as pipe_release from './generated/bifrostlink/Internal/pipe_release/Request.ts';
 import * as remove_forwarded from './generated/bifrostlink/Internal/remove_forwarded/Request.ts';
 import * as resource_dropped from './generated/bifrostlink/Internal/resource_dropped/Request.ts';
 import {
@@ -17,6 +23,7 @@ import * as Header from './generated/Header.ts';
 import type { Key } from './key.ts';
 import { CONTROL, type Flow, type Lane } from './outbox.ts';
 import * as frames from './pipe/frame.ts';
+import { checkToken, type Message } from './pipe/rendezvous.ts';
 import type { Frame } from './pipe/session.ts';
 import type { ResourceId } from './resource.ts';
 
@@ -187,6 +194,45 @@ export function datagramMessage(
 	);
 }
 
+export function rendezvous(value: Message): Uint8Array {
+	switch (value.kind) {
+		case 'join':
+			return message(method.pipe_join, {
+				token: value.token,
+				offerer: value.offerer,
+			}, pipe_join.serialize);
+		case 'joined':
+			return message(method.pipe_joined, {
+				token: value.token,
+				offerer: value.offerer,
+				peer: value.peer,
+				handle: value.handle,
+			}, pipe_joined.serialize);
+		case 'join_failed':
+			return message(method.pipe_join_failed, {
+				token: value.token,
+				offerer: value.offerer,
+				error: value.error,
+			}, pipe_join_failed.serialize);
+		case 'offer':
+			return message(method.pipe_offer, {
+				token: value.token,
+				handle: value.handle,
+			}, pipe_offer.serialize);
+		case 'leave':
+			return message(method.pipe_leave, {
+				token: value.token,
+				offerer: value.offerer,
+			}, pipe_leave.serialize);
+		case 'release':
+			return message(
+				method.pipe_release,
+				{ id: value.id },
+				pipe_release.serialize,
+			);
+	}
+}
+
 export function isDatagram(service: number, m: bigint): boolean {
 	return service === ID && m === method.datagram;
 }
@@ -244,7 +290,8 @@ export type Incoming =
 	| { kind: 'pipe_connected'; id: ResourceId; provider: string }
 	| { kind: 'pipe_failed'; id: ResourceId; error: string }
 	| { kind: 'pipe_frame'; id: ResourceId; fromOfferer: boolean; frame: Frame }
-	| { kind: 'datagram'; channel: bigint; payload: Uint8Array };
+	| { kind: 'datagram'; channel: bigint; payload: Uint8Array }
+	| { kind: 'rendezvous'; message: Message };
 
 const U32_MAX = 0xffffffff;
 
@@ -309,6 +356,72 @@ export function decode(m: bigint, body: Uint8Array): Incoming {
 			const r = decodeBody(body, datagram.deserialize);
 			return { kind: 'datagram', channel: r.channel, payload: r.payload };
 		}
+		case method.pipe_join: {
+			const r = decodeBody(body, pipe_join.deserialize);
+			return {
+				kind: 'rendezvous',
+				message: {
+					kind: 'join',
+					token: checkToken(r.token),
+					offerer: r.offerer,
+				},
+			};
+		}
+		case method.pipe_joined: {
+			const r = decodeBody(body, pipe_joined.deserialize);
+			return {
+				kind: 'rendezvous',
+				message: {
+					kind: 'joined',
+					token: checkToken(r.token),
+					offerer: r.offerer,
+					peer: r.peer,
+					handle: r.handle,
+				},
+			};
+		}
+		case method.pipe_join_failed: {
+			const r = decodeBody(body, pipe_join_failed.deserialize);
+			return {
+				kind: 'rendezvous',
+				message: {
+					kind: 'join_failed',
+					token: checkToken(r.token),
+					offerer: r.offerer,
+					error: r.error,
+				},
+			};
+		}
+		case method.pipe_offer: {
+			const r = decodeBody(body, pipe_offer.deserialize);
+			return {
+				kind: 'rendezvous',
+				message: {
+					kind: 'offer',
+					token: checkToken(r.token),
+					handle: r.handle,
+				},
+			};
+		}
+		case method.pipe_leave: {
+			const r = decodeBody(body, pipe_leave.deserialize);
+			return {
+				kind: 'rendezvous',
+				message: {
+					kind: 'leave',
+					token: checkToken(r.token),
+					offerer: r.offerer,
+				},
+			};
+		}
+		case method.pipe_release:
+			return {
+				kind: 'rendezvous',
+				message: {
+					kind: 'release',
+					id: decodeBody(body, pipe_release.deserialize).id,
+				},
+			};
 		default:
 			throw new PdsError('InvalidValue', `unknown internal method ${m}`);
 	}

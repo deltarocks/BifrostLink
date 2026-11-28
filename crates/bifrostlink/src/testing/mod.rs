@@ -72,6 +72,7 @@ impl AddressT for u32 {
 
 pub const UNROUTED: u32 = 9001;
 pub const SEALED: u32 = 9002;
+pub const ISOLATED: std::ops::RangeInclusive<u32> = 9100..=9199;
 
 pub struct TestConfig;
 impl Config for TestConfig {
@@ -85,10 +86,13 @@ impl Config for TestConfig {
 	fn forward(
 		_me: &u32,
 		_arrived_from: &u32,
-		_sender: &u32,
+		sender: &u32,
 		receiver: &u32,
 		transit: Transit,
 	) -> bool {
+		if ISOLATED.contains(sender) || ISOLATED.contains(receiver) {
+			return false;
+		}
 		*receiver != SEALED
 			|| matches!(transit, Transit::Request { service, .. } if service == crate::INTERNAL_SERVICE_ID)
 	}

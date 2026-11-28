@@ -12,6 +12,7 @@ import {
 } from '../resource.ts';
 import type { AsyncQueue } from '../stream.ts';
 import type { PipeHost, PipeStream } from './host.ts';
+import { RENDEZVOUS } from './rendezvous.ts';
 
 export type { PipeStream } from './host.ts';
 
@@ -48,6 +49,13 @@ type State =
 	| {
 		kind: 'received';
 		id: ResourceId;
+		hint: string;
+		candidates: Candidate[];
+		host: PipeHost;
+		armed: boolean;
+	}
+	| {
+		kind: 'end';
 		hint: string;
 		candidates: Candidate[];
 		host: PipeHost;
@@ -89,6 +97,9 @@ export class Pipe {
 			const { id, host } = state;
 			this.#held.finalize = () =>
 				host.report(id, { error: 'dropped without connecting' });
+		} else if (state.kind === 'end' && state.armed) {
+			const { host, candidates } = state;
+			this.#held.finalize = () => host.leave(candidates[0].ticket);
 		} else {
 			this.#held.finalize = null;
 		}
@@ -134,8 +145,28 @@ export class Pipe {
 		});
 	}
 
+	static end(ticket: Uint8Array, hint: string, host: PipeHost): Pipe {
+		return new Pipe({
+			kind: 'end',
+			hint,
+			candidates: [{ provider: RENDEZVOUS, ticket }],
+			host,
+			armed: true,
+		});
+	}
+
+	static takeOffer(pipe: Pipe): PipeHandle.Ty {
+		const state = pipe.#state;
+		if (state.kind !== 'offered' || state.forget === null) {
+			throw new Error('only an unsent offered pipe can be taken');
+		}
+		state.forget = null;
+		pipe.#rearm();
+		return Pipe.handle(pipe);
+	}
+
 	get id(): ResourceId {
-		return this.#state.id;
+		return this.#state.kind === 'end' ? 0n : this.#state.id;
 	}
 
 	get hint(): string {
@@ -148,14 +179,19 @@ export class Pipe {
 
 	async connect(): Promise<PipeStream> {
 		const state = this.#state;
-		if (state.kind !== 'received') {
-			throw new Error('only a pipe received from a peer can be connected');
+		if (state.kind === 'offered') {
+			throw new Error(
+				'only a pipe end or a pipe received from a peer can be connected',
+			);
 		}
 		if (!state.armed) {
-			throw new Error('pipe is already connected or dropped');
+			throw new Error('pipe is already connected, sent or dropped');
 		}
 		state.armed = false;
 		this.#rearm();
+		if (state.kind === 'end') {
+			return await state.host.join(state.candidates[0].ticket, state.hint);
+		}
 		const errors: string[] = [];
 		for (const { provider, ticket } of state.candidates) {
 			const connecting = state.host.connect(
@@ -201,7 +237,7 @@ export class Pipe {
 
 	static serialize(pipe: Pipe, output: Output): void {
 		const state = pipe.#state;
-		if (state.kind !== 'offered') {
+		if (state.kind === 'received') {
 			throw new PdsError('InvalidValue', 'a received pipe can not be sent on');
 		}
 		const destination = encodeDestination();
@@ -210,6 +246,19 @@ export class Pipe {
 				'InvalidValue',
 				'a pipe can only be serialized inside a bifrostlink message',
 			);
+		}
+		if (state.kind === 'end') {
+			if (!state.armed) {
+				throw new PdsError(
+					'InvalidValue',
+					'pipe end already sent or connected',
+				);
+			}
+			state.armed = false;
+			pipe.#rearm();
+			state.host.sent(state.candidates[0].ticket, destination);
+			PipeHandle.serialize(handle(pipe), output);
+			return;
 		}
 		if (!sameBytes(destination, state.to)) {
 			throw new PdsError(
@@ -228,7 +277,7 @@ export class Pipe {
 	static handle(pipe: Pipe): PipeHandle.Ty {
 		const state = pipe.#state;
 		return {
-			id: state.id,
+			id: pipe.id,
 			hint: state.hint,
 			candidates: state.candidates.map((c) => ({
 				provider: c.provider,
@@ -258,6 +307,10 @@ export function deserialize(input: Input): Pipe {
 			'InvalidValue',
 			'a pipe can only be deserialized inside a bifrostlink message',
 		);
+	}
+	const [only] = decoded.candidates;
+	if (decoded.candidates.length === 1 && only.provider === RENDEZVOUS) {
+		return Pipe.end(only.ticket, decoded.hint, host);
 	}
 	return Pipe.received(decoded.id, decoded.hint, decoded.candidates, host);
 }

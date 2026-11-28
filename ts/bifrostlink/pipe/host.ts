@@ -13,6 +13,9 @@ export interface PipeHost {
 		hint: string,
 	): Promise<PipeStream> | null;
 	report(id: ResourceId, result: PipeReport): void;
+	join(ticket: Uint8Array, hint: string): Promise<PipeStream>;
+	leave(ticket: Uint8Array): void;
+	sent(ticket: Uint8Array, destination: Uint8Array): void;
 }
 
 export const SESSION = 'session';

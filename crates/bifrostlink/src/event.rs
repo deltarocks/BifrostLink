@@ -4,6 +4,7 @@ use crate::{
 	connection::{ConnectionEnding, ConnectionMessage},
 	outbox::Outbox,
 	packet::OutgoingMessage,
+	pipe::rendezvous::{Message, Token},
 	resource::ResourceId,
 };
 
@@ -21,6 +22,26 @@ pub enum RootEvent<Address> {
 	},
 
 	PipeForget(ResourceId),
+
+	Rendezvous {
+		to: Address,
+		message: Message<Address>,
+	},
+	EndSent {
+		rendezvous: Address,
+		token: Token,
+		offerer: bool,
+		holder: Address,
+	},
+	JoinDropped {
+		rendezvous: Address,
+		token: Token,
+		offerer: bool,
+	},
+	PipeSettled {
+		peer: Address,
+		id: ResourceId,
+	},
 }
 macro_rules! fr {
     ($($ident:ident),+) => {$(
