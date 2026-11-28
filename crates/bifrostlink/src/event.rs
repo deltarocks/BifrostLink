@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use crate::{
 	connection::{ConnectionEnding, ConnectionMessage},
+	outbox::Outbox,
 	packet::OutgoingMessage,
 	resource::ResourceId,
 };
@@ -11,6 +14,11 @@ pub enum RootEvent<Address> {
 	OutgoingMessage(OutgoingMessage<Address>),
 
 	NotifyConnectionWaiters(Address),
+
+	IndexDrained {
+		outbox: Arc<Outbox<Address>>,
+		index: u16,
+	},
 
 	PipeForget(ResourceId),
 }

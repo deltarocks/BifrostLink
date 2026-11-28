@@ -1,3 +1,7 @@
+import type { Key } from './key.ts';
+import { CAPACITY, LinkTable, PEER } from './link.ts';
+import * as packet from './packet.ts';
+
 export type Flow = string;
 export type Lane = { kind: 'control' } | { kind: 'bulk'; flow: Flow };
 
@@ -6,12 +10,27 @@ export const FLOW_HIGH = 64 << 10;
 export const BULK_HIGH = 1 << 20;
 export const CONTROL_HIGH = 4 << 20;
 
-export type BulkPush = 'pushed' | 'full' | 'closed';
+export type BulkPush = 'pushed' | 'full' | 'closed' | 'unroutable';
 
-type FlowQueue = { flow: Flow; queue: Uint8Array[]; bytes: number };
+export type Addressing =
+	| { kind: 'link' }
+	| { kind: 'local'; to: Key }
+	| { kind: 'transit'; sender: Key; receiver: Key };
+
+export const LINK: Addressing = { kind: 'link' };
+
+export type Withdrawn = { index: number; flushed: Promise<boolean> };
+
+type Queued = { sequence: number; message: Uint8Array };
+type FlowQueue = { flow: Flow; queue: Queued[]; bytes: number };
+type Barrier = { at: number; pass: (passed: boolean) => void };
 
 export class Outbox {
-	#control: Uint8Array[] = [];
+	#peer: Key;
+	#table: LinkTable<Key>;
+	#pushed = 0;
+	#barriers: Barrier[] = [];
+	#control: Queued[] = [];
 	#controlBytes = 0;
 	#overflowed = false;
 	onOverflow: (() => void) | null = null;
@@ -20,6 +39,11 @@ export class Outbox {
 	#closed = false;
 	#ready: (() => void) | null = null;
 	#budget = new Set<() => void>();
+
+	constructor(peer: Key = '', capacity: number = CAPACITY) {
+		this.#peer = peer;
+		this.#table = new LinkTable(capacity);
+	}
 
 	#flowBytes(flow: Flow): number {
 		return this.#flows.find((f) => f.flow === flow)?.bytes ?? 0;
@@ -33,7 +57,102 @@ export class Outbox {
 			this.#flows.push(queue);
 		}
 		queue.bytes += message.length;
-		queue.queue.push(message);
+		queue.queue.push({ sequence: this.#pushed++, message });
+	}
+
+	#oldest(): number {
+		let oldest = this.#control[0]?.sequence ?? Infinity;
+		for (const flow of this.#flows) {
+			oldest = Math.min(oldest, flow.queue[0].sequence);
+		}
+		return oldest;
+	}
+
+	#barrier(): Promise<boolean> {
+		const at = this.#pushed;
+		if (this.#closed) {
+			return Promise.resolve(false);
+		}
+		if (this.#oldest() >= at) {
+			return Promise.resolve(true);
+		}
+		return new Promise((pass) => this.#barriers.push({ at, pass }));
+	}
+
+	#passBarriers(): void {
+		if (this.#barriers.length === 0) {
+			return;
+		}
+		const oldest = this.#oldest();
+		const waiting: Barrier[] = [];
+		for (const barrier of this.#barriers) {
+			if (barrier.at <= oldest) {
+				barrier.pass(true);
+			} else {
+				waiting.push(barrier);
+			}
+		}
+		this.#barriers = waiting;
+	}
+
+	#via(to: Key): number | undefined {
+		return to === this.#peer ? PEER : this.#table.via(to);
+	}
+
+	#stamp(message: Uint8Array, addressing: Addressing): boolean {
+		if (addressing.kind === 'link') {
+			return true;
+		}
+		const sender = addressing.kind === 'local'
+			? PEER
+			: this.#table.assigned(addressing.sender);
+		const receiver = this.#via(
+			addressing.kind === 'local' ? addressing.to : addressing.receiver,
+		);
+		if (sender === undefined || receiver === undefined) {
+			return false;
+		}
+		const slots = packet.slots(message);
+		if (slots === null) {
+			return false;
+		}
+		packet.stamp(message, slots, sender, receiver);
+		return true;
+	}
+
+	assign(to: Key): number | undefined {
+		return this.#table.assign(to);
+	}
+
+	assigned(to: Key): number | undefined {
+		return this.#table.assigned(to);
+	}
+
+	withdraw(to: Key): Withdrawn | undefined {
+		const index = this.#table.withdraw(to);
+		return index === undefined
+			? undefined
+			: { index, flushed: this.#barrier() };
+	}
+
+	release(index: number): [Key, number] | undefined {
+		return this.#table.release(index);
+	}
+
+	addressed(index: number): Key | undefined {
+		return this.#table.addressed(index);
+	}
+
+	learn(index: number, to: Key): boolean {
+		return this.#table.learn(index, to);
+	}
+
+	learned(index: number): Key | undefined {
+		return this.#table.learned(index);
+	}
+
+	forget(index: number): { to: Key | undefined; flushed: Promise<boolean> } {
+		return { to: this.#table.forget(index), flushed: this.#barrier() };
 	}
 
 	#notifyReady() {
@@ -51,7 +170,11 @@ export class Outbox {
 	}
 
 	push(message: Uint8Array, lane: Lane): boolean {
-		if (this.#closed) {
+		return this.route(message, LINK, lane);
+	}
+
+	route(message: Uint8Array, addressing: Addressing, lane: Lane): boolean {
+		if (this.#closed || !this.#stamp(message, addressing)) {
 			return false;
 		}
 		if (lane.kind === 'control') {
@@ -65,7 +188,7 @@ export class Outbox {
 				return false;
 			}
 			this.#controlBytes += message.length;
-			this.#control.push(message);
+			this.#control.push({ sequence: this.#pushed++, message });
 		} else {
 			this.#pushBulk(lane.flow, message);
 		}
@@ -74,11 +197,22 @@ export class Outbox {
 	}
 
 	tryPushBulk(flow: Flow, message: Uint8Array): BulkPush {
+		return this.tryRouteBulk(flow, message, LINK);
+	}
+
+	tryRouteBulk(
+		flow: Flow,
+		message: Uint8Array,
+		addressing: Addressing,
+	): BulkPush {
 		if (this.#closed) {
 			return 'closed';
 		}
 		if (!this.bulkWritable(flow)) {
 			return 'full';
+		}
+		if (!this.#stamp(message, addressing)) {
+			return 'unroutable';
 		}
 		this.#pushBulk(flow, message);
 		this.#notifyReady();
@@ -117,19 +251,25 @@ export class Outbox {
 		this.#controlBytes = 0;
 		this.#flows = [];
 		this.#bulkBytes = 0;
+		const barriers = this.#barriers;
+		this.#barriers = [];
+		for (const barrier of barriers) {
+			barrier.pass(false);
+		}
 		this.#notifyReady();
 		this.#notifyBudget();
 	}
 
 	#pop(): Uint8Array | null | undefined {
-		const control = this.#control.shift();
+		const control = this.#control.shift()?.message;
 		if (control !== undefined) {
 			this.#controlBytes -= control.length;
+			this.#passBarriers();
 			return control;
 		}
 		const flow = this.#flows.shift();
 		if (flow !== undefined) {
-			const message = flow.queue.shift()!;
+			const message = flow.queue.shift()!.message;
 			const wasFull = flow.bytes >= FLOW_HIGH || this.#bulkBytes >= BULK_HIGH;
 			flow.bytes -= message.length;
 			this.#bulkBytes -= message.length;
@@ -138,6 +278,7 @@ export class Outbox {
 			if (flow.queue.length > 0) {
 				this.#flows.push(flow);
 			}
+			this.#passBarriers();
 			if (freed) {
 				this.#notifyBudget();
 			}

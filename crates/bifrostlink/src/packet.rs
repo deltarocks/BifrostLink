@@ -1,7 +1,8 @@
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 use crate::generated::view::{Header, Header0, Header1, header};
-use crate::{AddressT, decode_body, encode_address, pds};
+use crate::link::PEER;
+use crate::{AddressT, decode_body, pds};
 
 #[derive(Debug)]
 pub struct OutgoingMessage<Address> {
@@ -78,6 +79,8 @@ pub struct OutgoingMessage<Address> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RequestId(pub u64);
 
+const UNSTAMPED: [u8; 2] = PEER.to_be_bytes();
+
 fn envelope(value: &Header<'_>) -> Bytes {
 	let mut output = pds::Output::new();
 	header::serialize(value, &mut output).expect("envelope should be encodable");
@@ -85,19 +88,17 @@ fn envelope(value: &Header<'_>) -> Bytes {
 }
 
 pub(crate) fn request<A: AddressT>(
-	sender: &A,
 	receiver: &A,
 	service: u32,
 	method: u64,
 	rid: Option<&RequestId>,
 	body: &[u8],
 ) -> OutgoingMessage<A> {
-	let (sender_bytes, receiver_bytes) = (encode_address(sender), encode_address(receiver));
 	OutgoingMessage {
 		to: receiver.clone(),
 		message: envelope(&Header::Request(Header0 {
-			sender: &sender_bytes,
-			receiver: &receiver_bytes,
+			sender: &UNSTAMPED,
+			receiver: &UNSTAMPED,
 			service,
 			method,
 			rid: rid.map(|r| r.0),
@@ -108,18 +109,16 @@ pub(crate) fn request<A: AddressT>(
 
 pub(crate) fn response<A: AddressT>(
 	rid: &RequestId,
-	from: &A,
 	to: &A,
 	error: Option<&str>,
 	body: &[u8],
 ) -> OutgoingMessage<A> {
-	let (from_bytes, to_bytes) = (encode_address(from), encode_address(to));
 	OutgoingMessage {
 		to: to.clone(),
 		message: envelope(&Header::Response(Header1 {
 			rid: rid.0,
-			from: &from_bytes,
-			to: &to_bytes,
+			from: &UNSTAMPED,
+			to: &UNSTAMPED,
 			error,
 			body,
 		})),
@@ -128,4 +127,39 @@ pub(crate) fn response<A: AddressT>(
 
 pub(crate) fn decode(message: &[u8]) -> pds::Result<Header<'_>> {
 	decode_body(message, |input| header::deserialize(input))
+}
+
+pub(crate) fn indexes(header: &Header<'_>) -> (u16, u16) {
+	let (sender, receiver) = match header {
+		Header::Request(request) => (request.sender, request.receiver),
+		Header::Response(response) => (response.from, response.to),
+	};
+	(u16::from_be_bytes(*sender), u16::from_be_bytes(*receiver))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Slots {
+	sender: usize,
+	receiver: usize,
+}
+
+pub(crate) fn slots(message: &[u8]) -> pds::Result<Slots> {
+	let (sender, receiver) = match decode(message)? {
+		Header::Request(request) => (request.sender, request.receiver),
+		Header::Response(response) => (response.from, response.to),
+	};
+	let base = message.as_ptr() as usize;
+	Ok(Slots {
+		sender: sender.as_ptr() as usize - base,
+		receiver: receiver.as_ptr() as usize - base,
+	})
+}
+
+pub(crate) fn stamp(message: Bytes, slots: Slots, sender: u16, receiver: u16) -> Bytes {
+	let mut message = message
+		.try_into_mut()
+		.unwrap_or_else(|shared| BytesMut::from(&shared[..]));
+	message[slots.sender..slots.sender + 2].copy_from_slice(&sender.to_be_bytes());
+	message[slots.receiver..slots.receiver + 2].copy_from_slice(&receiver.to_be_bytes());
+	message.freeze()
 }

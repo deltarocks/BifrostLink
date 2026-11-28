@@ -14,7 +14,7 @@ import {
 } from './generated/bifrostlink/Internal/service.ts';
 import * as update_forwarded from './generated/bifrostlink/Internal/update_forwarded/Request.ts';
 import * as Header from './generated/Header.ts';
-import { keyOf } from './key.ts';
+import type { Key } from './key.ts';
 import { CONTROL, type Flow, type Lane } from './outbox.ts';
 import * as frames from './pipe/frame.ts';
 import type { Frame } from './pipe/session.ts';
@@ -41,9 +41,9 @@ function encode<T>(value: T, serialize: (v: T, o: Output) => void): Uint8Array {
 	return output.into_inner();
 }
 
+const UNSTAMPED = { index: 0, at: 0 };
+
 export function request(
-	sender: Uint8Array,
-	receiver: Uint8Array,
 	service: number,
 	method: bigint,
 	rid: number | null,
@@ -52,8 +52,8 @@ export function request(
 	return encode<Header.Ty>({
 		kind: 'request',
 		value: {
-			sender,
-			receiver,
+			sender: UNSTAMPED,
+			receiver: UNSTAMPED,
 			service,
 			method,
 			rid: rid === null ? null : BigInt(rid),
@@ -64,35 +64,37 @@ export function request(
 
 export function response(
 	rid: number,
-	from: Uint8Array,
-	to: Uint8Array,
 	error: string | null,
 	body: Uint8Array,
 ): Uint8Array {
 	return encode<Header.Ty>({
 		kind: 'response',
-		value: { rid: BigInt(rid), from, to, error, body },
+		value: {
+			rid: BigInt(rid),
+			from: UNSTAMPED,
+			to: UNSTAMPED,
+			error,
+			body,
+		},
 	}, Header.serialize);
 }
 
 function message<T>(
-	me: Uint8Array,
-	to: Uint8Array,
 	m: bigint,
 	value: T,
 	serialize: (v: T, o: Output) => void,
 ): Uint8Array {
-	return request(me, to, ID, m, null, encode(value, serialize));
+	return request(ID, m, null, encode(value, serialize));
 }
 
 export function addForwarded(
-	me: Uint8Array,
-	neighbor: Uint8Array,
+	index: number,
 	to: Uint8Array,
 	rtt: number,
 	path: Uint8Array[],
 ): Uint8Array {
-	return message(me, neighbor, method.add_forwarded, {
+	return message(method.add_forwarded, {
+		index,
 		to,
 		rtt: BigInt(rtt),
 		path,
@@ -100,41 +102,30 @@ export function addForwarded(
 }
 
 export function updateForwarded(
-	me: Uint8Array,
-	neighbor: Uint8Array,
-	to: Uint8Array,
+	index: number,
 	rtt: number,
 	path: Uint8Array[],
 ): Uint8Array {
-	return message(me, neighbor, method.update_forwarded, {
-		to,
+	return message(method.update_forwarded, {
+		index,
 		rtt: BigInt(rtt),
 		path,
 	}, update_forwarded.serialize);
 }
 
-export function removeForwarded(
-	me: Uint8Array,
-	neighbor: Uint8Array,
-	to: Uint8Array,
-): Uint8Array {
-	return message(
-		me,
-		neighbor,
+export function removeForwarded(index: number, rid: number): Uint8Array {
+	return request(
+		ID,
 		method.remove_forwarded,
-		{ to },
-		remove_forwarded.serialize,
+		rid,
+		encode({ index }, remove_forwarded.serialize),
 	);
 }
 
 export function cancelRequest(
-	me: Uint8Array,
-	to: Uint8Array,
 	rid: number,
 ): Uint8Array {
 	return message(
-		me,
-		to,
 		method.cancel_request,
 		{ rid: BigInt(rid) },
 		cancel_request.serialize,
@@ -142,13 +133,9 @@ export function cancelRequest(
 }
 
 export function resourceDropped(
-	me: Uint8Array,
-	owner: Uint8Array,
 	id: ResourceId,
 ): Uint8Array {
 	return message(
-		me,
-		owner,
 		method.resource_dropped,
 		{ id },
 		resource_dropped.serialize,
@@ -156,14 +143,10 @@ export function resourceDropped(
 }
 
 export function pipeConnected(
-	me: Uint8Array,
-	owner: Uint8Array,
 	id: ResourceId,
 	provider: string,
 ): Uint8Array {
 	return message(
-		me,
-		owner,
 		method.pipe_connected,
 		{ id, provider },
 		pipe_connected.serialize,
@@ -171,14 +154,10 @@ export function pipeConnected(
 }
 
 export function pipeFailed(
-	me: Uint8Array,
-	owner: Uint8Array,
 	id: ResourceId,
 	error: string,
 ): Uint8Array {
 	return message(
-		me,
-		owner,
 		method.pipe_failed,
 		{ id, error },
 		pipe_failed.serialize,
@@ -186,13 +165,11 @@ export function pipeFailed(
 }
 
 export function pipeFrame(
-	me: Uint8Array,
-	peer: Uint8Array,
 	id: ResourceId,
 	fromOfferer: boolean,
 	frame: Frame,
 ): Uint8Array {
-	return message(me, peer, method.pipe_frame, {
+	return message(method.pipe_frame, {
 		id,
 		from_offerer: fromOfferer,
 		frame: frames.toWire(frame),
@@ -200,14 +177,10 @@ export function pipeFrame(
 }
 
 export function datagramMessage(
-	me: Uint8Array,
-	to: Uint8Array,
 	channel: bigint,
 	payload: Uint8Array,
 ): Uint8Array {
 	return message(
-		me,
-		to,
 		method.datagram,
 		{ channel, payload },
 		datagram.serialize,
@@ -218,15 +191,20 @@ export function isDatagram(service: number, m: bigint): boolean {
 	return service === ID && m === method.datagram;
 }
 
-export function datagramFlow(sender: Uint8Array, receiver: Uint8Array): Flow {
-	return `d:${keyOf(sender)}:${keyOf(receiver)}`;
+export function isRoute(m: bigint): boolean {
+	return m === method.add_forwarded || m === method.update_forwarded ||
+		m === method.remove_forwarded;
+}
+
+export function datagramFlow(sender: Key, receiver: Key): Flow {
+	return `d:${sender}:${receiver}`;
 }
 
 export function forwardLane(
 	service: number,
 	m: bigint,
-	sender: Uint8Array,
-	receiver: Uint8Array,
+	sender: Key,
+	receiver: Key,
 	body: Uint8Array,
 ): Lane {
 	if (service !== ID || m !== method.pipe_frame) {
@@ -237,9 +215,7 @@ export function forwardLane(
 		if (frames.isBulk(request.frame)) {
 			return {
 				kind: 'bulk',
-				flow: `p:${request.id}:${request.from_offerer}:${keyOf(sender)}:${
-					keyOf(receiver)
-				}`,
+				flow: `p:${request.id}:${request.from_offerer}:${sender}:${receiver}`,
 			};
 		}
 	} catch {
@@ -249,14 +225,20 @@ export function forwardLane(
 }
 
 export type Incoming =
-	| { kind: 'add_forwarded'; to: Uint8Array; rtt: number; path: Uint8Array[] }
 	| {
-		kind: 'update_forwarded';
+		kind: 'add_forwarded';
+		index: number;
 		to: Uint8Array;
 		rtt: number;
 		path: Uint8Array[];
 	}
-	| { kind: 'remove_forwarded'; to: Uint8Array }
+	| {
+		kind: 'update_forwarded';
+		index: number;
+		rtt: number;
+		path: Uint8Array[];
+	}
+	| { kind: 'remove_forwarded'; index: number }
 	| { kind: 'cancel_request'; rid: bigint }
 	| { kind: 'resource_dropped'; id: ResourceId }
 	| { kind: 'pipe_connected'; id: ResourceId; provider: string }
@@ -274,13 +256,19 @@ export function decode(m: bigint, body: Uint8Array): Incoming {
 	switch (m) {
 		case method.add_forwarded: {
 			const r = decodeBody(body, add_forwarded.deserialize);
-			return { kind: 'add_forwarded', to: r.to, rtt: rtt(r.rtt), path: r.path };
+			return {
+				kind: 'add_forwarded',
+				index: r.index,
+				to: r.to,
+				rtt: rtt(r.rtt),
+				path: r.path,
+			};
 		}
 		case method.update_forwarded: {
 			const r = decodeBody(body, update_forwarded.deserialize);
 			return {
 				kind: 'update_forwarded',
-				to: r.to,
+				index: r.index,
 				rtt: rtt(r.rtt),
 				path: r.path,
 			};
@@ -288,7 +276,7 @@ export function decode(m: bigint, body: Uint8Array): Incoming {
 		case method.remove_forwarded:
 			return {
 				kind: 'remove_forwarded',
-				to: decodeBody(body, remove_forwarded.deserialize).to,
+				index: decodeBody(body, remove_forwarded.deserialize).index,
 			};
 		case method.cancel_request:
 			return {

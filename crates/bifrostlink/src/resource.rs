@@ -201,17 +201,15 @@ pub(crate) fn with_decode<R>(make: MakeDrop, pipes: Arc<dyn PipeHost>, f: impl F
 }
 
 pub(crate) fn drop_notifier<C: Config>(
-	me: C::Address,
 	owner: C::Address,
 	tx: Sender<RootEvent<C::Address>>,
 ) -> MakeDrop {
 	Box::new(move |id| {
-		let me = me.clone();
 		let owner = owner.clone();
 		let tx = tx.clone();
 		Box::new(move || {
 			if tx
-				.send(internal::resource_dropped(&me, &owner, id).into())
+				.send(internal::resource_dropped(&owner, id).into())
 				.is_err()
 			{
 				warn!("resource {id:?} dropped after the rpc stopped");

@@ -10,7 +10,8 @@ use crate::error::{ListenerForYourRequestHasBeenDeadError, ResponseError};
 use crate::event::RootEvent;
 use crate::generated::view::Header;
 use crate::internal::{self, Incoming};
-use crate::outbox::{BulkPush, Lane, Outbox};
+use crate::link::{CAPACITY, PEER};
+use crate::outbox::{Addressing, BulkPush, Lane, Outbox};
 use crate::packet::{self, OutgoingMessage, RequestId};
 use crate::pipe::driver::{self, INBAND, INBAND_RANK, Link, Role, SessionKey, Shared};
 use crate::pipe::session::{Frame, SessionConfig};
@@ -22,7 +23,7 @@ use crate::resource::{self, Cleanup, RegisterResources, ResourceId};
 // use crate::polling::request::OpaquePollingRequest;
 use crate::route::{RouteEvent, RouteSet, Rtt};
 use crate::util::AbortOnDrop;
-use crate::{Config, Port, decode_address, decode_body, encode_address, pds};
+use crate::{Config, Port, decode_body, encode_address, pds};
 use bytes::Bytes;
 use futures::Future;
 use futures::future::BoxFuture;
@@ -109,6 +110,7 @@ pub(crate) struct RpcInner<C: Config> {
 	pipe_carriers: Vec<(&'static str, u8, Arc<dyn PipeCarrier<C>>)>,
 	carrier_available: HashMap<(&'static str, C::Address), bool>,
 	session_config: SessionConfig,
+	index_capacity: u16,
 }
 
 type DatagramHandler<C> = Arc<dyn Fn(<C as Config>::Address, Bytes) + Send + Sync>;
@@ -126,7 +128,6 @@ struct OfferedPipe<Address> {
 
 struct Host<C: Config> {
 	rpc: Weak<RwLock<RpcInner<C>>>,
-	me: C::Address,
 	peer: C::Address,
 	tx: Sender<RootEvent<C::Address>>,
 }
@@ -162,8 +163,8 @@ impl<C: Config> PipeHost for Host<C> {
 	}
 	fn report(&self, id: ResourceId, result: Result<&str, &str>) {
 		let message = match result {
-			Ok(provider) => internal::pipe_connected(&self.me, &self.peer, id, provider),
-			Err(error) => internal::pipe_failed(&self.me, &self.peer, id, error),
+			Ok(provider) => internal::pipe_connected(&self.peer, id, provider),
+			Err(error) => internal::pipe_failed(&self.peer, id, error),
 		};
 		if self.tx.send(message.into()).is_err() {
 			warn!("pipe {id:?} outcome lost: the rpc stopped");
@@ -173,11 +174,10 @@ impl<C: Config> PipeHost for Host<C> {
 
 fn pipe_host<C: Config>(
 	rpc: Weak<RwLock<RpcInner<C>>>,
-	me: C::Address,
 	peer: C::Address,
 	tx: Sender<RootEvent<C::Address>>,
 ) -> Arc<dyn PipeHost> {
-	Arc::new(Host { rpc, me, peer, tx })
+	Arc::new(Host { rpc, peer, tx })
 }
 
 struct PendingResponse<C: Config> {
@@ -214,7 +214,6 @@ fn encode<E: From<pds::Error>>(
 
 pub struct Call<C: Config> {
 	rpc: Weak<RwLock<RpcInner<C>>>,
-	me: C::Address,
 	from: C::Address,
 	body: Bytes,
 	tx: Sender<RootEvent<C::Address>>,
@@ -224,14 +223,8 @@ impl<C: Config> Call<C> {
 		&self,
 		deserialize: impl FnOnce(&mut pds::Input<'_>) -> pds::Result<T>,
 	) -> Result<T, C::Error> {
-		let make =
-			resource::drop_notifier::<C>(self.me.clone(), self.from.clone(), self.tx.clone());
-		let pipes = pipe_host(
-			self.rpc.clone(),
-			self.me.clone(),
-			self.from.clone(),
-			self.tx.clone(),
-		);
+		let make = resource::drop_notifier::<C>(self.from.clone(), self.tx.clone());
+		let pipes = pipe_host(self.rpc.clone(), self.from.clone(), self.tx.clone());
 		resource::with_decode(make, pipes, || decode_body(&self.body, deserialize)).map_err(|e| {
 			warn!("malformed message from {:?}: {e}", self.from);
 			e.into()
@@ -246,7 +239,6 @@ impl<C: Config> Call<C> {
 }
 
 pub struct CancelRequestGuard<C: Config> {
-	me: C::Address,
 	to: C::Address,
 	rid: RequestId,
 	tx: tokio::sync::mpsc::UnboundedSender<RootEvent<C::Address>>,
@@ -265,7 +257,7 @@ impl<C: Config> Drop for CancelRequestGuard<C> {
 
 		let _ = self
 			.tx
-			.send(internal::cancel_request(&self.me, &self.to, &self.rid).into());
+			.send(internal::cancel_request(&self.to, &self.rid).into());
 	}
 }
 
@@ -345,7 +337,7 @@ impl<C: Config> RpcInner<C> {
 			self.park(to, message);
 			return;
 		}
-		if let Err(message) = outbox.push(message, Lane::Control) {
+		if let Err(message) = outbox.route(message, Addressing::Local(&to), Lane::Control) {
 			self.park(to, message);
 		}
 	}
@@ -361,7 +353,7 @@ impl<C: Config> RpcInner<C> {
 		};
 		self.send_parked(&to, &outbox);
 	}
-	fn send_parked(&mut self, to: &C::Address, outbox: &Outbox) -> bool {
+	fn send_parked(&mut self, to: &C::Address, outbox: &Outbox<C::Address>) -> bool {
 		let Some(mut held) = self.parked.remove(to) else {
 			return true;
 		};
@@ -370,7 +362,7 @@ impl<C: Config> RpcInner<C> {
 			held.len()
 		);
 		while let Some(message) = held.pop_front() {
-			if let Err(message) = outbox.push(message, Lane::Control) {
+			if let Err(message) = outbox.route(message, Addressing::Local(to), Lane::Control) {
 				held.push_front(message);
 				self.parked.insert(to.clone(), held);
 				return false;
@@ -392,7 +384,7 @@ impl<C: Config> RpcInner<C> {
 		held.push_back(message);
 	}
 	fn notify(&mut self, to: C::Address, service: u32, method: u64, encoded: Encoded) {
-		let message = packet::request(&self.me, &to, service, method, None, &encoded.body);
+		let message = packet::request(&to, service, method, None, &encoded.body);
 		self.handle_register_resources(RegisterResources {
 			holder: to,
 			items: encoded.parked,
@@ -435,13 +427,7 @@ impl<C: Config> RpcInner<C> {
 		oneshot::Receiver<Result<Bytes, C::Error>>,
 		CancelRequestGuard<C>,
 	) {
-		let id = loop {
-			self.last_request_id = self.last_request_id % MAX_REQUEST_ID + 1;
-			let id = RequestId(self.last_request_id);
-			if !self.responses.contains_key(&id) {
-				break id;
-			}
-		};
+		let id = self.next_request_id();
 
 		let (complete, pending) = oneshot::channel();
 		// TODO: If request target is dead, all the responses for it should be dropped.
@@ -452,7 +438,7 @@ impl<C: Config> RpcInner<C> {
 				complete,
 			},
 		);
-		let message = packet::request(&self.me, &to, service, method, Some(&id), &encoded.body);
+		let message = packet::request(&to, service, method, Some(&id), &encoded.body);
 		self.handle_register_resources(RegisterResources {
 			holder: to.clone(),
 			items: encoded.parked,
@@ -461,7 +447,6 @@ impl<C: Config> RpcInner<C> {
 		(
 			pending,
 			CancelRequestGuard {
-				me: self.me.clone(),
 				tx: self.tx.clone(),
 				to,
 				rid: id.clone(),
@@ -471,7 +456,7 @@ impl<C: Config> RpcInner<C> {
 	}
 	fn respond_with_error(&mut self, rid: RequestId, to: C::Address, error: &str) {
 		self.tx
-			.send(packet::response(&rid, &self.me, &to, Some(error), &[]).into())
+			.send(packet::response(&rid, &to, Some(error), &[]).into())
 			.expect("not closed")
 	}
 	fn add_direct(&mut self, to: C::Address, port: Port, rtt: Rtt) {
@@ -480,7 +465,7 @@ impl<C: Config> RpcInner<C> {
 			return;
 		}
 
-		let connection = Connection::new(to.clone(), port, self.tx.clone());
+		let connection = Connection::new(to.clone(), port, self.tx.clone(), self.index_capacity);
 		self.connections.push(connection);
 		let events = self.set.add_neighbor(to, rtt);
 		self.apply(events);
@@ -501,20 +486,113 @@ impl<C: Config> RpcInner<C> {
 					to,
 					rtt,
 					path,
-				} => self.send_route(internal::add_forwarded(
-					&self.me, &neighbor, &to, rtt, &path,
-				)),
+				} => self.advertise(neighbor, to, rtt, path),
 				RouteEvent::Update {
 					neighbor,
 					to,
 					rtt,
 					path,
-				} => self.send_route(internal::update_forwarded(
-					&self.me, &neighbor, &to, rtt, &path,
-				)),
-				RouteEvent::Withdraw { neighbor, to } => {
-					self.send_route(internal::remove_forwarded(&self.me, &neighbor, &to))
+				} => {
+					let Some(connection) = self.connection(&neighbor) else {
+						continue;
+					};
+					let Some(index) = connection.outbox.assigned(&to) else {
+						continue;
+					};
+					self.send_route(internal::update_forwarded(&neighbor, index, rtt, &path));
 				}
+				RouteEvent::Withdraw { neighbor, to } => self.withdraw(neighbor, to),
+			}
+		}
+	}
+	fn advertise(&self, neighbor: C::Address, to: C::Address, rtt: Rtt, path: Vec<C::Address>) {
+		let Some(connection) = self.connection(&neighbor) else {
+			return;
+		};
+		let Some(index) = connection.outbox.assign(to.clone()) else {
+			warn!("no free address index for {neighbor:?}, route to {to:?} waits for one");
+			return;
+		};
+		self.send_route(internal::add_forwarded(&neighbor, index, &to, rtt, &path));
+	}
+	fn withdraw(&mut self, neighbor: C::Address, to: C::Address) {
+		let Some(withdrawn) = self
+			.connection(&neighbor)
+			.and_then(|c| c.outbox.withdraw(&to))
+		else {
+			return;
+		};
+		let (index, _) = withdrawn;
+		let rid = self.next_request_id();
+		if let Some(connection) = self.connections.iter_mut().find(|c| c.address == neighbor) {
+			connection.acks.insert(rid.clone(), withdrawn);
+		}
+		self.send_route(internal::remove_forwarded(&neighbor, index, &rid));
+	}
+	fn acked(&mut self, neighbor: &C::Address, rid: &RequestId) -> bool {
+		let Some(connection) = self.connections.iter_mut().find(|c| c.address == *neighbor) else {
+			return false;
+		};
+		let Some((index, flushed)) = connection.acks.remove(rid) else {
+			return false;
+		};
+		let outbox = connection.outbox.clone();
+		let tx = self.tx.clone();
+		tokio::spawn(async move {
+			if flushed.await.is_ok() {
+				let _ = tx.send(RootEvent::IndexDrained { outbox, index });
+			}
+		});
+		true
+	}
+	fn index_drained(&mut self, outbox: Arc<Outbox<C::Address>>, index: u16) {
+		let Some(neighbor) = self
+			.connections
+			.iter()
+			.find(|c| Arc::ptr_eq(&c.outbox, &outbox))
+			.map(|c| c.address.clone())
+		else {
+			return;
+		};
+		let mut index = index;
+		while let Some((to, reused)) = outbox.release(index) {
+			if let Some((rtt, path)) = self.set.told(&neighbor, &to) {
+				self.send_route(internal::add_forwarded(&neighbor, reused, &to, rtt, &path));
+				return;
+			}
+			let Some((unused, _)) = outbox.withdraw(&to) else {
+				return;
+			};
+			index = unused;
+		}
+	}
+	fn removed_forwarded(&mut self, source: C::Address, index: u16, rid: RequestId) {
+		let Some(outbox) = self.connection(&source).map(|c| c.outbox.clone()) else {
+			return;
+		};
+		let (to, flushed) = outbox.forget(index);
+		match to {
+			Some(to) => {
+				let events = self.set.withdrawn(source.clone(), to);
+				self.apply(events);
+			}
+			None => warn!("{source:?} withdrew unknown address index {index}"),
+		}
+		tokio::spawn(async move {
+			if flushed.await.is_err() {
+				return;
+			}
+			let ack = packet::response(&rid, &source, None, &[]);
+			let _ = outbox.push(ack.message, Lane::Control);
+		});
+	}
+	fn next_request_id(&mut self) -> RequestId {
+		loop {
+			self.last_request_id = self.last_request_id % MAX_REQUEST_ID + 1;
+			let id = RequestId(self.last_request_id);
+			let acking = self.connections.iter().any(|c| c.acks.contains_key(&id));
+			if !acking && !self.responses.contains_key(&id) {
+				return id;
 			}
 		}
 	}
@@ -581,10 +659,10 @@ impl<C: Config> RpcInner<C> {
 	}
 
 	fn handle_internal(&mut self, source: C::Address, incoming: Incoming<C::Address>) {
-		let events = match incoming {
-			Incoming::AddForwarded { to, rtt, path } => self.set.advertised(source, to, rtt, path),
-			Incoming::UpdateForwarded { to, rtt, path } => self.set.updated(source, to, rtt, path),
-			Incoming::RemoveForwarded { to } => self.set.withdrawn(source, to),
+		match incoming {
+			Incoming::AddForwarded { .. }
+			| Incoming::UpdateForwarded { .. }
+			| Incoming::RemoveForwarded { .. } => return,
 			Incoming::CancelRequest { rid } => {
 				self.received_cancel_request(source, rid);
 				return;
@@ -608,6 +686,45 @@ impl<C: Config> RpcInner<C> {
 			Incoming::Datagram { .. } => return,
 			Incoming::PipeFailed { id, error } => {
 				self.received_pipe_outcome(source, id, Outcome::Failed(error));
+			}
+		}
+	}
+	fn handle_route(
+		&mut self,
+		source: C::Address,
+		link: &Outbox<C::Address>,
+		incoming: Incoming<C::Address>,
+		rid: Option<RequestId>,
+	) {
+		let events = match (incoming, rid) {
+			(
+				Incoming::AddForwarded {
+					index,
+					to,
+					rtt,
+					path,
+				},
+				None,
+			) => {
+				if !link.learn(index, to.clone()) {
+					warn!("{source:?} advertised {to:?} under unusable address index {index}");
+					return;
+				}
+				self.set.advertised(source, to, rtt, path)
+			}
+			(Incoming::UpdateForwarded { index, rtt, path }, None) => {
+				let Some(to) = link.learned(index) else {
+					warn!("{source:?} updated unknown address index {index}");
+					return;
+				};
+				self.set.updated(source, to, rtt, path)
+			}
+			(Incoming::RemoveForwarded { index }, Some(rid)) => {
+				self.removed_forwarded(source, index, rid);
+				return;
+			}
+			_ => {
+				warn!("{source:?} sent a malformed route message");
 				return;
 			}
 		};
@@ -626,7 +743,7 @@ impl<C: Config> RpcInner<C> {
 			}
 		}
 	}
-	pub(crate) fn outbox_for(&self, peer: &C::Address) -> Option<Arc<Outbox>> {
+	pub(crate) fn outbox_for(&self, peer: &C::Address) -> Option<Arc<Outbox<C::Address>>> {
 		self.forwarder_for(peer).map(|c| c.outbox.clone())
 	}
 	pub(crate) fn pipe_carriers_to_open(
@@ -679,7 +796,6 @@ impl<C: Config> RpcInner<C> {
 			shared.clone(),
 			Link {
 				rpc: self.this.clone(),
-				me: self.me.clone(),
 				key,
 				hint: hint.to_owned(),
 			},
@@ -746,7 +862,6 @@ impl<C: Config> RpcInner<C> {
 			return;
 		}
 		let reply = internal::pipe_frame(
-			&self.me,
 			&source,
 			id,
 			!from_offerer,
@@ -802,6 +917,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 	let inner = rpc.inner;
 	let ConnectionMessage {
 		packet_source,
+		link,
 		message,
 		done: _done,
 	} = input;
@@ -812,17 +928,37 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 			return;
 		}
 	};
-	let me = inner.read().expect("read").me.clone();
-	let tx = inner.read().expect("read").tx.clone();
+	let (me, tx) = {
+		let inner = inner.read().expect("read");
+		if !inner
+			.connection(&packet_source)
+			.is_some_and(|c| Arc::ptr_eq(&c.outbox, &link))
+		{
+			debug!("message from replaced connection to {packet_source:?}");
+			return;
+		}
+		(inner.me.clone(), inner.tx.clone())
+	};
+	let (sender_index, receiver_index) = packet::indexes(&header);
+	let sender = if sender_index == PEER {
+		Some(packet_source.clone())
+	} else {
+		link.learned(sender_index)
+	};
+	let receiver = if receiver_index == PEER {
+		Some(me.clone())
+	} else {
+		link.addressed(receiver_index)
+	};
+	let (Some(sender), Some(receiver)) = (sender, receiver) else {
+		debug!(
+			"unknown address index {sender_index} -> {receiver_index} in a message from {packet_source:?}"
+		);
+		return;
+	};
 	match header {
 		Header::Response(response) => {
-			let (Ok(from), Ok(origin)) = (
-				decode_address::<C::Address>(response.from),
-				decode_address::<C::Address>(response.to),
-			) else {
-				warn!("malformed response addresses from {packet_source:?}");
-				return;
-			};
+			let (from, origin) = (sender, receiver);
 			if !inner
 				.read()
 				.expect("read")
@@ -840,8 +976,12 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 					Some(e) => Err(ResponseError(e.to_owned()).into()),
 					None => Ok(message.slice_ref(response.body)),
 				};
-				let mut read = inner.write().expect("read");
-				read.complete_response(from, RequestId(response.rid), data);
+				let mut inner = inner.write().expect("write");
+				let rid = RequestId(response.rid);
+				if sender_index == PEER && inner.acked(&packet_source, &rid) {
+					return;
+				}
+				inner.complete_response(from, rid, data);
 				return;
 			}
 			let inner = inner.write().expect("write");
@@ -849,22 +989,19 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 				warn!("could not forward a response to {origin:?}");
 				return;
 			};
+			let addressing = Addressing::Transit {
+				sender: &from,
+				receiver: &origin,
+			};
 			if forwarder
 				.outbox
-				.push(message.clone(), Lane::Control)
+				.route(message, addressing, Lane::Control)
 				.is_err()
 			{
 				warn!("failed to forward");
 			};
 		}
 		Header::Request(request) => {
-			let (Ok(sender), Ok(receiver)) = (
-				decode_address::<C::Address>(request.sender),
-				decode_address::<C::Address>(request.receiver),
-			) else {
-				warn!("malformed request addresses from {packet_source:?}");
-				return;
-			};
 			let rid = request.rid.map(RequestId);
 			if !inner
 				.read()
@@ -880,7 +1017,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 			}
 			if receiver != me {
 				let mut inner = inner.write().expect("write");
-				let Some(forwarder) = inner.forwarder_for(&receiver) else {
+				let Some(outbox) = inner.outbox_for(&receiver) else {
 					if let Some(rid) = rid {
 						inner.respond_with_error(
 							rid,
@@ -891,30 +1028,57 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 					warn!("could not forward a message to {receiver:?}");
 					return;
 				};
+				let addressing = Addressing::Transit {
+					sender: &sender,
+					receiver: &receiver,
+				};
 				if internal::is_datagram(request.service, request.method) {
-					let flow = internal::datagram_flow(request.sender, request.receiver);
-					let _ = forwarder.outbox.try_push_bulk(flow, message.clone());
+					let flow = internal::datagram_flow(&sender, &receiver);
+					let _ = outbox.try_route_bulk(flow, message, addressing);
 					return;
 				}
 				let lane = internal::forward_lane(
 					request.service,
 					request.method,
-					request.sender,
-					request.receiver,
+					&sender,
+					&receiver,
 					request.body,
 				);
-				if forwarder.outbox.push(message.clone(), lane).is_err() {
-					warn!("failed to forward");
+				if outbox.route(message, addressing, lane).is_err() {
+					warn!("failed to forward a message from {sender:?} to {receiver:?}");
+					if let Some(rid) = rid {
+						inner.respond_with_error(
+							rid,
+							sender,
+							"could not forward message: no connection",
+						);
+					}
 				};
 				return;
 			}
 			let (service, method) = (request.service, request.method);
 			if service == internal::ID {
+				let incoming =
+					internal::decode::<C::Address>(method, &message.slice_ref(request.body));
+				if internal::is_route(method) {
+					if sender_index != PEER {
+						warn!("route message from {sender:?} relayed by {packet_source:?}");
+						return;
+					}
+					match incoming {
+						Ok(incoming) => inner
+							.write()
+							.expect("write")
+							.handle_route(sender, &link, incoming, rid),
+						Err(e) => warn!("received malformed route message from {sender:?}: {e}"),
+					}
+					return;
+				}
 				if rid.is_some() {
 					warn!("{sender:?} sent a request to the internal service");
 					return;
 				}
-				match internal::decode::<C::Address>(method, &message.slice_ref(request.body)) {
+				match incoming {
 					Ok(Incoming::Datagram { channel, payload }) => {
 						let handler = inner
 							.read()
@@ -946,7 +1110,6 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 				.cloned();
 			let call = Call {
 				rpc: Arc::downgrade(&inner),
-				me: me.clone(),
 				from: sender.clone(),
 				body: message.slice_ref(request.body),
 				tx: tx.clone(),
@@ -966,11 +1129,11 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 						async move {
 							let (response, parked) = match handler(sender.clone(), call).await {
 								Ok(encoded) => (
-									packet::response(&rid, &me, &sender, None, &encoded.body),
+									packet::response(&rid, &sender, None, &encoded.body),
 									encoded.parked,
 								),
 								Err(e) => (
-									packet::response(&rid, &me, &sender, Some(&e.into().0), &[]),
+									packet::response(&rid, &sender, Some(&e.into().0), &[]),
 									vec![],
 								),
 							};
@@ -1134,25 +1297,18 @@ impl<C: Config> Remote<C> {
 		deserialize: impl FnOnce(&mut pds::Input<'_>) -> pds::Result<T>,
 	) -> Result<T, C::Error> {
 		let encoded = encode::<C::Error>(encode_address(&self.address), serialize)?;
-		let (ch, mut guard, me, tx) = {
+		let (ch, mut guard, tx) = {
 			let mut inner = self.rpc.inner.write().expect("write");
-			let me = inner.me.clone();
 			let tx = inner.tx.clone();
 			let (ch, guard) = inner.request(self.address.clone(), service, method, encoded);
-			(ch, guard, me, tx)
+			(ch, guard, tx)
 		};
 		let res = ch.await;
 		guard.defuse();
 		match res {
 			Ok(Ok(body)) => {
-				let make =
-					resource::drop_notifier::<C>(me.clone(), self.address.clone(), tx.clone());
-				let pipes = pipe_host(
-					Arc::downgrade(&self.rpc.inner),
-					me,
-					self.address.clone(),
-					tx,
-				);
+				let make = resource::drop_notifier::<C>(self.address.clone(), tx.clone());
+				let pipes = pipe_host(Arc::downgrade(&self.rpc.inner), self.address.clone(), tx);
 				resource::with_decode(make, pipes, || decode_body(&body, deserialize))
 					.map_err(Into::into)
 			}
@@ -1182,9 +1338,9 @@ impl<C: Config> Remote<C> {
 		let Some(outbox) = outbox else {
 			return false;
 		};
-		let message = internal::datagram(&me, &self.address, channel, payload).message;
-		let flow = internal::datagram_flow(&encode_address(&me), &encode_address(&self.address));
-		outbox.try_push_bulk(flow, message) == BulkPush::Pushed
+		let message = internal::datagram(&self.address, channel, payload).message;
+		let flow = internal::datagram_flow(&me, &self.address);
+		outbox.try_route_bulk(flow, message, Addressing::Local(&self.address)) == BulkPush::Pushed
 	}
 
 	pub async fn pipe(&self, hint: &str) -> io::Result<(Pipe, PipeAccept)> {
@@ -1318,6 +1474,9 @@ impl<C: Config> Rpc<C> {
 					RootEvent::OutgoingMessage(out) => {
 						inner.write().expect("write").deliver(out.to, out.message);
 					}
+					RootEvent::IndexDrained { outbox, index } => {
+						inner.write().expect("write").index_drained(outbox, index);
+					}
 					RootEvent::PipeForget(id) => {
 						let mut inner = inner.write().expect("write");
 						inner.offered_pipes.remove(&id);
@@ -1356,6 +1515,7 @@ impl<C: Config> Rpc<C> {
 				max_frame: 16 << 10,
 				..SessionConfig::default()
 			},
+			index_capacity: CAPACITY,
 		}));
 		inner.write().expect("write").this = Arc::downgrade(&inner);
 		set_pending
@@ -1519,6 +1679,11 @@ impl<C: Config> Rpc<C> {
 	}
 
 	#[cfg(test)]
+	pub(crate) fn set_index_capacity(&self, capacity: u16) {
+		self.inner.write().expect("write").index_capacity = capacity;
+	}
+
+	#[cfg(test)]
 	pub(crate) fn set_session_config(&self, config: SessionConfig) {
 		self.inner.write().expect("write").session_config = config;
 	}
@@ -1562,11 +1727,12 @@ mod tests {
 
 	use super::{Encoded, MAX_REQUEST_ID};
 	use crate::generated::view::Header;
+	use crate::link::PEER;
 	use crate::outbox::Lane;
 	use crate::packet::{self, RequestId};
 	use crate::testing::generated::test::pinger;
 	use crate::testing::{Pinger, TestConfig, answering, connect, connect_throttled, link, linked};
-	use crate::{Port, Rpc, Rtt, decode_address, pds};
+	use crate::{Port, Rpc, Rtt, pds};
 
 	const WAIT: Duration = Duration::from_secs(5);
 
@@ -1663,7 +1829,18 @@ mod tests {
 		);
 		sleep(Duration::from_millis(50)).await;
 		{
+			let index = n
+				.inner
+				.read()
+				.expect("read")
+				.connection(&1)
+				.expect("connected")
+				.outbox
+				.assign(99)
+				.expect("free index");
 			let mut inner = x.inner.write().expect("write");
+			let outbox = &inner.connection(&2).expect("connected").outbox;
+			assert!(outbox.learn(index, 99));
 			let events = inner.set.advertised(2, 99, Rtt(0), vec![99]);
 			inner.apply(events);
 		}
@@ -1788,8 +1965,17 @@ mod tests {
 		rpc.add_direct(address, ours, Rtt(0));
 		theirs
 	}
+	fn index_of(address: u32) -> u16 {
+		u16::try_from(address).expect("small test address")
+	}
+	fn wire(message: Bytes, sender: u16, receiver: u16) -> Bytes {
+		let slots = packet::slots(&message).expect("well-formed");
+		packet::stamp(message, slots, sender, receiver)
+	}
 	fn learn(rpc: &Rpc<TestConfig>, from: u32, to: u32, rtt: u32) {
 		let mut inner = rpc.inner.write().expect("write");
+		let outbox = &inner.connection(&from).expect("connected").outbox;
+		assert!(outbox.learn(index_of(to), to));
 		let events = inner.set.advertised(from, to, Rtt(rtt), vec![to]);
 		inner.apply(events);
 	}
@@ -1799,12 +1985,13 @@ mod tests {
 				.await
 				.expect("forwarded")
 				.expect("open");
-			if let Ok(Header::Request(request)) = packet::decode(&bytes) {
-				if let (Some(rid), Ok(receiver)) =
-					(request.rid, decode_address::<u32>(request.receiver))
-				{
-					if receiver == to {
-						return RequestId(rid);
+			if let Ok(header) = packet::decode(&bytes) {
+				let (_, receiver) = packet::indexes(&header);
+				if let Header::Request(request) = header {
+					if let Some(rid) = request.rid {
+						if receiver == index_of(to) {
+							return RequestId(rid);
+						}
 					}
 				}
 			}
@@ -1840,7 +2027,7 @@ mod tests {
 			inner.apply(events);
 		}
 		assert!(has(&r, 99));
-		n_tx.send(packet::response(&rid, &2u32, &1u32, Some("no route"), &[]).message)
+		n_tx.send(packet::response(&rid, &1u32, Some("no route"), &[]).message)
 			.await
 			.expect("open");
 		let result = timeout(WAIT, pending)
@@ -1865,12 +2052,13 @@ mod tests {
 			async move { c.ping(1).await }
 		});
 		let rid = forwarded_rid(&mut n_rx, 99).await;
-		n_tx.send(packet::response(&rid, &2u32, &1u32, None, &varint(41)).message)
+		n_tx.send(packet::response(&rid, &1u32, None, &varint(41)).message)
 			.await
 			.expect("open");
 		sleep(SETTLE).await;
 		assert!(!pending.is_finished());
-		n_tx.send(packet::response(&rid, &99u32, &1u32, None, &varint(2)).message)
+		let relayed = packet::response(&rid, &1u32, None, &varint(2)).message;
+		n_tx.send(wire(relayed, index_of(99), PEER))
 			.await
 			.expect("open");
 		let result = timeout(WAIT, pending)
@@ -1928,7 +2116,6 @@ mod tests {
 				let _rx = rx;
 				for i in 0..1000u64 {
 					let message = packet::request(
-						&1u32,
 						&2u32,
 						pinger::SERVICE_ID,
 						pinger::method::SEEN,
@@ -1991,7 +2178,7 @@ mod tests {
 			.expect("connected")
 			.outbox
 			.clone();
-		let filler = packet::request(&1u32, &2u32, 0xdead_beef, 0, None, &[0; 1024]).message;
+		let filler = packet::request(&2u32, 0xdead_beef, 0, None, &[0; 1024]).message;
 		for _ in 0..200 {
 			outbox.push(filler.clone(), Lane::Bulk(0)).expect("open");
 		}
@@ -2086,15 +2273,82 @@ mod tests {
 		a.__register_service(crate::internal::ID, "other::Service");
 	}
 
+	#[tokio::test]
+	async fn withdrawn_index_is_reused_after_ack() {
+		let a = Rpc::<TestConfig>::new(1);
+		let b = Rpc::<TestConfig>::new(2);
+		b.set_index_capacity(1);
+		link(&a, &b);
+		let _first = fake_peer(&b, 3);
+		sleep(SETTLE).await;
+		let _second = fake_peer(&b, 4);
+		sleep(SETTLE).await;
+		assert!(has(&a, 3));
+		assert!(!has(&a, 4), "the only index is taken");
+
+		b.remove_direct(3);
+		sleep(SETTLE).await;
+		assert!(!has(&a, 3));
+		assert!(has(&a, 4), "freed index went to the waiting route");
+		let outbox = |rpc: &Rpc<TestConfig>, to: u32| {
+			let inner = rpc.inner.read().expect("read");
+			inner.connection(&to).expect("connected").outbox.clone()
+		};
+		assert_eq!(outbox(&b, 1).assigned(&4), Some(1));
+		assert_eq!(outbox(&a, 2).learned(1), Some(4));
+	}
+
+	#[tokio::test]
+	async fn requests_cross_an_indexed_hop() {
+		let a = Rpc::<TestConfig>::new(1);
+		let b = Rpc::<TestConfig>::new(2);
+		let c = Rpc::<TestConfig>::new(3);
+		answering(&c);
+		link(&a, &b);
+		link(&b, &c);
+		sleep(SETTLE).await;
+		let answer = timeout(WAIT, client(&a, 3).ping(20))
+			.await
+			.expect("answered");
+		assert_eq!(answer.expect("response"), 21);
+		let Port {
+			sender: _tap_tx,
+			receiver: mut tap,
+			abort_handle: _tap_abort,
+		} = fake_peer(&b, 9);
+		sleep(SETTLE).await;
+		while tap.try_recv().is_ok() {}
+		let remote = a.remote(9);
+		remote
+			.__notify(pinger::SERVICE_ID, pinger::method::SEEN, |output| {
+				output.write(&varint(5));
+				Ok(())
+			})
+			.map_err(|_| ())
+			.expect("sent");
+		let forwarded = timeout(WAIT, tap.recv())
+			.await
+			.expect("forwarded")
+			.expect("open");
+		let header = packet::decode(&forwarded).expect("well-formed");
+		let (sender, receiver) = packet::indexes(&header);
+		assert_eq!(receiver, PEER, "the last hop addresses its peer");
+		let b_to_9 = {
+			let inner = b.inner.read().expect("read");
+			inner.connection(&9).expect("connected").outbox.clone()
+		};
+		assert_eq!(b_to_9.assigned(&1), Some(sender));
+	}
+
 	#[test]
 	fn envelope_round_trips() {
-		let message =
-			packet::request(&1u32, &2u32, 0xdeadbeef, 300, Some(&RequestId(7)), b"body").message;
-		let Ok(Header::Request(view)) = packet::decode(&message) else {
+		let message = packet::request(&2u32, 0xdeadbeef, 300, Some(&RequestId(7)), b"body").message;
+		let message = wire(message, 513, 7);
+		let header = packet::decode(&message).expect("request envelope");
+		assert_eq!(packet::indexes(&header), (513, 7));
+		let Header::Request(view) = header else {
 			panic!("request envelope");
 		};
-		assert_eq!(decode_address::<u32>(view.sender).unwrap(), 1);
-		assert_eq!(decode_address::<u32>(view.receiver).unwrap(), 2);
 		assert_eq!(
 			(view.service, view.method, view.rid),
 			(0xdeadbeef, 300, Some(7))
@@ -2103,8 +2357,11 @@ mod tests {
 		let owned = crate::decode_body(&message, crate::generated::header::deserialize).unwrap();
 		assert!(matches!(owned, crate::generated::Header::Request(r) if r.body == b"body"));
 
-		let message = packet::response(&RequestId(7), &2u32, &1u32, Some("boom"), &[]).message;
-		let Ok(Header::Response(view)) = packet::decode(&message) else {
+		let message = packet::response(&RequestId(7), &1u32, Some("boom"), &[]).message;
+		let message = wire(message, 3, 65535);
+		let header = packet::decode(&message).expect("response envelope");
+		assert_eq!(packet::indexes(&header), (3, 65535));
+		let Header::Response(view) = header else {
 			panic!("response envelope");
 		};
 		assert_eq!(

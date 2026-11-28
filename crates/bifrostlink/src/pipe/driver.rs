@@ -16,7 +16,7 @@ use super::session::{CarrierId, Frame, Read, Session, SessionConfig, Write};
 use super::{PipeCarrier, PipeStream};
 use crate::generated::{PipeCarrierHello, pipe_carrier_hello};
 use crate::internal;
-use crate::outbox::{Lane, flow_of};
+use crate::outbox::{Addressing, Lane, flow_of};
 use crate::resource::ResourceId;
 use crate::rpc::RpcInner;
 use crate::{Config, decode_body, pds};
@@ -43,7 +43,6 @@ pub(crate) struct SessionKey<A> {
 
 pub(crate) struct Link<C: Config> {
 	pub(crate) rpc: Weak<RwLock<RpcInner<C>>>,
-	pub(crate) me: C::Address,
 	pub(crate) key: SessionKey<C::Address>,
 	pub(crate) hint: String,
 }
@@ -376,14 +375,13 @@ async fn drive<C: Config>(shared: Arc<Shared>, link: Link<C>) {
 						_ => Lane::Control,
 					};
 					let message = internal::pipe_frame(
-						&link.me,
 						&link.key.peer,
 						link.key.id,
 						link.key.role == Role::Offerer,
 						&frame,
 					)
 					.message;
-					let _ = outbox.push(message, lane);
+					let _ = outbox.route(message, Addressing::Local(&link.key.peer), lane);
 				} else if let Some(stream) = state.streams.get(&carrier) {
 					let _ = stream.tx.try_send(frame);
 				}

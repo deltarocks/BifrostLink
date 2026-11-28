@@ -7,7 +7,7 @@ import { PdsError } from '@deltarocks/pds-bytes-runtime';
 import type { PipeStream } from '../pipe/host.ts';
 import type { Pipe } from '../pipe/mod.ts';
 import type { Resource } from '../resource.ts';
-import { type AddressCodec, Rpc } from '../rpc.ts';
+import { type AddressCodec, Rpc, type RpcOptions } from '../rpc.ts';
 import { duplexPair } from '../stream.ts';
 import * as test from './generated/test/mod.ts';
 
@@ -26,8 +26,8 @@ export const codec: AddressCodec<number> = {
 	},
 };
 
-export function node(me: number): Rpc<number> {
-	return new Rpc(me, codec);
+export function node(me: number, options: RpcOptions = {}): Rpc<number> {
+	return new Rpc(me, codec, options);
 }
 
 export function link(a: Rpc<number>, b: Rpc<number>, rtt = 0): void {

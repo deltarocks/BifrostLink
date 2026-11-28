@@ -483,8 +483,6 @@ Deno.test('inbound is bounded while the rpc is busy', async () => {
 		const body = new Output();
 		test.Pinger.seen.Request.serialize({ value }, body);
 		return internal.request(
-			new Uint8Array([1]),
-			new Uint8Array([2]),
 			test.Pinger.SERVICE_ID,
 			test.Pinger.method.seen,
 			null,
@@ -502,4 +500,26 @@ Deno.test('inbound is bounded while the rpc is busy', async () => {
 	await sleep(100);
 	assert(pulls <= 4, `${pulls} packets were pulled while the rpc was blocked`);
 	b.close();
+});
+
+Deno.test('withdrawn address index is reused after the ack', async () => {
+	const a = node(1);
+	const b = node(2, { indexCapacity: 1 });
+	const c = node(3);
+	const d = node(4);
+	test.Pinger.register_endpoints(new Pinger(), c);
+	test.Pinger.register_endpoints(new Pinger(), d);
+	link(a, b);
+	link(b, c);
+	await sleep(20);
+	link(b, d);
+	assertEquals(await within(pinger(a, 3).ping({ value: 1n })), 2n);
+	const pending = pinger(a, 4).ping({ value: 5n });
+	let settled = false;
+	pending.finally(() => settled = true);
+	await sleep(50);
+	assert(!settled, 'the only index is taken');
+	unlink(b, c);
+	assertEquals(await within(pending), 6n);
+	closeAll(a, b, c, d);
 });

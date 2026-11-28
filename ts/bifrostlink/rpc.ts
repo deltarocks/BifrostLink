@@ -3,7 +3,9 @@ import * as Header from './generated/Header.ts';
 import * as internal from './internal.ts';
 import { bytesOf, type Key, keyOf } from './key.ts';
 import { log } from './log.ts';
-import { CONTROL, Outbox } from './outbox.ts';
+import { CAPACITY, PEER } from './link.ts';
+import { type Addressing, CONTROL, Outbox, type Withdrawn } from './outbox.ts';
+import * as packet from './packet.ts';
 import {
 	type CarrierOpen,
 	INBAND,
@@ -73,7 +75,12 @@ export type NotificationHandler<A> = (
 
 export type DatagramHandler<A> = (from: A, payload: Uint8Array) => void;
 
+function local(to: Key): Addressing {
+	return { kind: 'local', to };
+}
+
 export type RpcOptions = {
+	indexCapacity?: number;
 	sessionConfig?: Partial<SessionConfig>;
 };
 
@@ -127,7 +134,8 @@ function encodeWith(
 }
 
 class Connection {
-	readonly outbox = new Outbox();
+	readonly outbox: Outbox;
+	readonly acks = new Map<number, Withdrawn>();
 	#reader: ReadableStreamDefaultReader<Uint8Array>;
 	#writer: WritableStreamDefaultWriter<Uint8Array>;
 	#closed = false;
@@ -135,10 +143,15 @@ class Connection {
 	constructor(
 		readonly key: Key,
 		port: Port,
-		onMessage: (message: Uint8Array) => Promise<void>,
+		capacity: number,
+		onMessage: (
+			connection: Connection,
+			message: Uint8Array,
+		) => Promise<void>,
 		onEnd: (connection: Connection) => void,
 	) {
-		this.outbox.onOverflow = () => {
+		const outbox = this.outbox = new Outbox(key, capacity);
+		outbox.onOverflow = () => {
 			log.warn('peer stopped reading, dropping its connection');
 			this.close();
 		};
@@ -151,7 +164,7 @@ class Connection {
 					if (done) {
 						break;
 					}
-					await onMessage(value);
+					await onMessage(this, value);
 				}
 			} catch (e) {
 				if (!this.#closed) {
@@ -164,7 +177,7 @@ class Connection {
 		(async () => {
 			try {
 				while (true) {
-					const message = await this.outbox.next();
+					const message = await outbox.next();
 					if (message === null) {
 						break;
 					}
@@ -300,7 +313,8 @@ export class Rpc<A> {
 	#sessions = new Map<string, SessionEntry>();
 	#datagrams = new Map<bigint, DatagramHandler<A>>();
 	#sessionConfig: SessionConfig;
-	#incoming: Array<[Key, Uint8Array, () => void]> = [];
+	#incoming: Array<[Connection, Uint8Array, () => void]> = [];
+	#indexCapacity: number;
 	#processing = false;
 	#closed = false;
 	readonly #host: SessionHost;
@@ -312,6 +326,7 @@ export class Rpc<A> {
 		this.#meKey = keyOf(this.#meBytes);
 		this.#set = new RouteSet(this.#meKey);
 		this.#services.set(internal.ID, internal.NAME);
+		this.#indexCapacity = options.indexCapacity ?? CAPACITY;
 		this.#sessionConfig = {
 			...defaultSessionConfig(),
 			maxFrame: 16 << 10,
@@ -325,14 +340,8 @@ export class Rpc<A> {
 			removeSession: (key) => {
 				this.#sessions.delete(key);
 			},
-			pipeFrame: (peer, id, fromOfferer, frame) =>
-				internal.pipeFrame(
-					this.#meBytes,
-					bytesOf(peer),
-					id,
-					fromOfferer,
-					frame,
-				),
+			pipeFrame: (id, fromOfferer, frame) =>
+				internal.pipeFrame(id, fromOfferer, frame),
 		};
 	}
 
@@ -370,7 +379,8 @@ export class Rpc<A> {
 		const connection = new Connection(
 			key,
 			port,
-			(message) => this.#enqueue(key, message),
+			this.#indexCapacity,
+			(connection, message) => this.#enqueue(connection, message),
 			(connection) => this.#connectionEnded(connection),
 		);
 		this.#connections.set(key, connection);
@@ -593,7 +603,7 @@ export class Rpc<A> {
 		deserialize: (input: Input) => T,
 	): T {
 		return withDecode(
-			this.#makeDrop(fromKey, fromBytes),
+			this.#makeDrop(fromKey),
 			this.#pipeHost(fromKey, fromBytes),
 			() => internal.decodeBody(body, deserialize),
 		);
@@ -621,18 +631,11 @@ export class Rpc<A> {
 		} catch (e) {
 			return Promise.reject(e);
 		}
-		let id: number;
-		do {
-			this.#lastRequestId = this.#lastRequestId % MAX_REQUEST_ID + 1;
-			id = this.#lastRequestId;
-		} while (this.#responses.has(id));
+		const id = this.#nextRequestId();
 		return new Promise<T>((resolve, reject) => {
 			const onAbort = () => {
 				if (this.#responses.delete(id)) {
-					this.#deliver(
-						toKey,
-						internal.cancelRequest(this.#meBytes, toBytes, id),
-					);
+					this.#deliver(toKey, internal.cancelRequest(id));
 					reject(signal!.reason);
 				}
 			};
@@ -652,14 +655,7 @@ export class Rpc<A> {
 				},
 			});
 			signal?.addEventListener('abort', onAbort, { once: true });
-			const message = internal.request(
-				this.#meBytes,
-				toBytes,
-				service,
-				method,
-				id,
-				encoded.body,
-			);
+			const message = internal.request(service, method, id, encoded.body);
 			this.#registerResources(toKey, encoded.parked);
 			this.#deliver(toKey, message);
 		});
@@ -677,33 +673,21 @@ export class Rpc<A> {
 		const toBytes = this.#encodeAddress(to);
 		const toKey = keyOf(toBytes);
 		const encoded = encodeWith(toBytes, serialize);
-		const message = internal.request(
-			this.#meBytes,
-			toBytes,
-			service,
-			method,
-			null,
-			encoded.body,
-		);
+		const message = internal.request(service, method, null, encoded.body);
 		this.#registerResources(toKey, encoded.parked);
 		this.#deliver(toKey, message);
 	}
 
 	__datagram(to: A, channel: bigint, payload: Uint8Array): boolean {
-		const toBytes = this.#encodeAddress(to);
-		const outbox = this.#outboxFor(keyOf(toBytes));
+		const toKey = keyOf(this.#encodeAddress(to));
+		const outbox = this.#outboxFor(toKey);
 		if (outbox === null) {
 			return false;
 		}
-		const message = internal.datagramMessage(
-			this.#meBytes,
-			toBytes,
-			channel,
-			payload,
-		);
-		return outbox.tryPushBulk(
-			internal.datagramFlow(this.#meBytes, toBytes),
-			message,
+		return outbox.tryRouteBulk(
+			internal.datagramFlow(this.#meKey, toKey),
+			internal.datagramMessage(channel, payload),
+			local(toKey),
 		) === 'pushed';
 	}
 
@@ -771,18 +755,12 @@ export class Rpc<A> {
 		return this.#pendingSessions.delete(id);
 	}
 
-	#makeDrop(
-		ownerKey: Key,
-		ownerBytes: Uint8Array,
-	): (id: ResourceId) => Cleanup {
+	#makeDrop(ownerKey: Key): (id: ResourceId) => Cleanup {
 		return (id) => () => {
 			if (this.#closed) {
 				return;
 			}
-			this.#deliver(
-				ownerKey,
-				internal.resourceDropped(this.#meBytes, ownerBytes, id),
-			);
+			this.#deliver(ownerKey, internal.resourceDropped(id));
 		};
 	}
 
@@ -819,8 +797,8 @@ export class Rpc<A> {
 				this.#deliver(
 					peerKey,
 					'ok' in result
-						? internal.pipeConnected(this.#meBytes, peerBytes, id, result.ok)
-						: internal.pipeFailed(this.#meBytes, peerBytes, id, result.error),
+						? internal.pipeConnected(id, result.ok)
+						: internal.pipeFailed(id, result.error),
 				);
 			},
 		};
@@ -850,7 +828,7 @@ export class Rpc<A> {
 			this.#park(to, message);
 			return;
 		}
-		if (!outbox.push(message, CONTROL)) {
+		if (!outbox.route(message, local(to), CONTROL)) {
 			this.#park(to, message);
 		}
 	}
@@ -873,7 +851,7 @@ export class Rpc<A> {
 		this.#parked.delete(to);
 		log.debug(`route appeared, sending ${held.length} held messages`);
 		while (held.length > 0) {
-			if (!outbox.push(held[0], CONTROL)) {
+			if (!outbox.route(held[0], local(to), CONTROL)) {
 				this.#parked.set(to, held);
 				return false;
 			}
@@ -910,38 +888,25 @@ export class Rpc<A> {
 					this.#onUnreachable(event.to);
 					break;
 				case 'advertise':
-					this.#sendRoute(
-						event.neighbor,
-						internal.addForwarded(
-							this.#meBytes,
-							bytesOf(event.neighbor),
-							bytesOf(event.to),
-							event.rtt,
-							event.path.map(bytesOf),
-						),
-					);
+					this.#advertise(event.neighbor, event.to, event.rtt, event.path);
 					break;
-				case 'update':
-					this.#sendRoute(
-						event.neighbor,
-						internal.updateForwarded(
-							this.#meBytes,
-							bytesOf(event.neighbor),
-							bytesOf(event.to),
-							event.rtt,
-							event.path.map(bytesOf),
-						),
-					);
+				case 'update': {
+					const index = this.#connections.get(event.neighbor)?.outbox
+						.assigned(event.to);
+					if (index !== undefined) {
+						this.#sendRoute(
+							event.neighbor,
+							internal.updateForwarded(
+								index,
+								event.rtt,
+								event.path.map(bytesOf),
+							),
+						);
+					}
 					break;
+				}
 				case 'withdraw':
-					this.#sendRoute(
-						event.neighbor,
-						internal.removeForwarded(
-							this.#meBytes,
-							bytesOf(event.neighbor),
-							bytesOf(event.to),
-						),
-					);
+					this.#withdraw(event.neighbor, event.to);
 					break;
 			}
 		}
@@ -956,6 +921,151 @@ export class Rpc<A> {
 				waiter.resolve();
 			}
 		}
+	}
+
+	#nextRequestId(): number {
+		while (true) {
+			this.#lastRequestId = this.#lastRequestId % MAX_REQUEST_ID + 1;
+			const id = this.#lastRequestId;
+			if (this.#responses.has(id)) {
+				continue;
+			}
+			let acking = false;
+			for (const connection of this.#connections.values()) {
+				acking ||= connection.acks.has(id);
+			}
+			if (!acking) {
+				return id;
+			}
+		}
+	}
+
+	#advertise(neighbor: Key, to: Key, rtt: number, path: Key[]): void {
+		const index = this.#connections.get(neighbor)?.outbox.assign(to);
+		if (index === undefined) {
+			if (this.#connections.has(neighbor)) {
+				log.warn('no free address index, route waits for one');
+			}
+			return;
+		}
+		this.#sendRoute(
+			neighbor,
+			internal.addForwarded(index, bytesOf(to), rtt, path.map(bytesOf)),
+		);
+	}
+
+	#withdraw(neighbor: Key, to: Key): void {
+		const connection = this.#connections.get(neighbor);
+		const withdrawn = connection?.outbox.withdraw(to);
+		if (connection === undefined || withdrawn === undefined) {
+			return;
+		}
+		const rid = this.#nextRequestId();
+		connection.acks.set(rid, withdrawn);
+		this.#sendRoute(neighbor, internal.removeForwarded(withdrawn.index, rid));
+	}
+
+	#acked(connection: Connection, rid: number): boolean {
+		const withdrawn = connection.acks.get(rid);
+		if (withdrawn === undefined) {
+			return false;
+		}
+		connection.acks.delete(rid);
+		withdrawn.flushed.then((flushed) => {
+			if (flushed) {
+				this.#indexDrained(connection, withdrawn.index);
+			}
+		});
+		return true;
+	}
+
+	#indexDrained(connection: Connection, index: number): void {
+		if (this.#connections.get(connection.key) !== connection) {
+			return;
+		}
+		let freed = index;
+		while (true) {
+			const reused = connection.outbox.release(freed);
+			if (reused === undefined) {
+				return;
+			}
+			const [to, assigned] = reused;
+			const told = this.#set.told(connection.key, to);
+			if (told !== undefined) {
+				this.#sendRoute(
+					connection.key,
+					internal.addForwarded(
+						assigned,
+						bytesOf(to),
+						told.rtt,
+						told.path.map(bytesOf),
+					),
+				);
+				return;
+			}
+			const unused = connection.outbox.withdraw(to);
+			if (unused === undefined) {
+				return;
+			}
+			freed = unused.index;
+		}
+	}
+
+	#removedForwarded(connection: Connection, index: number, rid: number): void {
+		const { to, flushed } = connection.outbox.forget(index);
+		if (to === undefined) {
+			log.warn(`peer withdrew unknown address index ${index}`);
+		} else {
+			this.#apply(this.#set.withdrawn(connection.key, to));
+		}
+		flushed.then((flushed) => {
+			if (flushed) {
+				connection.outbox.push(
+					internal.response(rid, null, EMPTY),
+					CONTROL,
+				);
+			}
+		});
+	}
+
+	#handleRoute(
+		connection: Connection,
+		incoming: internal.Incoming,
+		rid: number | null,
+	): void {
+		const source = connection.key;
+		if (incoming.kind === 'add_forwarded' && rid === null) {
+			const to = keyOf(incoming.to);
+			if (!connection.outbox.learn(incoming.index, to)) {
+				log.warn(`peer advertised unusable address index ${incoming.index}`);
+				return;
+			}
+			this.#apply(
+				this.#set.advertised(
+					source,
+					to,
+					incoming.rtt,
+					incoming.path.map(keyOf),
+				),
+			);
+			return;
+		}
+		if (incoming.kind === 'update_forwarded' && rid === null) {
+			const to = connection.outbox.learned(incoming.index);
+			if (to === undefined) {
+				log.warn(`peer updated unknown address index ${incoming.index}`);
+				return;
+			}
+			this.#apply(
+				this.#set.updated(source, to, incoming.rtt, incoming.path.map(keyOf)),
+			);
+			return;
+		}
+		if (incoming.kind === 'remove_forwarded' && rid !== null) {
+			this.#removedForwarded(connection, incoming.index, rid);
+			return;
+		}
+		log.warn('peer sent a malformed route message');
 	}
 
 	#sendRoute(neighbor: Key, message: Uint8Array): void {
@@ -1095,7 +1205,7 @@ export class Rpc<A> {
 		}
 		this.#deliver(
 			source,
-			internal.pipeFrame(this.#meBytes, bytesOf(source), id, !fromOfferer, {
+			internal.pipeFrame(id, !fromOfferer, {
 				kind: 'reset',
 				error: 'no such pipe',
 			}),
@@ -1120,27 +1230,8 @@ export class Rpc<A> {
 	#handleInternal(source: Key, incoming: internal.Incoming): void {
 		switch (incoming.kind) {
 			case 'add_forwarded':
-				this.#apply(
-					this.#set.advertised(
-						source,
-						keyOf(incoming.to),
-						incoming.rtt,
-						incoming.path.map(keyOf),
-					),
-				);
-				return;
 			case 'update_forwarded':
-				this.#apply(
-					this.#set.updated(
-						source,
-						keyOf(incoming.to),
-						incoming.rtt,
-						incoming.path.map(keyOf),
-					),
-				);
-				return;
 			case 'remove_forwarded':
-				this.#apply(this.#set.withdrawn(source, keyOf(incoming.to)));
 				return;
 			case 'cancel_request': {
 				const runKey = `${incoming.rid}:${source}`;
@@ -1186,7 +1277,7 @@ export class Rpc<A> {
 		}
 	}
 
-	#enqueue(source: Key, message: Uint8Array): Promise<void> {
+	#enqueue(source: Connection, message: Uint8Array): Promise<void> {
 		return new Promise((done) => {
 			this.#incoming.push([source, message, done]);
 			if (!this.#processing) {
@@ -1219,17 +1310,21 @@ export class Rpc<A> {
 	#respond(
 		rid: number,
 		to: Key,
-		toBytes: Uint8Array,
 		error: string | null,
 		body: Uint8Array,
 	): void {
-		this.#deliver(
-			to,
-			internal.response(rid, this.#meBytes, toBytes, error, body),
-		);
+		this.#deliver(to, internal.response(rid, error, body));
 	}
 
-	#handle(packetSource: Key, message: Uint8Array): Promise<void> | undefined {
+	#handle(
+		connection: Connection,
+		message: Uint8Array,
+	): Promise<void> | undefined {
+		const packetSource = connection.key;
+		if (this.#connections.get(packetSource) !== connection) {
+			log.debug('message from a replaced connection');
+			return;
+		}
 		let header: Header.Ty;
 		try {
 			header = internal.decodeBody(message, Header.deserialize);
@@ -1237,15 +1332,37 @@ export class Rpc<A> {
 			log.warn('malformed incoming packet', e);
 			return;
 		}
+		const [senderIndex, receiverIndex] = packet.indexes(header);
+		const senderKey = senderIndex === PEER
+			? packetSource
+			: connection.outbox.learned(senderIndex);
+		const receiverKey = receiverIndex === PEER
+			? this.#meKey
+			: connection.outbox.addressed(receiverIndex);
+		if (senderKey === undefined || receiverKey === undefined) {
+			log.debug(
+				`unknown address index ${senderIndex} -> ${receiverIndex} in a message`,
+			);
+			return;
+		}
+		const transit: Addressing = {
+			kind: 'transit',
+			sender: senderKey,
+			receiver: receiverKey,
+		};
 		if (header.kind === 'response') {
 			const response = header.value;
-			const from = keyOf(response.from);
-			const origin = keyOf(response.to);
+			const from = senderKey;
+			const origin = receiverKey;
 			if (!this.#set.mayBeForwarderFor(packetSource, from)) {
 				log.warn('response came through a peer which can not forward it');
 				return;
 			}
 			if (origin === this.#meKey) {
+				const rid = Number(response.rid);
+				if (senderIndex === PEER && this.#acked(connection, rid)) {
+					return;
+				}
 				this.#completeResponse(
 					from,
 					Number(response.rid),
@@ -1260,14 +1377,12 @@ export class Rpc<A> {
 				log.warn('could not forward a response');
 				return;
 			}
-			if (!forwarder.outbox.push(message, CONTROL)) {
+			if (!forwarder.outbox.route(message, transit, CONTROL)) {
 				log.warn('failed to forward');
 			}
 			return;
 		}
 		const request = header.value;
-		const senderKey = keyOf(request.sender);
-		const receiverKey = keyOf(request.receiver);
 		const rid = request.rid === null ? null : Number(request.rid);
 		if (!this.#set.mayBeForwarderFor(packetSource, senderKey)) {
 			log.warn('request came through a peer which can not forward it');
@@ -1280,7 +1395,6 @@ export class Rpc<A> {
 					this.#respond(
 						rid,
 						senderKey,
-						request.sender,
 						'could not forward message: no connection',
 						EMPTY,
 					);
@@ -1289,42 +1403,60 @@ export class Rpc<A> {
 				return;
 			}
 			if (internal.isDatagram(request.service, request.method)) {
-				forwarder.outbox.tryPushBulk(
-					internal.datagramFlow(request.sender, request.receiver),
+				forwarder.outbox.tryRouteBulk(
+					internal.datagramFlow(senderKey, receiverKey),
 					message,
+					transit,
 				);
 				return;
 			}
 			const lane = internal.forwardLane(
 				request.service,
 				request.method,
-				request.sender,
-				request.receiver,
+				senderKey,
+				receiverKey,
 				request.body,
 			);
-			if (!forwarder.outbox.push(message, lane)) {
+			if (!forwarder.outbox.route(message, transit, lane)) {
 				log.warn('failed to forward');
+				if (rid !== null) {
+					this.#respond(
+						rid,
+						senderKey,
+						'could not forward message: no connection',
+						EMPTY,
+					);
+				}
 			}
 			return;
 		}
+		const senderBytes = bytesOf(senderKey);
 		let sender: A;
 		try {
-			sender = this.#decodeAddress(request.sender);
+			sender = this.#decodeAddress(senderBytes);
 		} catch (e) {
 			log.warn('malformed sender address', e);
 			return;
 		}
 		const { service, method } = request;
 		if (service === internal.ID) {
-			if (rid !== null) {
-				log.warn('peer sent a request to the internal service', sender);
-				return;
-			}
 			let incoming: internal.Incoming;
 			try {
 				incoming = internal.decode(method, request.body);
 			} catch (e) {
 				log.warn('malformed internal notification', sender, e);
+				return;
+			}
+			if (internal.isRoute(method)) {
+				if (senderIndex !== PEER) {
+					log.warn('route message relayed by another peer', sender);
+					return;
+				}
+				this.#handleRoute(connection, incoming, rid);
+				return;
+			}
+			if (rid !== null) {
+				log.warn('peer sent a request to the internal service', sender);
 				return;
 			}
 			if (incoming.kind === 'datagram') {
@@ -1348,11 +1480,11 @@ export class Rpc<A> {
 			this,
 			sender,
 			senderKey,
-			request.sender,
+			senderBytes,
 			request.body,
 		);
 		if (endpoint?.kind === 'request' && rid !== null) {
-			this.#runRequest(endpoint, sender, senderKey, request.sender, rid, call);
+			this.#runRequest(endpoint, sender, senderKey, rid, call);
 			return;
 		}
 		if (endpoint?.kind === 'notification' && rid === null) {
@@ -1373,7 +1505,6 @@ export class Rpc<A> {
 			this.#respond(
 				rid,
 				senderKey,
-				request.sender,
 				`no handler defined for ${hex(service)}/${method}`,
 				EMPTY,
 			);
@@ -1394,7 +1525,6 @@ export class Rpc<A> {
 		this.#respond(
 			rid!,
 			senderKey,
-			request.sender,
 			`${hex(service)}/${method} is a notification`,
 			EMPTY,
 		);
@@ -1404,7 +1534,6 @@ export class Rpc<A> {
 		endpoint: { cancellable: boolean; handler: RequestHandler<A> },
 		sender: A,
 		senderKey: Key,
-		senderBytes: Uint8Array,
 		rid: number,
 		call: Call<A>,
 	): void {
@@ -1432,9 +1561,9 @@ export class Rpc<A> {
 			}
 			if (encoded !== null) {
 				this.#registerResources(senderKey, encoded.parked);
-				this.#respond(rid, senderKey, senderBytes, null, encoded.body);
+				this.#respond(rid, senderKey, null, encoded.body);
 			} else {
-				this.#respond(rid, senderKey, senderBytes, error, EMPTY);
+				this.#respond(rid, senderKey, error, EMPTY);
 			}
 		})();
 	}

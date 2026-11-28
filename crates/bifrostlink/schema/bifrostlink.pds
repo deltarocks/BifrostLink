@@ -1,8 +1,14 @@
 @scalar u8 @encoding be
 def_native(u8);
 
+@scalar u16 @encoding be
+def_native(u16);
+
 @scalar u32 @encoding be
 def_native(u32);
+
+@view borrow
+def_native(addressIndex);
 
 @scalar bool @encoding be
 def_native(bool);
@@ -103,8 +109,8 @@ def(Header) {
 	export;
 } => union(Tag: u8) {
 	variant(request, match: 0) => container {
-		field(sender) => Address;
-		field(receiver) => Address;
+		field(sender) => addressIndex;
+		field(receiver) => addressIndex;
 		field(service) => u32;
 		field(method) => varint;
 		field(rid) => option => varint;
@@ -113,8 +119,8 @@ def(Header) {
 
 	variant(response, match: 1) => container {
 		field(rid) => varint;
-		field(from) => Address;
-		field(to) => Address;
+		field(from) => addressIndex;
+		field(to) => addressIndex;
 		field(error) => option => pstring(Count: varint);
 		field(body) => restBuffer;
 	};
@@ -179,20 +185,21 @@ def(PipeCarrierHello) {
 namespace(bifrostlink) {
 	service(Internal) {
 		notification(add_forwarded, id: 0) {
+			field(index) => u16;
 			field(to) => Address;
 			field(rtt) => varint;
 			field(path) => array(Count: varint) => Address;
 		};
 
 		notification(update_forwarded, id: 1) {
-			field(to) => Address;
+			field(index) => u16;
 			field(rtt) => varint;
 			field(path) => array(Count: varint) => Address;
 		};
 
-		notification(remove_forwarded, id: 2) {
-			field(to) => Address;
-		};
+		request(remove_forwarded, id: 2) {
+			field(index) => u16;
+		} => void;
 
 		notification(cancel_request, id: 3) {
 			field(rid) => varint;

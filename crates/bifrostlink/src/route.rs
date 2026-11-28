@@ -197,6 +197,11 @@ where
 		out
 	}
 
+	pub fn told(&self, neighbor: &Address, to: &Address) -> Option<(Rtt, Vec<Address>)> {
+		let route = self.neighbors.get(neighbor)?.told.get(to)?;
+		Some((route.rtt, route.path.clone()))
+	}
+
 	pub fn has(&self, address: &Address) -> bool {
 		self.routes.contains_key(address)
 	}

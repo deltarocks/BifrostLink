@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -5,12 +6,15 @@ use tokio::sync::mpsc::{Sender, UnboundedSender};
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
-use crate::{AddressT, Port, event::RootEvent, outbox::Outbox, util::AbortOnDrop};
+use crate::outbox::{Barrier, Outbox};
+use crate::packet::RequestId;
+use crate::{AddressT, Port, event::RootEvent, util::AbortOnDrop};
 
 #[derive(Debug)]
 pub struct Connection<Address> {
 	pub(crate) address: Address,
-	pub(crate) outbox: Arc<Outbox>,
+	pub(crate) outbox: Arc<Outbox<Address>>,
+	pub(crate) acks: HashMap<RequestId, (u16, Barrier)>,
 	/// Sender part of a deconstructed port
 	port_sender: Sender<Bytes>,
 	#[allow(dead_code)]
@@ -25,6 +29,7 @@ impl<Address: AddressT> Connection<Address> {
 		address: Address,
 		port: Port,
 		output: UnboundedSender<RootEvent<Address>>,
+		capacity: u16,
 	) -> Self {
 		let Port {
 			sender,
@@ -32,7 +37,7 @@ impl<Address: AddressT> Connection<Address> {
 			abort_handle: port_abort,
 		} = port;
 
-		let outbox = Arc::new(Outbox::default());
+		let outbox = Arc::new(Outbox::new(address.clone(), capacity));
 		let packet_source = address.clone();
 		let join_handle = tokio::task::spawn({
 			let outbox = outbox.clone();
@@ -49,6 +54,7 @@ impl<Address: AddressT> Connection<Address> {
 					if let Err(e) = output.send(
 						ConnectionMessage {
 							packet_source: packet_source.clone(),
+							link: outbox.clone(),
 							message: input,
 							done,
 						}
@@ -95,6 +101,7 @@ impl<Address: AddressT> Connection<Address> {
 		Self {
 			address,
 			outbox,
+			acks: HashMap::new(),
 			port_sender: sender,
 			port_abort,
 			abort,
@@ -118,6 +125,7 @@ pub struct ConnectionMessage<Address> {
 	/// Direct connection, which was sent this message
 	/// Not the one, from which the message is originally set from
 	pub(crate) packet_source: Address,
+	pub(crate) link: Arc<Outbox<Address>>,
 	pub(crate) message: Bytes,
 	pub(crate) done: oneshot::Sender<()>,
 }

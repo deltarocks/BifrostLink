@@ -35,7 +35,6 @@ export interface SessionHost {
 	carrierUsable(name: string, peer: string): boolean;
 	removeSession(key: string): void;
 	pipeFrame(
-		peer: string,
 		id: ResourceId,
 		fromOfferer: boolean,
 		frame: Frame,
@@ -365,13 +364,13 @@ export function spawn(shared: Shared, link: Link): () => void {
 			const [carrier, frame] = next;
 			if (carrier === INBAND) {
 				const message = link.host.pipeFrame(
-					link.peer,
 					link.id,
 					link.role === 'offerer',
 					frame,
 				);
-				outbox!.push(
+				outbox!.route(
 					message,
+					{ kind: 'local', to: link.peer },
 					frames.isBulk(frame) ? { kind: 'bulk', flow } : CONTROL,
 				);
 			} else {

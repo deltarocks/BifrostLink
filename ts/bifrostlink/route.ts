@@ -142,6 +142,13 @@ export class RouteSet<K> {
 		return out;
 	}
 
+	told(neighbor: K, to: K): { rtt: number; path: K[] } | undefined {
+		const route = this.#neighbors.get(neighbor)?.told.get(to);
+		return route === undefined
+			? undefined
+			: { rtt: route.rtt, path: [...route.path] };
+	}
+
 	has(address: K): boolean {
 		return this.#routes.has(address);
 	}
