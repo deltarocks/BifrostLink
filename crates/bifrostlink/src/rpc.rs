@@ -2131,6 +2131,38 @@ impl<C: Config> Rpc<C> {
 	}
 
 	#[cfg(test)]
+	pub(crate) fn sim_state(&self) -> crate::sim::NodeState<C::Address> {
+		let inner = self.inner.read().expect("read");
+		let destinations = inner.set.destinations();
+		crate::sim::NodeState {
+			links: inner
+				.connections
+				.iter()
+				.map(|c| {
+					let link = crate::sim::LinkState {
+						table: c.outbox.table_state(),
+						acks: c.acks.len(),
+						told: inner.set.told_to(&c.address),
+						closed: c.is_closed(),
+					};
+					(c.address.clone(), link)
+				})
+				.collect(),
+			next_hops: destinations
+				.iter()
+				.filter_map(|to| Some((to.clone(), inner.set.next_hop(to)?)))
+				.collect(),
+			routes: destinations,
+			parked: inner
+				.parked
+				.iter()
+				.filter(|(_, held)| !held.is_empty())
+				.map(|(to, _)| to.clone())
+				.collect(),
+		}
+	}
+
+	#[cfg(test)]
 	pub(crate) fn set_index_capacity(&self, capacity: u16) {
 		self.inner.write().expect("write").index_capacity = capacity;
 	}

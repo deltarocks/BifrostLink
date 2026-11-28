@@ -393,6 +393,7 @@ impl PipeAccept {
 				}
 			});
 			let event = tokio::select! {
+				biased;
 				next = next => Event::Candidate(next),
 				outcome = self.outcome.recv(), if outcome_open => Event::Outcome(outcome),
 			};

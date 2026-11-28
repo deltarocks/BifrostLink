@@ -44,8 +44,9 @@ impl<Address: AddressT> Connection<Address> {
 			async move {
 				loop {
 					let input = tokio::select! {
-						input = receiver.recv() => input,
+						biased;
 						_ = outbox.closed() => None,
+						input = receiver.recv() => input,
 					};
 					let Some(input) = input else {
 						break;
@@ -64,8 +65,9 @@ impl<Address: AddressT> Connection<Address> {
 						break;
 					}
 					tokio::select! {
-						_ = processed => {}
+						biased;
 						_ = outbox.closed() => break,
+						_ = processed => {}
 					}
 				}
 				if outbox.overflowed() {

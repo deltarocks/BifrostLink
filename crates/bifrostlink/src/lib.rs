@@ -49,6 +49,8 @@ mod generated;
 pub mod __private;
 
 #[cfg(test)]
+mod sim;
+#[cfg(test)]
 mod testing;
 
 // pub use polling::notification::PollingNotification;

@@ -31,3 +31,9 @@ test:
 	cargo test --workspace
 	cargo build -p bifrostlink-ports --example interop_peer
 	deno test --allow-run --allow-read --allow-env ts
+
+sim seeds="500" seed="1":
+	MADSIM_TEST_SEED={{seed}} MADSIM_TEST_NUM={{seeds}} MADSIM_TEST_JOBS={{num_cpus()}} RUSTFLAGS="--cfg madsim" CARGO_TARGET_DIR=target/madsim cargo test -p bifrostlink --lib sim::
+
+sim-determinism seed="1":
+	MADSIM_TEST_SEED={{seed}} MADSIM_TEST_CHECK_DETERMINISM=1 RUSTFLAGS="--cfg madsim" CARGO_TARGET_DIR=target/madsim cargo test -p bifrostlink --lib

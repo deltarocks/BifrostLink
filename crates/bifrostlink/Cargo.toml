@@ -17,6 +17,8 @@ futures.workspace = true
 rand.workspace = true
 pds-bytes-runtime.workspace = true
 tracing.workspace = true
+
+[target.'cfg(not(madsim))'.dependencies]
 tokio = { workspace = true, features = [
 	"rt",
 	"io-util",
@@ -26,8 +28,24 @@ tokio = { workspace = true, features = [
 	"time",
 ] }
 
-[dev-dependencies]
-tokio = { workspace = true, features = ["time"] }
+[target.'cfg(madsim)'.dependencies]
+tokio = { package = "madsim-tokio", version = "0.2.30", features = [
+	"rt",
+	"io-util",
+	"process",
+	"sync",
+	"macros",
+	"time",
+] }
+
+[target.'cfg(not(madsim))'.dev-dependencies]
+tokio = { workspace = true, features = ["time", "test-util"] }
+
+[target.'cfg(madsim)'.dev-dependencies]
+madsim = "0.2.34"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(madsim)"] }
 
 [features]
 polling = []

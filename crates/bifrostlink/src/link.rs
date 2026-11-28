@@ -123,6 +123,34 @@ where
 	pub(crate) fn via(&self, to: &Address) -> Option<u16> {
 		self.theirs.get(to).copied()
 	}
+
+	#[cfg(test)]
+	pub(crate) fn state(&self) -> TableState<Address> {
+		TableState {
+			live: self
+				.slots
+				.iter()
+				.filter(|(_, slot)| !slot.draining)
+				.map(|(index, slot)| (*index, slot.address.clone()))
+				.collect(),
+			draining: self.slots.values().filter(|slot| slot.draining).count(),
+			waiting: self.waiting.iter().cloned().collect(),
+			learned: self
+				.learned
+				.iter()
+				.map(|(index, to)| (*index, to.clone()))
+				.collect(),
+		}
+	}
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct TableState<Address> {
+	pub(crate) live: std::collections::BTreeMap<u16, Address>,
+	pub(crate) draining: usize,
+	pub(crate) waiting: Vec<Address>,
+	pub(crate) learned: std::collections::BTreeMap<u16, Address>,
 }
 
 #[cfg(test)]

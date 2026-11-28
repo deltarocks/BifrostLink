@@ -411,6 +411,7 @@ async fn drive<C: Config>(shared: Arc<Shared>, link: Link<C>) {
 			.min();
 		let budget = outbox.filter(|o| !o.bulk_writable(flow));
 		tokio::select! {
+			biased;
 			_ = notified => {}
 			_ = async {
 				match deadline {

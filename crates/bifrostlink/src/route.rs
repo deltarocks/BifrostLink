@@ -214,6 +214,19 @@ where
 		})
 	}
 
+	#[cfg(test)]
+	pub(crate) fn destinations(&self) -> Vec<Address> {
+		self.routes.keys().cloned().collect()
+	}
+
+	#[cfg(test)]
+	pub(crate) fn told_to(&self, neighbor: &Address) -> Vec<Address> {
+		self.neighbors
+			.get(neighbor)
+			.map(|n| n.told.keys().cloned().collect())
+			.unwrap_or_default()
+	}
+
 	pub fn learned_from(&self, neighbor: &Address, to: &Address) -> bool {
 		self.routes
 			.get(to)

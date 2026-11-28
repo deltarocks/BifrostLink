@@ -311,6 +311,11 @@ where
 			.learn(index, to)
 	}
 
+	#[cfg(test)]
+	pub(crate) fn table_state(&self) -> crate::link::TableState<Address> {
+		self.state.lock().expect("not poisoned").table.state()
+	}
+
 	pub(crate) fn learned(&self, index: u16) -> Option<Address> {
 		let state = self.state.lock().expect("not poisoned");
 		state.table.learned(index).cloned()

@@ -293,6 +293,7 @@ pub fn connect_throttled(per_message: Duration) -> (Port, Port) {
 			}
 		};
 		tokio::select! {
+			biased;
 			_ = up => {}
 			_ = down => {}
 		}
@@ -300,6 +301,7 @@ pub fn connect_throttled(per_message: Duration) -> (Port, Port) {
 	let port_b = Port::new(move |mut rx, tx| async move {
 		loop {
 			tokio::select! {
+				biased;
 				msg = rx.recv() => match msg { Some(m) => { let _ = b_out.send(m); }, None => break },
 				msg = a_out_rx.recv() => match msg { Some(m) => { let _ = tx.send(m).await; }, None => break },
 			}
@@ -315,6 +317,7 @@ pub fn connect() -> (Port, Port) {
 	let port_a = Port::new(move |mut rx, tx| async move {
 		loop {
 			tokio::select! {
+				biased;
 				msg = rx.recv() => match msg { Some(m) => { let _ = a_out.send(m); }, None => break },
 				msg = b_out_rx.recv() => match msg { Some(m) => { let _ = tx.send(m).await; }, None => break },
 			}
@@ -323,6 +326,7 @@ pub fn connect() -> (Port, Port) {
 	let port_b = Port::new(move |mut rx, tx| async move {
 		loop {
 			tokio::select! {
+				biased;
 				msg = rx.recv() => match msg { Some(m) => { let _ = b_out.send(m); }, None => break },
 				msg = a_out_rx.recv() => match msg { Some(m) => { let _ = tx.send(m).await; }, None => break },
 			}
