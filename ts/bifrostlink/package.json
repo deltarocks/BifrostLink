@@ -22,7 +22,8 @@
 		"@deltarocks/pds-bytes-runtime": "catalog:"
 	},
 	"devDependencies": {
-		"@std/assert": "catalog:"
+		"@std/assert": "catalog:",
+		"@std/random": "catalog:"
 	},
 	"publishConfig": {
 		"access": "public",

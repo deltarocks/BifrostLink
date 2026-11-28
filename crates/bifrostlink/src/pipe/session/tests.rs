@@ -1,30 +1,14 @@
 use std::time::{Duration, Instant};
 
+use rand::rngs::StdRng;
+use rand::{Rng as _, RngCore as _, SeedableRng as _};
+
 use super::{CarrierId, Events, Frame, Read, Session, SessionConfig, Write};
 
-struct Rng(u64);
-
-impl Rng {
-	fn new(seed: u64) -> Self {
-		Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
-	}
-	fn next(&mut self) -> u64 {
-		let mut x = self.0;
-		x ^= x << 13;
-		x ^= x >> 7;
-		x ^= x << 17;
-		self.0 = x;
-		x
-	}
-	fn below(&mut self, n: u64) -> u64 {
-		if n == 0 { 0 } else { self.next() % n }
-	}
-	fn chance(&mut self, permille: u64) -> bool {
-		self.below(1000) < permille
-	}
-	fn bytes(&mut self, n: usize) -> Vec<u8> {
-		(0..n).map(|_| self.next() as u8).collect()
-	}
+fn bytes(rng: &mut StdRng, n: usize) -> Vec<u8> {
+	let mut out = vec![0u8; n];
+	rng.fill_bytes(&mut out);
+	out
 }
 
 #[derive(Clone)]
@@ -80,17 +64,21 @@ struct Link {
 }
 
 impl Link {
-	fn push(&mut self, lane: usize, frame: Frame, now: Instant, rng: &mut Rng) {
+	fn push(&mut self, lane: usize, frame: Frame, now: Instant, rng: &mut StdRng) {
 		let impair = &self.impair;
 		let lane = &mut self.lanes[lane];
 		if matches!(frame, Frame::Data { .. }) && lane.drop_next_data {
 			lane.drop_next_data = false;
 			return;
 		}
-		if rng.chance(impair.drop) {
+		if rng.random_range(0..1000u64) < impair.drop {
 			return;
 		}
-		let copies = if rng.chance(impair.dup) { 2 } else { 1 };
+		let copies = if rng.random_range(0..1000u64) < impair.dup {
+			2
+		} else {
+			1
+		};
 		for _ in 0..copies {
 			let size = frame_size(&frame);
 			let start = lane.busy_until.map_or(now, |busy| busy.max(now));
@@ -102,7 +90,7 @@ impl Link {
 			}
 			let busy = start + transmit;
 			lane.busy_until = Some(busy);
-			let jitter = rng.below(impair.jitter_ms + 1);
+			let jitter = rng.random_range(0..(impair.jitter_ms + 1));
 			let at = busy + Duration::from_millis(impair.delay_ms + jitter);
 			lane.queued += size;
 			lane.seq += 1;
@@ -110,7 +98,7 @@ impl Link {
 		}
 	}
 
-	fn pop(&mut self, lane: usize, now: Instant, rng: &mut Rng) -> Option<Frame> {
+	fn pop(&mut self, lane: usize, now: Instant, rng: &mut StdRng) -> Option<Frame> {
 		let reorder = self.impair.reorder;
 		let lane = &mut self.lanes[lane];
 		let ready: Vec<usize> = (0..lane.queue.len())
@@ -120,7 +108,7 @@ impl Link {
 			return None;
 		}
 		let pick = if reorder {
-			ready[rng.below(ready.len() as u64) as usize]
+			ready[rng.random_range(0..(ready.len() as u64)) as usize]
 		} else {
 			*ready
 				.iter()
@@ -218,7 +206,7 @@ struct Net {
 	start: Instant,
 	now: Instant,
 	step: u64,
-	rng: Rng,
+	rng: StdRng,
 	max_window: u64,
 	ends: [End; 2],
 	links: Vec<Link>,
@@ -232,7 +220,7 @@ impl Net {
 			start: now,
 			now,
 			step: 0,
-			rng: Rng::new(seed),
+			rng: StdRng::seed_from_u64(seed),
 			max_window: cfg.max_window,
 			ends: [End::new(cfg.clone(), now, a), End::new(cfg, now, b)],
 			links: Vec::new(),
@@ -402,8 +390,8 @@ fn cfg() -> SessionConfig {
 }
 
 fn payloads(seed: u64, a: usize, b: usize) -> (Vec<u8>, Vec<u8>) {
-	let mut rng = Rng::new(seed ^ 0xfeed);
-	(rng.bytes(a), rng.bytes(b))
+	let mut rng = StdRng::seed_from_u64(seed ^ 0xfeed);
+	(bytes(&mut rng, a), bytes(&mut rng, b))
 }
 
 #[test]
@@ -900,8 +888,8 @@ fn unpaced_carriers_are_not_limited() {
 
 #[test]
 fn bulk_after_small_exchanges_starts_fast() {
-	let mut rng = Rng::new(19);
-	let first = rng.bytes(1 << 20);
+	let mut rng = StdRng::seed_from_u64(19);
+	let first = bytes(&mut rng, 1 << 20);
 	let mut net = Net::new(bloat_cfg(true), 19, first, Vec::new());
 	net.ends[0].finish = false;
 	net.add_link(
@@ -920,13 +908,13 @@ fn bulk_after_small_exchanges_starts_fast() {
 		let first_done = net.ends[1].got.len() >= 1 << 20;
 		if first_done && second_start.is_none() {
 			if step % 20 == 0 && net.ends[0].out.len() < (1 << 20) + 100 * 64 {
-				let small = net.rng.bytes(64);
+				let small = bytes(&mut net.rng, 64);
 				net.ends[0].out.extend_from_slice(&small);
 			}
 			if net.ends[0].out.len() >= (1 << 20) + 100 * 64
 				&& net.ends[1].got.len() == net.ends[0].out.len()
 			{
-				let bulk = net.rng.bytes(4 << 20);
+				let bulk = bytes(&mut net.rng, 4 << 20);
 				net.ends[0].out.extend_from_slice(&bulk);
 				net.ends[0].finish = true;
 				second_start = Some(step);
@@ -986,22 +974,22 @@ fn randomized() {
 		.and_then(|s| s.parse().ok())
 		.unwrap_or(0);
 	for seed in first..seeds {
-		let mut rng = Rng::new(seed);
-		let one_way = rng.chance(200);
+		let mut rng = StdRng::seed_from_u64(seed);
+		let one_way = rng.random_range(0..1000u64) < 200;
 		let (a, b) = payloads(
 			seed,
-			rng.below(160 << 10) as usize,
+			rng.random_range(0..(160 << 10)) as usize,
 			if one_way {
 				0
 			} else {
-				rng.below(160 << 10) as usize
+				rng.random_range(0..(160 << 10)) as usize
 			},
 		);
-		let window = [16u64 << 10, 64 << 10, 256 << 10][rng.below(3) as usize];
+		let window = [16u64 << 10, 64 << 10, 256 << 10][rng.random_range(0..3) as usize];
 		let cfg = SessionConfig {
 			window,
-			max_window: window << rng.below(3),
-			max_frame: (1usize << (10 + rng.below(5))).min(window as usize),
+			max_window: window << rng.random_range(0..3),
+			max_frame: (1usize << (10 + rng.random_range(0..5))).min(window as usize),
 			..cfg()
 		};
 		let mut net = Net::new(cfg, seed, a, b);
@@ -1009,18 +997,18 @@ fn randomized() {
 			net.ends[0].close_after_finish = true;
 			net.ends[1].close_on_eof = true;
 		}
-		net.ends[0].chunk = 1 + rng.below(16 << 10) as usize;
-		net.ends[1].chunk = 1 + rng.below(16 << 10) as usize;
-		net.ends[1].read_every = 1 + rng.below(20);
-		let links = 1 + rng.below(2) as u32;
+		net.ends[0].chunk = 1 + rng.random_range(0..(16 << 10)) as usize;
+		net.ends[1].chunk = 1 + rng.random_range(0..(16 << 10)) as usize;
+		net.ends[1].read_every = 1 + rng.random_range(0..20);
+		let links = 1 + rng.random_range(0..2) as u32;
 		for id in 1..=links {
 			let impair = Impair {
-				drop: rng.below(20),
-				dup: rng.below(50),
-				reorder: rng.chance(300),
-				delay_ms: rng.below(40),
-				jitter_ms: rng.below(10),
-				paced: rng.chance(500),
+				drop: rng.random_range(0..20),
+				dup: rng.random_range(0..50),
+				reorder: rng.random_range(0..1000u64) < 300,
+				delay_ms: rng.random_range(0..40),
+				jitter_ms: rng.random_range(0..10),
+				paced: rng.random_range(0..1000u64) < 500,
 				..Impair::default()
 			};
 			net.add_link(id, if id == 1 { 128 } else { 10 }, impair);
@@ -1035,12 +1023,12 @@ fn randomized() {
 						*slot = None;
 						net.up(id);
 					}
-					None if net.rng.chance(2) => {
-						*slot = Some(step + 1 + net.rng.below(1500));
+					None if net.rng.random_range(0..1000u64) < 2 => {
+						*slot = Some(step + 1 + net.rng.random_range(0..1500));
 						net.down(id);
 					}
-					None if id != 1 && net.rng.chance(2) => {
-						let usable = net.rng.chance(500);
+					None if id != 1 && net.rng.random_range(0..1000u64) < 2 => {
+						let usable = net.rng.random_range(0..1000u64) < 500;
 						net.usable(id, usable);
 					}
 					_ => {}

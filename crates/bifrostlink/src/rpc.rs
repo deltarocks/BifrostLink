@@ -2149,8 +2149,7 @@ impl<C: Config> Rpc<C> {
 	}
 
 	pub fn pipe_pair(&self, hint: &str) -> (Pipe, Pipe) {
-		let mut token = Token::default();
-		getrandom::fill(&mut token).expect("the system provides randomness");
+		let token: Token = rand::random();
 		let (me, tx, this) = {
 			let mut inner = self.inner.write().expect("write");
 			inner.broker.create(token);

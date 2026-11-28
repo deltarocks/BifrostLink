@@ -4,6 +4,7 @@ packages:
 catalog:
   '@deltarocks/pds-bytes-runtime': ^0.2.0
   '@std/assert': jsr:^1.0.19
+  '@std/random': jsr:^0.1.0
 
 catalogMode: strict
 cleanupUnusedCatalogs: true

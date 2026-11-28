@@ -14,7 +14,7 @@ categories.workspace = true
 [dependencies]
 bytes.workspace = true
 futures.workspace = true
-getrandom.workspace = true
+rand.workspace = true
 pds-bytes-runtime.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = [

@@ -1,4 +1,5 @@
 import { assert, assertEquals } from '@std/assert';
+import { type Prng, randomIntegerBetween, randomSeeded } from '@std/random';
 import {
 	type CarrierId,
 	defaultSessionConfig,
@@ -8,56 +9,20 @@ import {
 	type SessionConfig,
 } from './session.ts';
 
-class Rng {
-	private hi: number;
-	private lo: number;
+function below(rng: Prng, n: number): number {
+	return n === 0 ? 0 : randomIntegerBetween(0, n - 1, { prng: rng });
+}
 
-	constructor(seed: number) {
-		const x = ((BigInt(seed) * 0x9e3779b97f4a7c15n) & 0xffffffffffffffffn) |
-			1n;
-		this.hi = Number(x >> 32n);
-		this.lo = Number(x & 0xffffffffn);
-	}
+function chance(rng: Prng, permille: number): boolean {
+	return below(rng, 1000) < permille;
+}
 
-	private step(): void {
-		let hi = this.hi;
-		let lo = this.lo;
-		let sh = (hi << 13) | (lo >>> 19);
-		let sl = lo << 13;
-		hi ^= sh;
-		lo ^= sl;
-		sl = (lo >>> 7) | (hi << 25);
-		sh = hi >>> 7;
-		hi ^= sh;
-		lo ^= sl;
-		sh = (hi << 17) | (lo >>> 15);
-		sl = lo << 17;
-		hi ^= sh;
-		lo ^= sl;
-		this.hi = hi >>> 0;
-		this.lo = lo >>> 0;
+function bytes(rng: Prng, n: number): Uint8Array {
+	const out = new Uint8Array(n);
+	for (let i = 0; i < n; i++) {
+		out[i] = below(rng, 256);
 	}
-
-	below(n: number): number {
-		if (n === 0) {
-			return 0;
-		}
-		this.step();
-		return ((this.hi % n) * (0x100000000 % n) + this.lo) % n;
-	}
-
-	chance(permille: number): boolean {
-		return this.below(1000) < permille;
-	}
-
-	bytes(n: number): Uint8Array {
-		const out = new Uint8Array(n);
-		for (let i = 0; i < n; i++) {
-			this.step();
-			out[i] = this.lo & 0xff;
-		}
-		return out;
-	}
+	return out;
 }
 
 class ByteVec {
@@ -148,17 +113,17 @@ class Link {
 		public impair: Impair,
 	) {}
 
-	push(side: number, frame: Frame, now: number, rng: Rng): void {
+	push(side: number, frame: Frame, now: number, rng: Prng): void {
 		const impair = this.impair;
 		const lane = this.lanes[side];
 		if (frame.kind === 'data' && lane.dropNextData) {
 			lane.dropNextData = false;
 			return;
 		}
-		if (rng.chance(impair.drop)) {
+		if (chance(rng, impair.drop)) {
 			return;
 		}
-		const copies = rng.chance(impair.dup) ? 2 : 1;
+		const copies = chance(rng, impair.dup) ? 2 : 1;
 		const nowUs = now * 1000;
 		for (let i = 0; i < copies; i++) {
 			const size = frameSize(frame);
@@ -173,7 +138,7 @@ class Link {
 			}
 			const busy = start + transmit;
 			lane.busyUntil = busy;
-			const jitter = rng.below(impair.jitterMs + 1);
+			const jitter = below(rng, impair.jitterMs + 1);
 			const at = busy + (impair.delayMs + jitter) * 1000;
 			lane.queued += size;
 			lane.seq += 1;
@@ -181,7 +146,7 @@ class Link {
 		}
 	}
 
-	pop(side: number, now: number, rng: Rng): Frame | null {
+	pop(side: number, now: number, rng: Prng): Frame | null {
 		const lane = this.lanes[side];
 		const nowUs = now * 1000;
 		let pick = -1;
@@ -195,7 +160,7 @@ class Link {
 			if (ready.length === 0) {
 				return null;
 			}
-			pick = ready[rng.below(ready.length)];
+			pick = ready[below(rng, ready.length)];
 		} else {
 			for (let i = 0; i < lane.queue.length; i++) {
 				const q = lane.queue[i];
@@ -292,7 +257,7 @@ class Net {
 	start = START;
 	now = START;
 	step = 0;
-	rng: Rng;
+	rng: Prng;
 	maxWindow: number;
 	ends: [End, End];
 	links: Link[] = [];
@@ -303,7 +268,7 @@ class Net {
 		a: Uint8Array,
 		b: Uint8Array,
 	) {
-		this.rng = new Rng(seed);
+		this.rng = randomSeeded(BigInt(seed));
 		this.maxWindow = cfg.maxWindow;
 		this.ends = [
 			new End({ ...cfg }, this.now, a),
@@ -475,9 +440,9 @@ function payloads(
 	a: number,
 	b: number,
 ): [Uint8Array, Uint8Array] {
-	const rng = new Rng(seed ^ 0xfeed);
-	const first = rng.bytes(a);
-	return [first, rng.bytes(b)];
+	const rng = randomSeeded(BigInt(seed ^ 0xfeed));
+	const first = bytes(rng, a);
+	return [first, bytes(rng, b)];
 }
 
 function envNumber(name: string): number | null {
@@ -836,8 +801,8 @@ Deno.test('unpaced_carriers_are_not_limited', () => {
 });
 
 Deno.test('bulk_after_small_exchanges_starts_fast', () => {
-	const rng = new Rng(19);
-	const first = rng.bytes(1 << 20);
+	const rng = randomSeeded(BigInt(19));
+	const first = bytes(rng, 1 << 20);
 	const net = new Net(bloatCfg(true), 19, first, NONE);
 	net.ends[0].finish = false;
 	net.addLink(1, 128, { ...bloatLink(true), jitterMs: 3 });
@@ -849,14 +814,14 @@ Deno.test('bulk_after_small_exchanges_starts_fast', () => {
 		const firstDone = net.ends[1].got.length >= 1 << 20;
 		if (firstDone && secondStart === null) {
 			if (step % 20 === 0 && net.ends[0].out.length < (1 << 20) + 100 * 64) {
-				const small = net.rng.bytes(64);
+				const small = bytes(net.rng, 64);
 				net.ends[0].out.push(small);
 			}
 			if (
 				net.ends[0].out.length >= (1 << 20) + 100 * 64 &&
 				net.ends[1].got.length === net.ends[0].out.length
 			) {
-				const bulk = net.rng.bytes(4 << 20);
+				const bulk = bytes(net.rng, 4 << 20);
 				net.ends[0].out.push(bulk);
 				net.ends[0].finish = true;
 				secondStart = step;
@@ -901,37 +866,37 @@ Deno.test('randomized', () => {
 	const seeds = envNumber('PIPE_SEEDS') ?? 64;
 	const first = envNumber('PIPE_FIRST') ?? 0;
 	for (let seed = first; seed < seeds; seed++) {
-		const rng = new Rng(seed);
-		const oneWay = rng.chance(200);
+		const rng = randomSeeded(BigInt(seed));
+		const oneWay = chance(rng, 200);
 		const [a, b] = payloads(
 			seed,
-			rng.below(160 << 10),
-			oneWay ? 0 : rng.below(160 << 10),
+			below(rng, 160 << 10),
+			oneWay ? 0 : below(rng, 160 << 10),
 		);
-		const window = [16 << 10, 64 << 10, 256 << 10][rng.below(3)];
+		const window = [16 << 10, 64 << 10, 256 << 10][below(rng, 3)];
 		const c: SessionConfig = {
 			...cfg(),
 			window,
-			maxWindow: window << rng.below(3),
-			maxFrame: Math.min(1 << (10 + rng.below(5)), window),
+			maxWindow: window << below(rng, 3),
+			maxFrame: Math.min(1 << (10 + below(rng, 5)), window),
 		};
 		const net = new Net(c, seed, a, b);
 		if (oneWay) {
 			net.ends[0].closeAfterFinish = true;
 			net.ends[1].closeOnEof = true;
 		}
-		net.ends[0].chunk = 1 + rng.below(16 << 10);
-		net.ends[1].chunk = 1 + rng.below(16 << 10);
-		net.ends[1].readEvery = 1 + rng.below(20);
-		const links = 1 + rng.below(2);
+		net.ends[0].chunk = 1 + below(rng, 16 << 10);
+		net.ends[1].chunk = 1 + below(rng, 16 << 10);
+		net.ends[1].readEvery = 1 + below(rng, 20);
+		const links = 1 + below(rng, 2);
 		for (let id = 1; id <= links; id++) {
 			const imp = impair({
-				drop: rng.below(20),
-				dup: rng.below(50),
-				reorder: rng.chance(300),
-				delayMs: rng.below(40),
-				jitterMs: rng.below(10),
-				paced: rng.chance(500),
+				drop: below(rng, 20),
+				dup: below(rng, 50),
+				reorder: chance(rng, 300),
+				delayMs: below(rng, 40),
+				jitterMs: below(rng, 10),
+				paced: chance(rng, 500),
 			});
 			net.addLink(id, id === 1 ? 128 : 10, imp);
 		}
@@ -945,12 +910,12 @@ Deno.test('randomized', () => {
 						downUntil[id - 1] = null;
 						net.up(id);
 					}
-				} else if (net.rng.chance(2)) {
-					downUntil[id - 1] = step + 1 + net.rng.below(1500);
+				} else if (chance(net.rng, 2)) {
+					downUntil[id - 1] = step + 1 + below(net.rng, 1500);
 					net.down(id);
 				} else if (id !== 1) {
-					if (net.rng.chance(2)) {
-						const usable = net.rng.chance(500);
+					if (chance(net.rng, 2)) {
+						const usable = chance(net.rng, 500);
 						net.usable(id, usable);
 					}
 				}
