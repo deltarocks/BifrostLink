@@ -26,8 +26,11 @@ export const codec: AddressCodec<number> = {
 	},
 };
 
-export function node(me: number, options: RpcOptions = {}): Rpc<number> {
-	return new Rpc(me, codec, options);
+export function node(
+	me: number,
+	options: Omit<RpcOptions<number>, 'codec'> = {},
+): Rpc<number> {
+	return new Rpc(me, { codec, ...options });
 }
 
 export function link(a: Rpc<number>, b: Rpc<number>, rtt = 0): void {

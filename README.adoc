@@ -69,7 +69,7 @@ export * from '@deltarocks/bifrostlink/pds_native';
 
 [source,ts]
 ----
-const rpc = new Rpc<Address>('user', address);
+const rpc = new Rpc<Address>('user', { codec: address });
 remowt.Pty.register_endpoints({
 	resize: (from, { id, cols, rows }) => {},
 }, rpc);

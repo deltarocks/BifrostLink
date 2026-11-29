@@ -174,6 +174,10 @@ export class RouteSet<K> {
 		return vias && best(vias)?.[1].rtt;
 	}
 
+	learnedFrom(neighbor: K, to: K): boolean {
+		return this.#routes.get(to)?.has(neighbor) ?? false;
+	}
+
 	mayBeForwarderFor(forwarder: K, sender: K): boolean {
 		if (forwarder === sender) {
 			return true;

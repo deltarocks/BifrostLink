@@ -14,6 +14,7 @@ import {
 	ListenerDeadError,
 	ResponseError,
 	type Rpc,
+	type RpcOptions,
 } from './rpc.ts';
 import { duplexPair } from './stream.ts';
 import {
@@ -153,6 +154,63 @@ Deno.test('requests are forwarded over two hops', async () => {
 	link(a, c);
 	assertEquals(await within(pinger(a, 3).ping({ value: 1n })), 2n);
 	closeAll(a, b, c);
+});
+
+const UNROUTED = 9001;
+const SEALED = 9002;
+const policy: Pick<RpcOptions<number>, 'importRoute' | 'forward'> = {
+	importRoute: (_me, _neighbor, to) => to !== UNROUTED,
+	forward: (_me, _arrivedFrom, _sender, receiver, transit) =>
+		receiver !== SEALED ||
+		(transit.kind === 'request' && transit.service === internal.ID),
+};
+
+Deno.test('refused transit is reported to the sender', async () => {
+	const a = node(1, policy);
+	const hub = node(2, policy);
+	const sealed = node(SEALED, policy);
+	const open = node(3, policy);
+	test.Pinger.register_endpoints(new Pinger(), sealed);
+	test.Pinger.register_endpoints(new Pinger(), open);
+	link(a, hub);
+	link(hub, sealed);
+	link(hub, open);
+	await within(a.waitForConnectionTo(SEALED));
+	await within(a.waitForConnectionTo(3));
+
+	const refused = await assertRejects(
+		() => within(pinger(a, SEALED).ping({ value: 1n })),
+		ResponseError,
+	);
+	assertStringIncludes(refused.message, 'refused');
+	assertEquals(await within(pinger(a, 3).ping({ value: 1n })), 2n);
+	assertEquals(await within(pinger(hub, SEALED).ping({ value: 1n })), 2n);
+	closeAll(a, hub, sealed, open);
+});
+
+Deno.test('refused routes are not learned', async () => {
+	const a = node(1, policy);
+	const hub = node(2, policy);
+	const unrouted = node(UNROUTED, policy);
+	const open = node(3, policy);
+	test.Pinger.register_endpoints(new Pinger(), unrouted);
+	test.Pinger.register_endpoints(new Pinger(), open);
+	link(a, hub);
+	link(hub, unrouted);
+	link(hub, open);
+	await within(a.waitForConnectionTo(3));
+	await within(hub.waitForConnectionTo(UNROUTED));
+
+	const routed = await Promise.race([
+		a.waitForConnectionTo(UNROUTED).then(() => true),
+		sleep(100).then(() => false),
+	]);
+	assert(!routed);
+
+	unrouted.close();
+	await sleep(100);
+	assertEquals(await within(pinger(a, 3).ping({ value: 1n })), 2n);
+	closeAll(a, hub, open);
 });
 
 Deno.test('missing handler answers with an error', async () => {

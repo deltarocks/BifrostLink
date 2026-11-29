@@ -95,9 +95,22 @@ function local(to: Key): Addressing {
 	return { kind: 'local', to };
 }
 
-export type RpcOptions = {
+export type Transit =
+	| { kind: 'request'; service: number; method: bigint }
+	| { kind: 'response' };
+
+export type RpcOptions<A> = {
+	codec: AddressCodec<A>;
 	indexCapacity?: number;
 	sessionConfig?: Partial<SessionConfig>;
+	importRoute?(me: A, neighbor: A, to: A, path: A[]): boolean;
+	forward?(
+		me: A,
+		arrivedFrom: A,
+		sender: A,
+		receiver: A,
+		transit: Transit,
+	): boolean;
 };
 
 type Endpoint<A> =
@@ -353,18 +366,20 @@ export class Rpc<A> {
 	#sessionConfig: SessionConfig;
 	#incoming: Array<[Connection, Uint8Array, () => void]> = [];
 	#indexCapacity: number;
+	#options: RpcOptions<A>;
 	#processing = false;
 	#closed = false;
 	readonly #host: SessionHost;
 
-	constructor(me: A, codec: AddressCodec<A>, options: RpcOptions = {}) {
-		this.#codec = codec;
+	constructor(me: A, options: RpcOptions<A>) {
+		this.#codec = options.codec;
 		this.#me = me;
 		this.#meBytes = this.#encodeAddress(me);
 		this.#meKey = keyOf(this.#meBytes);
 		this.#set = new RouteSet(this.#meKey);
 		this.#services.set(internal.ID, internal.NAME);
 		this.#indexCapacity = options.indexCapacity ?? CAPACITY;
+		this.#options = options;
 		this.#sessionConfig = {
 			...defaultSessionConfig(),
 			maxFrame: 16 << 10,
@@ -400,6 +415,48 @@ export class Rpc<A> {
 
 	#decodeAddress(bytes: Uint8Array): A {
 		return internal.decodeBody(bytes, (input) => this.#codec.decode(input));
+	}
+
+	#importRoute(neighbor: Key, to: Key, path: Key[]): boolean {
+		const options = this.#options;
+		if (options.importRoute === undefined) {
+			return true;
+		}
+		try {
+			return options.importRoute(
+				this.#me,
+				this.#decodeAddress(bytesOf(neighbor)),
+				this.#decodeAddress(bytesOf(to)),
+				path.map((k) => this.#decodeAddress(bytesOf(k))),
+			);
+		} catch (e) {
+			log.warn('route import policy failed', e);
+			return false;
+		}
+	}
+
+	#forward(
+		arrivedFrom: Key,
+		sender: Key,
+		receiver: Key,
+		transit: Transit,
+	): boolean {
+		const options = this.#options;
+		if (options.forward === undefined) {
+			return true;
+		}
+		try {
+			return options.forward(
+				this.#me,
+				this.#decodeAddress(bytesOf(arrivedFrom)),
+				this.#decodeAddress(bytesOf(sender)),
+				this.#decodeAddress(bytesOf(receiver)),
+				transit,
+			);
+		} catch (e) {
+			log.warn('transit policy failed', e);
+			return false;
+		}
 	}
 
 	remote(address: A): Remote<A> {
@@ -1313,14 +1370,12 @@ export class Rpc<A> {
 				log.warn(`peer advertised unusable address index ${incoming.index}`);
 				return;
 			}
-			this.#apply(
-				this.#set.advertised(
-					source,
-					to,
-					incoming.rtt,
-					incoming.path.map(keyOf),
-				),
-			);
+			const path = incoming.path.map(keyOf);
+			if (!this.#importRoute(source, to, path)) {
+				log.debug('refused an advertised route');
+				return;
+			}
+			this.#apply(this.#set.advertised(source, to, incoming.rtt, path));
 			return;
 		}
 		if (incoming.kind === 'update_forwarded' && rid === null) {
@@ -1329,9 +1384,20 @@ export class Rpc<A> {
 				log.warn(`peer updated unknown address index ${incoming.index}`);
 				return;
 			}
-			this.#apply(
-				this.#set.updated(source, to, incoming.rtt, incoming.path.map(keyOf)),
-			);
+			const path = incoming.path.map(keyOf);
+			const known = this.#set.learnedFrom(source, to);
+			if (this.#importRoute(source, to, path)) {
+				this.#apply(
+					known
+						? this.#set.updated(source, to, incoming.rtt, path)
+						: this.#set.advertised(source, to, incoming.rtt, path),
+				);
+			} else if (known) {
+				log.debug('refused an updated route');
+				this.#apply(this.#set.withdrawn(source, to));
+			} else {
+				log.debug('refused a route update');
+			}
 			return;
 		}
 		if (incoming.kind === 'remove_forwarded' && rid !== null) {
@@ -1660,6 +1726,10 @@ export class Rpc<A> {
 				);
 				return;
 			}
+			if (!this.#forward(packetSource, from, origin, { kind: 'response' })) {
+				log.warn('refused to forward a response');
+				return;
+			}
 			const forwarder = this.#forwarderFor(origin);
 			if (forwarder === undefined) {
 				log.warn('could not forward a response');
@@ -1677,6 +1747,24 @@ export class Rpc<A> {
 			return;
 		}
 		if (receiverKey !== this.#meKey) {
+			if (
+				!this.#forward(packetSource, senderKey, receiverKey, {
+					kind: 'request',
+					service: request.service,
+					method: request.method,
+				})
+			) {
+				log.warn('refused to forward a message');
+				if (rid !== null) {
+					this.#respond(
+						rid,
+						senderKey,
+						'could not forward message: refused',
+						EMPTY,
+					);
+				}
+				return;
+			}
 			const forwarder = this.#forwarderFor(receiverKey);
 			if (forwarder === undefined) {
 				if (rid !== null) {

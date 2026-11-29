@@ -34,5 +34,7 @@ export {
 	ResponseError,
 	Rpc,
 	type RpcOptions,
+	type Transit,
 } from './rpc.ts';
+export { ID as INTERNAL_SERVICE_ID } from './internal.ts';
 export { type Duplex, duplexPair } from './stream.ts';
