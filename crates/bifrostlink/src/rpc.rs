@@ -24,7 +24,7 @@ use crate::resource::{self, Cleanup, RegisterResources, ResourceId};
 // use crate::polling::request::OpaquePollingRequest;
 use crate::route::{RouteEvent, RouteSet, Rtt};
 use crate::util::AbortOnDrop;
-use crate::{Config, Port, Transit, decode_body, encode_address, pds};
+use crate::{AddressT, Config, Port, Transit, decode_body, encode_address, pds};
 use bytes::Bytes;
 use futures::Future;
 use futures::future::BoxFuture;
@@ -141,15 +141,31 @@ struct JoinWait<Address> {
 	tx: oneshot::Sender<Result<Joined<Address>, String>>,
 }
 
-struct JoinGuard<Address: Clone> {
+fn offer_refusal<A: AddressT>(peer: &A, id: u64) -> OutgoingMessage<A> {
+	internal::pipe_failed(
+		peer,
+		ResourceId(id),
+		"the other end of the pipe stopped connecting",
+	)
+}
+
+struct JoinGuard<Address: AddressT> {
 	tx: Sender<RootEvent<Address>>,
 	ticket: Ticket<Address>,
+	joined: oneshot::Receiver<Result<Joined<Address>, String>>,
 	armed: bool,
 }
-impl<Address: Clone> Drop for JoinGuard<Address> {
+impl<Address: AddressT> Drop for JoinGuard<Address> {
 	fn drop(&mut self) {
 		if !self.armed {
 			return;
+		}
+		if let Ok(Ok(Joined::Peer {
+			peer,
+			handle: Some(handle),
+		})) = self.joined.try_recv()
+		{
+			let _ = self.tx.send(offer_refusal(&peer, handle.id).into());
 		}
 		let _ = self.tx.send(RootEvent::JoinDropped {
 			rendezvous: self.ticket.rendezvous.clone(),
@@ -257,9 +273,10 @@ impl<C: Config> PipeHost for Host<C> {
 			let mut guard = JoinGuard {
 				tx: self.tx.clone(),
 				ticket: ticket.clone(),
+				joined: rx,
 				armed: true,
 			};
-			let joined = rx
+			let joined = (&mut guard.joined)
 				.await
 				.map_err(|_| stopped())?
 				.map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e))?;
@@ -833,12 +850,7 @@ impl<C: Config> RpcInner<C> {
 							self.local_halves.insert(token, None);
 						}
 					} else if let Some(handle) = handle {
-						let gone = internal::pipe_failed(
-							&peer,
-							ResourceId(handle.id),
-							"the other end of the pipe stopped connecting",
-						);
-						let _ = self.tx.send(gone.into());
+						self.refuse_offer(&peer, handle.id);
 					}
 					return;
 				}
@@ -856,8 +868,13 @@ impl<C: Config> RpcInner<C> {
 				} else {
 					Joined::Peer { peer, handle }
 				};
-				if wait.tx.send(Ok(joined)).is_err() && local {
-					self.local_halves.remove(&token);
+				if let Err(Ok(Joined::Peer {
+					peer,
+					handle: Some(handle),
+				})) = wait.tx.send(Ok(joined))
+				{
+					debug!("pipe end joined by {source:?} stopped waiting");
+					self.refuse_offer(&peer, handle.id);
 				}
 			}
 			Message::JoinFailed {
@@ -875,6 +892,9 @@ impl<C: Config> RpcInner<C> {
 				}
 			}
 		}
+	}
+	fn refuse_offer(&self, peer: &C::Address, id: u64) {
+		let _ = self.tx.send(offer_refusal(peer, id).into());
 	}
 	fn pipe_settled(&mut self, peer: C::Address, id: ResourceId) {
 		let key = SessionKey {
@@ -2239,11 +2259,14 @@ mod tests {
 	use tokio::sync::mpsc::{Receiver, UnboundedReceiver, unbounded_channel};
 	use tokio::time::{sleep, timeout};
 
-	use super::{Encoded, MAX_REQUEST_ID};
+	use super::{Encoded, JoinGuard, JoinWait, Joined, MAX_REQUEST_ID};
+	use crate::generated::PipeHandle;
 	use crate::generated::view::Header;
+	use crate::internal::{self, Incoming};
 	use crate::link::PEER;
 	use crate::outbox::Lane;
 	use crate::packet::{self, RequestId};
+	use crate::pipe::rendezvous::{Message, Ticket};
 	use crate::testing::generated::test::pinger;
 	use crate::testing::{Pinger, TestConfig, answering, connect, connect_throttled, link, linked};
 	use crate::{Port, Rpc, Rtt, pds};
@@ -2273,6 +2296,130 @@ mod tests {
 			.expect("answered")
 			.expect("joined");
 		assert_eq!(answer.expect("response"), 2);
+	}
+
+	#[tokio::test]
+	async fn an_offer_answering_an_abandoned_join_is_refused() {
+		let b = Rpc::<TestConfig>::new(2);
+		let token = [3; 16];
+		let (tx, waiter) = tokio::sync::oneshot::channel();
+		drop(waiter);
+		{
+			let mut inner = b.inner.write().expect("write");
+			inner
+				.joins
+				.insert((token, false), JoinWait { rendezvous: 1, tx });
+			let handle = PipeHandle {
+				id: 77,
+				hint: "late".to_owned(),
+				candidates: Vec::new(),
+			};
+			inner.rendezvous(
+				1,
+				Message::Joined {
+					token,
+					offerer: false,
+					peer: 1,
+					handle: Some(handle),
+				},
+			);
+		}
+		sleep(SETTLE).await;
+		assert!(
+			refused(&b, 1, 77),
+			"the offerer was not told the join is gone"
+		);
+	}
+
+	#[tokio::test]
+	async fn an_offer_left_unread_by_a_cancelled_join_is_refused() {
+		let b = Rpc::<TestConfig>::new(2);
+		let (tx, joined) = tokio::sync::oneshot::channel();
+		let handle = PipeHandle {
+			id: 78,
+			hint: "unread".to_owned(),
+			candidates: Vec::new(),
+		};
+		let delivered = tx.send(Ok(Joined::Peer {
+			peer: 1,
+			handle: Some(handle),
+		}));
+		assert!(delivered.is_ok());
+		drop(JoinGuard {
+			tx: b.inner.read().expect("read").tx.clone(),
+			ticket: Ticket {
+				rendezvous: 1,
+				token: [4; 16],
+				offerer: false,
+			},
+			joined,
+			armed: true,
+		});
+		sleep(SETTLE).await;
+		assert!(
+			refused(&b, 1, 78),
+			"the offerer was not told the join is gone"
+		);
+	}
+
+	#[tokio::test]
+	async fn the_other_local_end_sees_an_abandoned_end_close() {
+		use tokio::io::AsyncReadExt as _;
+		let a = Rpc::<TestConfig>::new(2);
+		let token = [5; 16];
+		let (gone, abandoned) = tokio::sync::oneshot::channel();
+		drop(abandoned);
+		let (tx, waiting) = tokio::sync::oneshot::channel();
+		{
+			let mut inner = a.inner.write().expect("write");
+			inner.joins.insert(
+				(token, true),
+				JoinWait {
+					rendezvous: 2,
+					tx: gone,
+				},
+			);
+			inner
+				.joins
+				.insert((token, false), JoinWait { rendezvous: 2, tx });
+			for offerer in [true, false] {
+				inner.rendezvous(
+					2,
+					Message::Joined {
+						token,
+						offerer,
+						peer: 2,
+						handle: None,
+					},
+				);
+			}
+			assert!(inner.local_halves.is_empty());
+		}
+		let Ok(Ok(Joined::Local(mut stream))) = waiting.await else {
+			panic!("the waiting end got its stream");
+		};
+		let mut buf = [0; 1];
+		let read = timeout(WAIT, stream.read(&mut buf)).await.expect("closed");
+		assert_eq!(read.expect("read"), 0);
+	}
+
+	fn refused(rpc: &Rpc<TestConfig>, offerer: u32, pipe: u64) -> bool {
+		let inner = rpc.inner.read().expect("read");
+		inner
+			.parked
+			.get(&offerer)
+			.into_iter()
+			.flatten()
+			.any(|message| {
+				let Ok(Header::Request(request)) = packet::decode(message) else {
+					return false;
+				};
+				let body = message.slice_ref(request.body);
+				matches!(
+					internal::decode::<u32>(request.method, &body),
+					Ok(Incoming::PipeFailed { id, .. }) if id.0 == pipe
+				)
+			})
 	}
 
 	#[tokio::test]
