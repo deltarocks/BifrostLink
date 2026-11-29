@@ -750,6 +750,98 @@ Deno.test('unreachable rendezvous fails the join', async () => {
 	closeAll(a, b);
 });
 
+Deno.test('aborting before connecting keeps the pipe armed', async () => {
+	const a = node(1);
+	const [x, y] = a.pipePair('early');
+	const controller = new AbortController();
+	controller.abort();
+	await assertRejects(() => x.connect(controller.signal), DOMException);
+	const [one, other] = await within(Promise.all([x.connect(), y.connect()]));
+	echo(other);
+	const payload = new TextEncoder().encode('early');
+	assertEquals(await roundTrip(one, payload), payload);
+	await settled(a);
+	closeAll(a);
+});
+
+Deno.test('abort after connecting leaves the stream alone', async () => {
+	const a = node(1);
+	const [x, y] = a.pipePair('late');
+	const controller = new AbortController();
+	const [one, other] = await within(
+		Promise.all([x.connect(controller.signal), y.connect()]),
+	);
+	controller.abort();
+	echo(other);
+	const payload = new TextEncoder().encode('late');
+	assertEquals(await roundTrip(one, payload), payload);
+	await settled(a);
+	closeAll(a);
+});
+
+Deno.test('aborted local join fails the other end', async () => {
+	const a = node(1);
+	const [x, y] = a.pipePair('aborted');
+	const controller = new AbortController();
+	const waiting = x.connect(controller.signal);
+	waiting.catch(() => {});
+	await sleep(20);
+	controller.abort();
+	await assertRejects(() => within(waiting), DOMException);
+	await assertRejects(() => within(y.connect()));
+	await settled(a);
+	closeAll(a);
+});
+
+Deno.test('aborted join leaves a remote rendezvous', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	const holder = new Piper(b);
+	test.Piper.register_endpoints(holder, b);
+	const [x, y] = a.pipePair('aborted');
+	assertEquals(await within(piper(a, 2).hold({ io: y })), 0n);
+	const controller = new AbortController();
+	const waiting = holder.held.pop()!.connect(controller.signal);
+	waiting.catch(() => {});
+	await sleep(20);
+	controller.abort();
+	await assertRejects(() => within(waiting), DOMException);
+	await assertRejects(() => within(x.connect()));
+	await settled(a, b);
+	closeAll(a, b);
+});
+
+Deno.test('aborted connect of a received pipe settles the accept', async () => {
+	const a = node(1);
+	const b = node(2);
+	link(a, b);
+	const holder = new Piper(b);
+	test.Piper.register_endpoints(holder, b);
+	const [pipe, accept] = await a.remote(2).pipe('aborted');
+	assertEquals(await within(piper(a, 2).hold({ io: pipe })), 0n);
+	const controller = new AbortController();
+	const connecting = holder.held.pop()!.connect(controller.signal);
+	controller.abort();
+	await assertRejects(() => within(connecting), DOMException);
+	const outcome = await within(
+		accept.accept().then(
+			(stream) =>
+				readAll(stream.readable).then(
+					(data) => data.length === 0 ? 'closed' : 'data',
+					() => 'closed',
+				),
+			(e: Error) => e.message,
+		),
+	);
+	assert(
+		outcome === 'closed' || outcome.includes('dropped without connecting'),
+		outcome,
+	);
+	await settled(a, b);
+	closeAll(a, b);
+});
+
 Deno.test('brokered pipe end is sent once', async () => {
 	const a = node(1);
 	const b = node(2);

@@ -2,6 +2,20 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.4.0] 2026-11-29
+
+### Breaking changes
+
+- Replace_direct
+
+### Added features
+
+- Replace_direct
+
+### Dependencies
+
+- Updated `bifrostlink` to 0.6.0
+
 ## [v0.3.1] 2026-11-28
 
 ### Dependencies

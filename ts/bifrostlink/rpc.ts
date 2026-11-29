@@ -48,7 +48,13 @@ import {
 	withEncode,
 } from './resource.ts';
 import { type RouteEvent, RouteSet } from './route.ts';
-import { AsyncQueue, ByteReader, type Duplex, duplexPair } from './stream.ts';
+import {
+	abortable,
+	AsyncQueue,
+	ByteReader,
+	type Duplex,
+	duplexPair,
+} from './stream.ts';
 
 export type Port = Duplex;
 
@@ -941,13 +947,7 @@ export class Rpc<A> {
 							}
 						}
 					} else if (message.handle !== null) {
-						this.#deliver(
-							keyOf(message.peer),
-							internal.pipeFailed(
-								message.handle.id,
-								'the other end of the pipe stopped connecting',
-							),
-						);
+						this.#refuseOffer(keyOf(message.peer), message.handle.id);
 					}
 					return;
 				}
@@ -1003,24 +1003,71 @@ export class Rpc<A> {
 		}
 	}
 
-	async #join(ticketBytes: Uint8Array, hint: string): Promise<PipeStream> {
+	#refuseOffer(peer: Key, id: ResourceId): void {
+		this.#deliver(
+			peer,
+			internal.pipeFailed(id, 'the other end of the pipe stopped connecting'),
+		);
+	}
+
+	async #join(
+		ticketBytes: Uint8Array,
+		hint: string,
+		signal?: AbortSignal,
+	): Promise<PipeStream> {
 		if (this.#closed) {
 			throw new Error('rpc is closed');
 		}
+		signal?.throwIfAborted();
 		const ticket = decodeTicket(ticketBytes);
 		const rendezvous = keyOf(ticket.rendezvous);
 		const key = joinKey(ticket.token, ticket.offerer);
 		if (this.#joins.has(key)) {
 			throw new Error('this pipe end is already connecting');
 		}
+		const leave = () =>
+			this.#rendezvousSend(rendezvous, {
+				kind: 'leave',
+				token: ticket.token,
+				offerer: ticket.offerer,
+			});
 		const joined = await new Promise<Joined>((resolve, reject) => {
-			this.#joins.set(key, { rendezvous, resolve, reject });
+			const onAbort = () => {
+				if (this.#joins.get(key) !== wait) {
+					return;
+				}
+				this.#joins.delete(key);
+				leave();
+				reject(signal!.reason);
+			};
+			const wait: JoinWait = {
+				rendezvous,
+				resolve: (joined) => {
+					signal?.removeEventListener('abort', onAbort);
+					resolve(joined);
+				},
+				reject: (e) => {
+					signal?.removeEventListener('abort', onAbort);
+					reject(e);
+				},
+			};
+			this.#joins.set(key, wait);
+			signal?.addEventListener('abort', onAbort, { once: true });
 			this.#rendezvousSend(rendezvous, {
 				kind: 'join',
 				token: ticket.token,
 				offerer: ticket.offerer,
 			});
 		});
+		if (signal?.aborted) {
+			if (joined.kind === 'local') {
+				closeStream(joined.stream);
+			} else if (joined.handle !== null) {
+				this.#refuseOffer(keyOf(joined.peer), joined.handle.id);
+			}
+			leave();
+			throw signal.reason;
+		}
 		if (joined.kind === 'local') {
 			return joined.stream;
 		}
@@ -1032,20 +1079,25 @@ export class Rpc<A> {
 				hint,
 				candidates,
 				this.#pipeHost(peerKey, joined.peer),
-			).connect();
+			).connect(signal);
 		}
 		let offered: [Pipe, PipeAccept];
 		try {
-			offered = await this.__pipe(this.#decodeAddress(joined.peer), hint);
+			offered = await abortable(
+				this.__pipe(this.#decodeAddress(joined.peer), hint),
+				signal,
+				([, accept]) => accept.dispose(),
+			);
 		} catch (e) {
-			this.#rendezvousSend(rendezvous, {
-				kind: 'leave',
-				token: ticket.token,
-				offerer: ticket.offerer,
-			});
+			leave();
 			throw e;
 		}
 		const [pipe, accept] = offered;
+		if (signal?.aborted) {
+			accept.dispose();
+			leave();
+			throw signal.reason;
+		}
 		const handle = Pipe.takeOffer(pipe);
 		const session = sessionKey(peerKey, handle.id, 'offerer');
 		this.#brokeredSessions.set(session, { rendezvous, id: handle.id });
@@ -1054,9 +1106,14 @@ export class Rpc<A> {
 			token: ticket.token,
 			handle,
 		});
+		const abortAccept = () => accept.dispose();
+		signal?.addEventListener('abort', abortAccept, { once: true });
 		try {
 			return await accept.accept();
+		} catch (e) {
+			throw signal?.aborted ? signal.reason : e;
 		} finally {
+			signal?.removeEventListener('abort', abortAccept);
 			this.#releaseBrokered(session);
 		}
 	}
@@ -1113,7 +1170,7 @@ export class Rpc<A> {
 						: internal.pipeFailed(id, result.error),
 				);
 			},
-			join: (ticket, hint) => this.#join(ticket, hint),
+			join: (ticket, hint, signal) => this.#join(ticket, hint, signal),
 			leave: (ticket) => {
 				if (this.#closed) {
 					return;

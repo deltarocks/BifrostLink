@@ -2,6 +2,23 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.0] 2026-11-29
+
+### Breaking changes
+
+- Replace_direct
+- Route import and transit policy
+
+### Added features
+
+- Replace_direct
+- Route import and transit policy
+- Abort a pipe connect
+
+### Other changes
+
+- refactor: Switch to rand
+
 ## [v0.2.0] 2026-11-28
 
 ### Breaking changes

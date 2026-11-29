@@ -44,6 +44,46 @@ export class AsyncQueue<T> {
 	}
 }
 
+export function abortable<T>(
+	promise: Promise<T>,
+	signal: AbortSignal | undefined,
+	late: (value: T) => void,
+): Promise<T> {
+	if (signal === undefined) {
+		return promise;
+	}
+	return new Promise<T>((resolve, reject) => {
+		let settled = false;
+		const onAbort = () => {
+			settled = true;
+			reject(signal.reason);
+		};
+		if (signal.aborted) {
+			onAbort();
+		} else {
+			signal.addEventListener('abort', onAbort, { once: true });
+		}
+		promise.then(
+			(value) => {
+				signal.removeEventListener('abort', onAbort);
+				if (settled) {
+					late(value);
+				} else {
+					settled = true;
+					resolve(value);
+				}
+			},
+			(e) => {
+				signal.removeEventListener('abort', onAbort);
+				if (!settled) {
+					settled = true;
+					reject(e);
+				}
+			},
+		);
+	});
+}
+
 export function duplexPair(): [Duplex, Duplex] {
 	const a = new TransformStream<Uint8Array, Uint8Array>();
 	const b = new TransformStream<Uint8Array, Uint8Array>();

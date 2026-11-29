@@ -2,6 +2,25 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.6.0] 2026-11-29
+
+### Breaking changes
+
+- Replace_direct
+
+### Added features
+
+- Replace_direct
+
+### Bugfixes
+
+- Tell the offerer when a brokered join is abandoned
+
+### Other changes
+
+- refactor: Switch to rand
+- test: Madsim
+
 ## [v0.5.0] 2026-11-28
 
 ### Breaking changes

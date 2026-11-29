@@ -10,7 +10,7 @@ import {
 	encodeDestination,
 	type ResourceId,
 } from '../resource.ts';
-import type { AsyncQueue } from '../stream.ts';
+import { abortable, type AsyncQueue } from '../stream.ts';
 import type { PipeHost, PipeStream } from './host.ts';
 import { RENDEZVOUS } from './rendezvous.ts';
 
@@ -74,6 +74,8 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 	return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
+const DROPPED = 'dropped without connecting';
+
 export function closeStream(stream: PipeStream): void {
 	stream.readable.cancel().catch(() => {});
 	stream.writable.abort().catch(() => {});
@@ -95,8 +97,7 @@ export class Pipe {
 			this.#held.finalize = state.forget;
 		} else if (state.kind === 'received' && state.armed) {
 			const { id, host } = state;
-			this.#held.finalize = () =>
-				host.report(id, { error: 'dropped without connecting' });
+			this.#held.finalize = () => host.report(id, { error: DROPPED });
 		} else if (state.kind === 'end' && state.armed) {
 			const { host, candidates } = state;
 			this.#held.finalize = () => host.leave(candidates[0].ticket);
@@ -177,7 +178,7 @@ export class Pipe {
 		return this.#state.candidates.map((c) => c.provider);
 	}
 
-	async connect(): Promise<PipeStream> {
+	async connect(signal?: AbortSignal): Promise<PipeStream> {
 		const state = this.#state;
 		if (state.kind === 'offered') {
 			throw new Error(
@@ -187,13 +188,22 @@ export class Pipe {
 		if (!state.armed) {
 			throw new Error('pipe is already connected, sent or dropped');
 		}
+		signal?.throwIfAborted();
 		state.armed = false;
 		this.#rearm();
 		if (state.kind === 'end') {
-			return await state.host.join(state.candidates[0].ticket, state.hint);
+			return await state.host.join(
+				state.candidates[0].ticket,
+				state.hint,
+				signal,
+			);
 		}
 		const errors: string[] = [];
 		for (const { provider, ticket } of state.candidates) {
+			if (signal?.aborted) {
+				state.host.report(state.id, { error: DROPPED });
+				throw signal.reason;
+			}
 			const connecting = state.host.connect(
 				state.id,
 				provider,
@@ -205,10 +215,14 @@ export class Pipe {
 				continue;
 			}
 			try {
-				const stream = await connecting;
+				const stream = await abortable(connecting, signal, closeStream);
 				state.host.report(state.id, { ok: provider });
 				return stream;
 			} catch (e) {
+				if (signal?.aborted) {
+					state.host.report(state.id, { error: DROPPED });
+					throw signal.reason;
+				}
 				errors.push(`${provider}: ${e instanceof Error ? e.message : e}`);
 			}
 		}
