@@ -367,10 +367,10 @@ mod tests {
 		let c = Rpc::<TestConfig>::new(3);
 		let (pab, pba) = connect();
 		let (pbc, pcb) = connect();
-		a.add_direct(2, pab, Rtt(0));
-		b.add_direct(1, pba, Rtt(0));
-		b.add_direct(3, pbc, Rtt(0));
-		c.add_direct(2, pcb, Rtt(0));
+		a.add_direct(2, pab, Rtt(0)).expect("first connection");
+		b.add_direct(1, pba, Rtt(0)).expect("first connection");
+		b.add_direct(3, pbc, Rtt(0)).expect("first connection");
+		c.add_direct(2, pcb, Rtt(0)).expect("first connection");
 
 		// B forwards whatever it receives on to C.
 		let to_c = giver(&b, 3);

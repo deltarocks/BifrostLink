@@ -628,12 +628,18 @@ impl<C: Config> RpcInner<C> {
 			.send(packet::response(&rid, &to, Some(error), &[]).into())
 			.expect("not closed")
 	}
-	fn add_direct(&mut self, to: C::Address, port: Port, rtt: Rtt) {
-		if self.connections.iter().any(|c| c.address == to) {
-			warn!("connection is already added: {to:?}");
-			return;
+	fn add_direct(&mut self, to: C::Address, port: Port, rtt: Rtt) -> Result<(), AlreadyConnected> {
+		if self.connection(&to).is_some() {
+			return Err(AlreadyConnected(port));
 		}
-
+		self.connect(to, port, rtt);
+		Ok(())
+	}
+	fn replace_direct(&mut self, to: C::Address, port: Port, rtt: Rtt) {
+		self.remove_direct(to.clone());
+		self.connect(to, port, rtt);
+	}
+	fn connect(&mut self, to: C::Address, port: Port, rtt: Rtt) {
 		let connection = Connection::new(to.clone(), port, self.tx.clone(), self.index_capacity);
 		self.connections.push(connection);
 		let events = self.set.add_neighbor(to, rtt);
@@ -1972,9 +1978,13 @@ impl<C: Config> Rpc<C> {
 		let mut inner = self.inner.write().expect("read");
 		inner.remove_direct(to);
 	}
-	pub fn add_direct(&self, to: C::Address, port: Port, rtt: Rtt) {
-		let mut inner = self.inner.write().expect("read");
-		inner.add_direct(to, port, rtt);
+	pub fn add_direct(&self, to: C::Address, port: Port, rtt: Rtt) -> Result<(), AlreadyConnected> {
+		let mut inner = self.inner.write().expect("write");
+		inner.add_direct(to, port, rtt)
+	}
+	pub fn replace_direct(&self, to: C::Address, port: Port, rtt: Rtt) {
+		let mut inner = self.inner.write().expect("write");
+		inner.replace_direct(to, port, rtt);
 	}
 
 	#[doc(hidden)]
@@ -2177,6 +2187,17 @@ impl<C: Config> Rpc<C> {
 
 pub struct WaitError;
 
+#[derive(Debug)]
+pub struct AlreadyConnected(pub Port);
+
+impl std::fmt::Display for AlreadyConnected {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("a connection to this address already exists")
+	}
+}
+
+impl std::error::Error for AlreadyConnected {}
+
 #[cfg(test)]
 mod tests {
 	use std::time::Duration;
@@ -2220,6 +2241,32 @@ mod tests {
 			.expect("answered")
 			.expect("joined");
 		assert_eq!(answer.expect("response"), 2);
+	}
+
+	#[tokio::test]
+	async fn stale_connection_is_refused_until_replaced() {
+		let (a, b) = linked();
+		answering(&a);
+		answering(&b);
+		assert_eq!(client(&a, 2).ping(1).await.expect("response"), 2);
+
+		a.remove_direct(2);
+		let (pa, pb) = connect();
+		a.add_direct(2, pa, Rtt(0))
+			.expect("a dropped its old connection");
+		let refused = b
+			.add_direct(1, pb, Rtt(0))
+			.expect_err("b still holds its old connection");
+		b.replace_direct(1, refused.0, Rtt(0));
+
+		let there = timeout(WAIT, client(&a, 2).ping(10))
+			.await
+			.expect("answered");
+		assert_eq!(there.expect("response"), 11);
+		let back = timeout(WAIT, client(&b, 1).ping(20))
+			.await
+			.expect("answered");
+		assert_eq!(back.expect("response"), 21);
 	}
 
 	#[tokio::test]
@@ -2487,7 +2534,8 @@ mod tests {
 
 	fn fake_peer(rpc: &Rpc<TestConfig>, address: u32) -> Port {
 		let (ours, theirs) = connect();
-		rpc.add_direct(address, ours, Rtt(0));
+		rpc.add_direct(address, ours, Rtt(0))
+			.expect("first connection");
 		theirs
 	}
 	fn index_of(address: u32) -> u16 {
@@ -2600,7 +2648,7 @@ mod tests {
 			let _held = (rx, tx);
 			std::future::pending::<()>().await
 		});
-		a.add_direct(2, deaf, Rtt(0));
+		a.add_direct(2, deaf, Rtt(0)).expect("first connection");
 		assert!(has(&a, 2));
 		let remote = a.remote(2);
 		for _ in 0..(crate::outbox::CONTROL_HIGH / (64 << 10) + 4) {
@@ -2655,7 +2703,7 @@ mod tests {
 				}
 			}
 		});
-		b.add_direct(1, port, Rtt(0));
+		b.add_direct(1, port, Rtt(0)).expect("first connection");
 		sleep(SETTLE).await;
 		let accepted = accepted.load(std::sync::atomic::Ordering::SeqCst);
 		assert!(
@@ -2692,8 +2740,8 @@ mod tests {
 		let b = Rpc::<TestConfig>::new(2);
 		answering(&b);
 		let (pa, pb) = connect_throttled(Duration::from_millis(2));
-		a.add_direct(2, pa, Rtt(0));
-		b.add_direct(1, pb, Rtt(0));
+		a.add_direct(2, pa, Rtt(0)).expect("first connection");
+		b.add_direct(1, pb, Rtt(0)).expect("first connection");
 		sleep(SETTLE).await;
 		let outbox = a
 			.inner
@@ -2762,8 +2810,8 @@ mod tests {
 		assert!(!a.remote(2).datagram(7, b"nowhere"), "no route");
 		let b = Rpc::<TestConfig>::new(2);
 		let (pa, pb) = connect_throttled(Duration::from_millis(50));
-		a.add_direct(2, pa, Rtt(0));
-		b.add_direct(1, pb, Rtt(0));
+		a.add_direct(2, pa, Rtt(0)).expect("first connection");
+		b.add_direct(1, pb, Rtt(0)).expect("first connection");
 		sleep(SETTLE).await;
 		let mut sent = 0;
 		while a.remote(2).datagram(7, &[0; 16 << 10]) {

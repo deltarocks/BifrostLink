@@ -4,11 +4,18 @@ import {
 	assertEquals,
 	assertRejects,
 	assertStringIncludes,
+	assertThrows,
 } from '@std/assert';
 import { Resource } from './resource.ts';
 import * as internal from './internal.ts';
 import { CONTROL_HIGH } from './outbox.ts';
-import { ListenerDeadError, ResponseError, type Rpc } from './rpc.ts';
+import {
+	AlreadyConnectedError,
+	ListenerDeadError,
+	ResponseError,
+	type Rpc,
+} from './rpc.ts';
+import { duplexPair } from './stream.ts';
 import {
 	echo,
 	Giver,
@@ -77,6 +84,25 @@ Deno.test('request waits for a route', async () => {
 	assert(!settled);
 	link(a, b);
 	assertEquals(await within(pending), 2n);
+	closeAll(a, b);
+});
+
+Deno.test('a stale connection is refused until replaced', async () => {
+	const a = node(1);
+	const b = node(2);
+	test.Pinger.register_endpoints(new Pinger(), a);
+	test.Pinger.register_endpoints(new Pinger(), b);
+	link(a, b);
+	assertEquals(await within(pinger(a, 2).ping({ value: 1n })), 2n);
+
+	a.removeDirect(2);
+	const [pa, pb] = duplexPair();
+	a.addDirect(2, pa);
+	assertThrows(() => b.addDirect(1, pb), AlreadyConnectedError);
+	b.replaceDirect(1, pb);
+
+	assertEquals(await within(pinger(a, 2).ping({ value: 10n })), 11n);
+	assertEquals(await within(pinger(b, 1).ping({ value: 20n })), 21n);
 	closeAll(a, b);
 });
 

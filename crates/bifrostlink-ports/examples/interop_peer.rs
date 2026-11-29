@@ -215,6 +215,7 @@ async fn main() {
 	giver::Server::register_endpoints(served.clone(), &rpc);
 	taker::Server::register_endpoints(served.clone(), &rpc);
 	piper::Server::register_endpoints(served, &rpc);
-	rpc.add_direct(peer, from_stdio(), Rtt(0));
+	rpc.add_direct(peer, from_stdio(), Rtt(0))
+		.expect("first connection");
 	std::future::pending::<()>().await;
 }

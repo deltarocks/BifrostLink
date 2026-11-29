@@ -61,6 +61,14 @@ export class ResponseError extends Error {
 	override name = 'ResponseError';
 }
 
+export class AlreadyConnectedError extends Error {
+	override name = 'AlreadyConnectedError';
+
+	constructor() {
+		super('a connection to this address already exists');
+	}
+}
+
 export class ListenerDeadError extends Error {
 	override name = 'ListenerDeadError';
 	constructor(message = 'listener for your request has been dead') {
@@ -404,9 +412,21 @@ export class Rpc<A> {
 		}
 		const key = keyOf(this.#encodeAddress(to));
 		if (this.#connections.has(key)) {
-			log.warn('connection is already added', to);
-			return;
+			throw new AlreadyConnectedError();
 		}
+		this.#connect(key, port, rtt);
+	}
+
+	replaceDirect(to: A, port: Port, rtt = 0): void {
+		if (this.#closed) {
+			throw new Error('rpc is closed');
+		}
+		const key = keyOf(this.#encodeAddress(to));
+		this.#removeDirect(key);
+		this.#connect(key, port, rtt);
+	}
+
+	#connect(key: Key, port: Port, rtt: number): void {
 		const connection = new Connection(
 			key,
 			port,

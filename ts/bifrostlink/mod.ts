@@ -22,6 +22,7 @@ export {
 export { type Cleanup, Resource } from './resource.ts';
 export {
 	type AddressCodec,
+	AlreadyConnectedError,
 	Call,
 	type DatagramHandler,
 	type Encoded,

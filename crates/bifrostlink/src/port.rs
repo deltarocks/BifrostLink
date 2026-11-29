@@ -8,6 +8,7 @@ use crate::util::AbortOnDrop;
 /// Transport abstraction, duplex message-based stream
 pub(crate) const INBOUND: usize = 16;
 
+#[derive(Debug)]
 pub struct Port {
 	pub(crate) sender: Sender<Bytes>,
 	pub(crate) receiver: Receiver<Bytes>,

@@ -333,8 +333,8 @@ pub fn connect() -> (Port, Port) {
 
 pub fn link(a: &Rpc<TestConfig>, b: &Rpc<TestConfig>) {
 	let (pa, pb) = connect();
-	a.add_direct(b.me(), pa, Rtt(0));
-	b.add_direct(a.me(), pb, Rtt(0));
+	a.add_direct(b.me(), pa, Rtt(0)).expect("first connection");
+	b.add_direct(a.me(), pb, Rtt(0)).expect("first connection");
 }
 
 pub fn linked() -> (Rpc<TestConfig>, Rpc<TestConfig>) {

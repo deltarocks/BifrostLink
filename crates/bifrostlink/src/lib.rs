@@ -25,7 +25,7 @@ pub use pipe::{Pipe, PipeAccept, PipeCarrier, PipeOffer, PipeProvider, PipeStrea
 // pub use polling::request::PollingRequest;
 
 mod rpc;
-pub use rpc::{Remote, Rpc, WaitError, WeakRpc};
+pub use rpc::{AlreadyConnected, Remote, Rpc, WaitError, WeakRpc};
 
 pub mod error;
 

@@ -1081,8 +1081,10 @@ mod tests {
 		let a = Rpc::<TestConfig>::new(1);
 		let b = Rpc::<TestConfig>::new(2);
 		let (pa, pb) = crate::testing::connect_throttled(Duration::from_millis(150));
-		a.add_direct(2, pa, crate::Rtt(0));
-		b.add_direct(1, pb, crate::Rtt(0));
+		a.add_direct(2, pa, crate::Rtt(0))
+			.expect("first connection");
+		b.add_direct(1, pb, crate::Rtt(0))
+			.expect("first connection");
 		for rpc in [&a, &b] {
 			rpc.set_session_config(super::session::SessionConfig {
 				max_frame: 16 << 10,
@@ -1118,8 +1120,10 @@ mod tests {
 		let a = Rpc::<TestConfig>::new(1);
 		let b = Rpc::<TestConfig>::new(2);
 		let (pa, pb) = crate::testing::connect_throttled(Duration::from_millis(20));
-		a.add_direct(2, pa, crate::Rtt(0));
-		b.add_direct(1, pb, crate::Rtt(0));
+		a.add_direct(2, pa, crate::Rtt(0))
+			.expect("first connection");
+		b.add_direct(1, pb, crate::Rtt(0))
+			.expect("first connection");
 		serve(&b);
 		sleep(Duration::from_millis(300)).await;
 

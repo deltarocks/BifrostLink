@@ -121,8 +121,11 @@ async fn generated_services_work_outside_bifrostlink() {
 	let agent = Rpc::<Link>::new(Address::Agent);
 	pinger::Server::register_endpoints(Pinger, &agent);
 	let (pu, pa) = connect();
-	user.add_direct(Address::Agent, pu, Rtt(0));
-	agent.add_direct(Address::User, pa, Rtt(0));
+	user.add_direct(Address::Agent, pu, Rtt(0))
+		.expect("first connection");
+	agent
+		.add_direct(Address::User, pa, Rtt(0))
+		.expect("first connection");
 
 	let client = pinger::Client::new(user.remote(Address::Agent));
 	let answer = timeout(Duration::from_secs(5), client.ping(21))
