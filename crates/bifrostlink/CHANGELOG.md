@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.6.2] 2026-11-30
+
+### Added features
+
+- Forget an address
+
 ## [v0.6.1] 2026-11-30
 
 ### Added features

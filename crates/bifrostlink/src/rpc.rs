@@ -99,7 +99,7 @@ pub(crate) struct RpcInner<C: Config> {
 	/// C::Address is kept so we can drop resources on peer disconnection.
 	resources: HashMap<ResourceId, (C::Address, Cleanup)>,
 
-	parked: HashMap<C::Address, VecDeque<Bytes>>,
+	parked: HashMap<C::Address, VecDeque<Held>>,
 
 	pipe_providers: Vec<(&'static str, i32, Arc<dyn PipeProvider<C>>)>,
 	offered_pipes: HashMap<ResourceId, OfferedPipe<C::Address>>,
@@ -437,6 +437,12 @@ impl<C: Config> Call<C> {
 	}
 }
 
+struct Held {
+	message: Bytes,
+	rid: Option<RequestId>,
+	resources: Vec<ResourceId>,
+}
+
 pub struct CancelRequestGuard<C: Config> {
 	to: C::Address,
 	rid: RequestId,
@@ -454,9 +460,10 @@ impl<C: Config> Drop for CancelRequestGuard<C> {
 			return;
 		};
 
-		let _ = self
-			.tx
-			.send(internal::cancel_request(&self.to, &self.rid).into());
+		let _ = self.tx.send(RootEvent::CancelRequest {
+			to: self.to.clone(),
+			rid: self.rid.clone(),
+		});
 	}
 }
 
@@ -525,19 +532,79 @@ impl<C: Config> RpcInner<C> {
 		self.connection(&self.set.next_hop(address)?)
 	}
 	fn deliver(&mut self, to: C::Address, message: Bytes) {
+		self.deliver_held(
+			to,
+			Held {
+				message,
+				rid: None,
+				resources: Vec::new(),
+			},
+		);
+	}
+	fn deliver_held(&mut self, to: C::Address, held: Held) {
 		let Some(outbox) = self
 			.forwarder_for(&to)
 			.map(|forwarder| forwarder.outbox.clone())
 		else {
-			self.park(to, message);
+			self.park(to, held);
 			return;
 		};
 		if !self.send_parked(&to, &outbox) {
-			self.park(to, message);
+			self.park(to, held);
 			return;
 		}
+		let Held {
+			message,
+			rid,
+			resources,
+		} = held;
 		if let Err(message) = outbox.route(message, Addressing::Local(&to), Lane::Control) {
-			self.park(to, message);
+			self.park(
+				to,
+				Held {
+					message,
+					rid,
+					resources,
+				},
+			);
+		}
+	}
+	fn unpark(&mut self, to: &C::Address, rid: &RequestId) -> Option<Held> {
+		let held = self.parked.get_mut(to)?;
+		let at = held
+			.iter()
+			.position(|held| held.rid.as_ref() == Some(rid))?;
+		let found = held.remove(at);
+		if held.is_empty() {
+			self.parked.remove(to);
+		}
+		found
+	}
+	fn release(&mut self, resources: Vec<ResourceId>) {
+		for id in resources {
+			if let Some((_, cleanup)) = self.resources.remove(&id) {
+				cleanup();
+			}
+		}
+	}
+	fn cancel_request(&mut self, to: C::Address, rid: RequestId) {
+		if let Some(held) = self.unpark(&to, &rid) {
+			self.responses.remove(&rid);
+			self.release(held.resources);
+			return;
+		}
+		let out = internal::cancel_request(&to, &rid);
+		self.deliver(out.to, out.message);
+	}
+	fn forget(&mut self, to: &C::Address) {
+		let Some(held) = self.parked.remove(to) else {
+			return;
+		};
+		for held in held {
+			if let Some(rid) = &held.rid {
+				self.responses.remove(rid);
+			}
+			self.release(held.resources);
 		}
 	}
 	fn flush_parked(&mut self, to: C::Address) {
@@ -560,16 +627,25 @@ impl<C: Config> RpcInner<C> {
 			"route to {to:?} appeared, sending {} held messages",
 			held.len()
 		);
-		while let Some(message) = held.pop_front() {
+		while let Some(Held {
+			message,
+			rid,
+			resources,
+		}) = held.pop_front()
+		{
 			if let Err(message) = outbox.route(message, Addressing::Local(to), Lane::Control) {
-				held.push_front(message);
+				held.push_front(Held {
+					message,
+					rid,
+					resources,
+				});
 				self.parked.insert(to.clone(), held);
 				return false;
 			}
 		}
 		true
 	}
-	fn park(&mut self, to: C::Address, message: Bytes) {
+	fn park(&mut self, to: C::Address, message: Held) {
 		let held = self.parked.entry(to.clone()).or_default();
 		if held.len() >= PARKED_LIMIT {
 			warn!(
@@ -584,11 +660,18 @@ impl<C: Config> RpcInner<C> {
 	}
 	fn notify(&mut self, to: C::Address, service: u32, method: u64, encoded: Encoded) {
 		let message = packet::request(&to, service, method, None, &encoded.body);
+		let resources = encoded.parked.iter().map(|(id, _)| *id).collect();
 		self.handle_register_resources(RegisterResources {
 			holder: to,
 			items: encoded.parked,
 		});
-		self.tx.send(message.into()).expect("not closed");
+		self.tx
+			.send(RootEvent::Send {
+				out: message,
+				rid: None,
+				resources,
+			})
+			.expect("not closed");
 	}
 
 	pub fn complete_response(
@@ -638,11 +721,18 @@ impl<C: Config> RpcInner<C> {
 			},
 		);
 		let message = packet::request(&to, service, method, Some(&id), &encoded.body);
+		let resources = encoded.parked.iter().map(|(id, _)| *id).collect();
 		self.handle_register_resources(RegisterResources {
 			holder: to.clone(),
 			items: encoded.parked,
 		});
-		self.tx.send(message.into()).expect("not closed");
+		self.tx
+			.send(RootEvent::Send {
+				out: message,
+				rid: Some(id.clone()),
+				resources,
+			})
+			.expect("not closed");
 		(
 			pending,
 			CancelRequestGuard {
@@ -1943,6 +2033,26 @@ impl<C: Config> Rpc<C> {
 					RootEvent::OutgoingMessage(out) => {
 						inner.write().expect("write").deliver(out.to, out.message);
 					}
+					RootEvent::Send {
+						out,
+						rid,
+						resources,
+					} => {
+						inner.write().expect("write").deliver_held(
+							out.to,
+							Held {
+								message: out.message,
+								rid,
+								resources,
+							},
+						);
+					}
+					RootEvent::CancelRequest { to, rid } => {
+						inner.write().expect("write").cancel_request(to, rid);
+					}
+					RootEvent::Forget(to) => {
+						inner.write().expect("write").forget(&to);
+					}
 					RootEvent::IndexDrained { outbox, index } => {
 						inner.write().expect("write").index_drained(outbox, index);
 					}
@@ -2242,6 +2352,11 @@ impl<C: Config> Rpc<C> {
 		self.inner.write().expect("write").session_config = config;
 	}
 
+	pub fn forget(&self, address: C::Address) {
+		let inner = self.inner.read().expect("read");
+		let _ = inner.tx.send(RootEvent::Forget(address));
+	}
+
 	pub async fn wait_for_connection_to(&self, address: C::Address) -> Result<(), WaitError> {
 		let mut wait = {
 			let inner = self.inner.write().expect("write");
@@ -2325,6 +2440,83 @@ mod tests {
 
 	fn client(rpc: &Rpc<TestConfig>, to: u32) -> pinger::Client<TestConfig> {
 		crate::testing::pinger(rpc, to)
+	}
+
+	#[derive(Default, Clone)]
+	struct Counting {
+		pings: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+		seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+	}
+	impl Counting {
+		fn counts(&self) -> (usize, usize) {
+			use std::sync::atomic::Ordering::SeqCst;
+			(self.pings.load(SeqCst), self.seen.load(SeqCst))
+		}
+	}
+	impl pinger::Server<TestConfig> for Counting {
+		async fn ping(&self, _from: u32, value: u64) -> Result<u64, crate::testing::TestError> {
+			self.pings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			Ok(value + 1)
+		}
+		async fn seen(&self, _from: u32, _value: u64) {
+			self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_cancelled_request_that_waits_for_a_route_is_never_sent() {
+		let a = Rpc::<TestConfig>::new(1);
+		let b = Rpc::<TestConfig>::new(2);
+		let counting = Counting::default();
+		pinger::Server::register_endpoints(counting.clone(), &b);
+
+		let pending = tokio::spawn({
+			let c = client(&a, 2);
+			async move { c.ping(1).await }
+		});
+		sleep(Duration::from_millis(50)).await;
+		pending.abort();
+		let _ = pending.await;
+		sleep(Duration::from_millis(50)).await;
+
+		link(&a, &b);
+		let answer = timeout(WAIT, client(&a, 2).ping(5))
+			.await
+			.expect("answered")
+			.expect("response");
+		assert_eq!(answer, 6);
+		sleep(Duration::from_millis(50)).await;
+		assert_eq!(counting.counts(), (1, 0));
+	}
+
+	#[tokio::test]
+	async fn forgetting_an_address_drops_everything_that_waits_for_it() {
+		let a = Rpc::<TestConfig>::new(1);
+		let b = Rpc::<TestConfig>::new(2);
+		let counting = Counting::default();
+		pinger::Server::register_endpoints(counting.clone(), &b);
+
+		let pending = tokio::spawn({
+			let c = client(&a, 2);
+			async move { c.ping(1).await }
+		});
+		client(&a, 2).seen(7).expect("notified");
+		sleep(Duration::from_millis(50)).await;
+		a.forget(2);
+		let failed = timeout(WAIT, pending)
+			.await
+			.expect("failed in time")
+			.expect("joined");
+		assert!(failed.is_err());
+
+		link(&a, &b);
+		let answer = timeout(WAIT, client(&a, 2).ping(2))
+			.await
+			.expect("answered")
+			.expect("response");
+		assert_eq!(answer, 3);
+		sleep(Duration::from_millis(50)).await;
+		assert_eq!(counting.counts(), (1, 0));
 	}
 
 	#[tokio::test]
@@ -2460,11 +2652,11 @@ mod tests {
 			.get(&offerer)
 			.into_iter()
 			.flatten()
-			.any(|message| {
-				let Ok(Header::Request(request)) = packet::decode(message) else {
+			.any(|held| {
+				let Ok(Header::Request(request)) = packet::decode(&held.message) else {
 					return false;
 				};
-				let body = message.slice_ref(request.body);
+				let body = held.message.slice_ref(request.body);
 				matches!(
 					internal::decode::<u32>(request.method, &body),
 					Ok(Incoming::PipeFailed { id, .. }) if id.0 == pipe

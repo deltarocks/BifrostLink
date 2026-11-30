@@ -13,8 +13,8 @@ keywords = ["rpc", "async", "topology", "tokio", "networking"]
 categories = ["network-programming", "asynchronous"]
 
 [workspace.dependencies]
-bifrostlink = { version = "0.6.1", path = "crates/bifrostlink" }
-bifrostlink-ports = { version = "0.4.1", path = "crates/bifrostlink-ports" }
+bifrostlink = { version = "0.6.2", path = "crates/bifrostlink" }
+bifrostlink-ports = { version = "0.4.2", path = "crates/bifrostlink-ports" }
 
 bytes = "1.7.1"
 futures = "0.3.28"

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::{
 	connection::{ConnectionEnding, ConnectionMessage},
 	outbox::Outbox,
-	packet::OutgoingMessage,
+	packet::{OutgoingMessage, RequestId},
 	pipe::rendezvous::{Message, Token},
 	resource::ResourceId,
 };
@@ -13,6 +13,19 @@ pub enum RootEvent<Address> {
 	ConnectionEnding(ConnectionEnding<Address>),
 
 	OutgoingMessage(OutgoingMessage<Address>),
+
+	Send {
+		out: OutgoingMessage<Address>,
+		rid: Option<RequestId>,
+		resources: Vec<ResourceId>,
+	},
+
+	CancelRequest {
+		to: Address,
+		rid: RequestId,
+	},
+
+	Forget(Address),
 
 	NotifyConnectionWaiters(Address),
 
