@@ -14,6 +14,8 @@ type Via<K> = K | typeof DIRECT;
 
 type Neighbor<K> = { rtt: number; told: Map<K, Route<K>> };
 
+export type ExportPolicy<K> = (neighbor: K, to: K, path: K[]) => boolean;
+
 const U32_MAX = 0xffffffff;
 
 function rank<K>(
@@ -53,9 +55,25 @@ export class RouteSet<K> {
 	#me: K;
 	#neighbors = new Map<K, Neighbor<K>>();
 	#routes = new Map<K, Map<Via<K>, Route<K>>>();
+	#export: ExportPolicy<K>;
 
-	constructor(me: K) {
+	constructor(me: K, exportRoute: ExportPolicy<K> = () => true) {
 		this.#me = me;
+		this.#export = exportRoute;
+	}
+
+	reexport(neighbor?: K): RouteEvent<K>[] {
+		const out: RouteEvent<K>[] = [];
+		const neighbors = neighbor === undefined
+			? [...this.#neighbors.keys()]
+			: [neighbor];
+		const destinations = [...this.#routes.keys()];
+		for (const neighbor of neighbors) {
+			for (const to of destinations) {
+				this.#refresh(neighbor, to, out);
+			}
+		}
+		return out;
 	}
 
 	addNeighbor(neighbor: K, rtt: number): RouteEvent<K>[] {
@@ -219,13 +237,16 @@ export class RouteSet<K> {
 	}
 
 	#refresh(neighbor: K, to: K, out: RouteEvent<K>[]) {
-		const vias = this.#routes.get(to);
-		const want = vias &&
-			best([...vias].filter(([, route]) => !route.path.includes(neighbor)))
-				?.[1];
 		const state = this.#neighbors.get(neighbor);
 		if (state === undefined) {
 			return;
+		}
+		const vias = this.#routes.get(to);
+		let want = vias &&
+			best([...vias].filter(([, route]) => !route.path.includes(neighbor)))
+				?.[1];
+		if (want !== undefined && !this.#export(neighbor, to, [...want.path])) {
+			want = undefined;
 		}
 		if (want !== undefined) {
 			const told = state.told.get(to);

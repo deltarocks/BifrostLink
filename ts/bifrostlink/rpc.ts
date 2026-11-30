@@ -110,6 +110,7 @@ export type RpcOptions<A> = {
 	indexCapacity?: number;
 	sessionConfig?: Partial<SessionConfig>;
 	importRoute?(me: A, neighbor: A, to: A, path: A[]): boolean;
+	exportRoute?(me: A, neighbor: A, to: A, path: A[]): boolean;
 	forward?(
 		me: A,
 		arrivedFrom: A,
@@ -375,6 +376,7 @@ export class Rpc<A> {
 	#options: RpcOptions<A>;
 	#processing = false;
 	#closed = false;
+	#reachability = new Set<(address: A, reachable: boolean) => void>();
 	readonly #host: SessionHost;
 
 	constructor(me: A, options: RpcOptions<A>) {
@@ -382,7 +384,10 @@ export class Rpc<A> {
 		this.#me = me;
 		this.#meBytes = this.#encodeAddress(me);
 		this.#meKey = keyOf(this.#meBytes);
-		this.#set = new RouteSet(this.#meKey);
+		this.#set = new RouteSet(
+			this.#meKey,
+			(neighbor, to, path) => this.#exportRoute(neighbor, to, path),
+		);
 		this.#services.set(internal.ID, internal.NAME);
 		this.#indexCapacity = options.indexCapacity ?? CAPACITY;
 		this.#options = options;
@@ -437,6 +442,24 @@ export class Rpc<A> {
 			);
 		} catch (e) {
 			log.warn('route import policy failed', e);
+			return false;
+		}
+	}
+
+	#exportRoute(neighbor: Key, to: Key, path: Key[]): boolean {
+		const options = this.#options;
+		if (options.exportRoute === undefined) {
+			return true;
+		}
+		try {
+			return options.exportRoute(
+				this.#me,
+				this.#decodeAddress(bytesOf(neighbor)),
+				this.#decodeAddress(bytesOf(to)),
+				path.map((k) => this.#decodeAddress(bytesOf(k))),
+			);
+		} catch (e) {
+			log.warn('route export policy failed', e);
 			return false;
 		}
 	}
@@ -513,6 +536,55 @@ export class Rpc<A> {
 		this.#connections.delete(key);
 		connection.close();
 		this.#apply(this.#set.removeNeighbor(key));
+	}
+
+	reexport(neighbor?: A): void {
+		if (this.#closed) {
+			return;
+		}
+		this.#apply(
+			this.#set.reexport(
+				neighbor === undefined
+					? undefined
+					: keyOf(this.#encodeAddress(neighbor)),
+			),
+		);
+	}
+
+	onReachable(
+		listener: (address: A, reachable: boolean) => void,
+	): () => void {
+		const entry = (address: A, reachable: boolean) =>
+			listener(address, reachable);
+		this.#reachability.add(entry);
+		return () => {
+			this.#reachability.delete(entry);
+		};
+	}
+
+	#notifyReachability(changes: Array<[Key, boolean]>): void {
+		if (changes.length === 0 || this.#reachability.size === 0) {
+			return;
+		}
+		for (const [key, reachable] of changes) {
+			let address: A;
+			try {
+				address = this.#decodeAddress(bytesOf(key));
+			} catch (e) {
+				log.warn('reachability of an undecodable address', e);
+				continue;
+			}
+			for (const listener of [...this.#reachability]) {
+				if (!this.#reachability.has(listener)) {
+					continue;
+				}
+				try {
+					listener(address, reachable);
+				} catch (e) {
+					log.warn('reachability listener failed', e);
+				}
+			}
+		}
 	}
 
 	#connectionEnded(connection: Connection): void {
@@ -1265,14 +1337,17 @@ export class Rpc<A> {
 
 	#apply(events: RouteEvent<Key>[]): void {
 		const reachable: Key[] = [];
+		const changes: Array<[Key, boolean]> = [];
 		for (const event of events) {
 			switch (event.kind) {
 				case 'reachable':
 					this.#inbandCarrier(event.to, true);
 					reachable.push(event.to);
+					changes.push([event.to, true]);
 					break;
 				case 'unreachable':
 					this.#onUnreachable(event.to);
+					changes.push([event.to, false]);
 					break;
 				case 'advertise':
 					this.#advertise(event.neighbor, event.to, event.rtt, event.path);
@@ -1308,6 +1383,7 @@ export class Rpc<A> {
 				waiter.resolve();
 			}
 		}
+		this.#notifyReachability(changes);
 	}
 
 	#nextRequestId(): number {

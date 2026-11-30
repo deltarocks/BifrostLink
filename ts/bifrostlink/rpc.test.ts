@@ -8,7 +8,9 @@ import {
 } from '@std/assert';
 import { Resource } from './resource.ts';
 import * as internal from './internal.ts';
+import { PEER } from './link.ts';
 import { CONTROL_HIGH } from './outbox.ts';
+import * as packet from './packet.ts';
 import {
 	AlreadyConnectedError,
 	ListenerDeadError,
@@ -18,6 +20,7 @@ import {
 } from './rpc.ts';
 import { duplexPair } from './stream.ts';
 import {
+	codec,
 	echo,
 	Giver,
 	link,
@@ -211,6 +214,253 @@ Deno.test('refused routes are not learned', async () => {
 	await sleep(100);
 	assertEquals(await within(pinger(a, 3).ping({ value: 1n })), 2n);
 	closeAll(a, hub, open);
+});
+
+function reachableFrom(rpc: Rpc<number>): Set<number> {
+	const reachable = new Set<number>();
+	rpc.onReachable((address, up) => {
+		if (up) {
+			reachable.add(address);
+		} else {
+			reachable.delete(address);
+		}
+	});
+	return reachable;
+}
+
+function exporting(hidden: Set<string>): Omit<RpcOptions<number>, 'codec'> {
+	return {
+		exportRoute: (_me, neighbor, to) => !hidden.has(`${neighbor}>${to}`),
+	};
+}
+
+function seen(value: bigint, sender: number): Uint8Array {
+	const body = new Output();
+	test.Pinger.seen.Request.serialize({ value }, body);
+	const message = internal.request(
+		test.Pinger.SERVICE_ID,
+		test.Pinger.method.seen,
+		null,
+		body.into_inner(),
+	);
+	packet.stamp(message, packet.slots(message)!, sender, PEER);
+	return message;
+}
+
+Deno.test('a route refused for export is not offered', async () => {
+	const a = node(1);
+	const hub = node(2, exporting(new Set(['3>1'])));
+	const b = node(3);
+	const server = new Pinger();
+	test.Pinger.register_endpoints(server, b);
+	const known = reachableFrom(b);
+	link(a, hub);
+	link(hub, b);
+	await within(a.waitForConnectionTo(3));
+	await sleep(100);
+	assertEquals([...known], [2]);
+
+	const refused = await assertRejects(
+		() => within(pinger(a, 3).ping({ value: 1n })),
+		ResponseError,
+	);
+	assertStringIncludes(refused.message, 'could not forward');
+	pinger(a, 3).seen({ value: 1n });
+	await sleep(50);
+	assertEquals(server.observed, []);
+	closeAll(a, hub, b);
+});
+
+Deno.test('a sender which was not offered is dropped', async () => {
+	const b = node(3);
+	const server = new Pinger();
+	test.Pinger.register_endpoints(server, b);
+	const [ours, theirs] = duplexPair();
+	b.addDirect(2, theirs);
+	const hub = ours.writable.getWriter();
+
+	await hub.write(seen(1n, 1));
+	await sleep(50);
+	assertEquals(server.observed, []);
+
+	const address = new Output();
+	codec.encode(1, address);
+	await hub.write(internal.addForwarded(1, address.into_inner(), 0, []));
+	await hub.write(seen(2n, 1));
+	await within((async () => {
+		while (server.observed.length < 1) {
+			await sleep(5);
+		}
+	})());
+	assertEquals(server.observed, [2n]);
+	b.close();
+});
+
+Deno.test('reexport applies a changed export policy', async () => {
+	const hidden = new Set(['3>1']);
+	const a = node(1);
+	const hub = node(2, exporting(hidden));
+	const b = node(3);
+	const far = node(4);
+	test.Pinger.register_endpoints(new Pinger(), a);
+	const known = reachableFrom(b);
+	const knownFar = reachableFrom(far);
+	const knownNear = reachableFrom(a);
+	link(a, hub);
+	link(hub, b);
+	link(b, far);
+	await within(a.waitForConnectionTo(4));
+	await sleep(100);
+	assert(!known.has(1) && !knownFar.has(1));
+
+	hidden.clear();
+	await sleep(50);
+	assert(!known.has(1), 'the policy is applied on reexport');
+	hub.reexport(3);
+	assertEquals(await within(pinger(b, 1).ping({ value: 1n })), 2n);
+	assertEquals(await within(pinger(far, 1).ping({ value: 2n })), 3n);
+
+	hidden.add('3>1');
+	hidden.add('1>3');
+	hub.reexport();
+	await sleep(100);
+	assert(!known.has(1) && !knownFar.has(1));
+	assertEquals([...knownNear].sort(), [2, 4]);
+	assert(known.has(2) && known.has(4) && knownFar.has(2));
+
+	hidden.clear();
+	hub.reexport();
+	assertEquals(await within(pinger(far, 1).ping({ value: 3n })), 4n);
+	closeAll(a, hub, b, far);
+});
+
+Deno.test('a refused route is not leaked by updates', async () => {
+	const a = node(1);
+	const via = node(4);
+	const hub = node(2, exporting(new Set(['3>1'])));
+	const b = node(3);
+	const known = reachableFrom(b);
+	link(a, via, 5);
+	link(via, hub, 5);
+	link(hub, b);
+	await within(hub.waitForConnectionTo(1));
+	await sleep(100);
+	assertEquals([...known].sort(), [2, 4]);
+
+	link(a, hub);
+	await sleep(100);
+	assertEquals([...known].sort(), [2, 4]);
+	unlink(a, hub);
+	await sleep(100);
+	assertEquals([...known].sort(), [2, 4]);
+	unlink(hub, b);
+	link(hub, b);
+	await sleep(100);
+	assertEquals([...known].sort(), [2, 4]);
+	closeAll(a, via, hub, b);
+});
+
+Deno.test('a refused route is not leaked by index reuse', async () => {
+	const hidden = new Set<string>();
+	const hub = node(2, { indexCapacity: 1, ...exporting(hidden) });
+	const b = node(3);
+	const first = node(4);
+	const waiting = node(1);
+	const later = node(5);
+	test.Pinger.register_endpoints(new Pinger(), later);
+	const known = reachableFrom(b);
+	link(hub, b);
+	link(hub, first);
+	await sleep(20);
+	link(hub, waiting);
+	await sleep(50);
+	assertEquals([...known].sort(), [2, 4]);
+
+	hidden.add('3>1');
+	hub.reexport(3);
+	unlink(hub, first);
+	await sleep(100);
+	assertEquals(
+		[...known],
+		[2],
+		'the freed index is not given to a refused route',
+	);
+
+	link(hub, later);
+	assertEquals(await within(pinger(b, 5).ping({ value: 1n })), 2n);
+	assert(!known.has(1));
+
+	hidden.clear();
+	hub.reexport(3);
+	unlink(hub, later);
+	await within(b.waitForConnectionTo(1));
+	closeAll(hub, b, first, waiting, later);
+});
+
+Deno.test('a reachability listener may reexport', async () => {
+	const hidden = new Set<string>();
+	const a = node(1);
+	const hub = node(2, exporting(hidden));
+	const b = node(3);
+	const known = reachableFrom(b);
+	hub.onReachable((address, up) => {
+		if (address === 1 && up) {
+			hidden.add('3>1');
+			hub.reexport();
+		}
+	});
+	link(hub, b);
+	link(a, hub);
+	await sleep(100);
+	assertEquals([...known], [2]);
+	closeAll(a, hub, b);
+});
+
+Deno.test('a failing export policy refuses', async () => {
+	const a = node(1);
+	const hub = node(2, {
+		exportRoute: () => {
+			throw new Error('broken');
+		},
+	});
+	const b = node(3);
+	const known = reachableFrom(b);
+	link(a, hub);
+	link(hub, b);
+	await sleep(100);
+	assertEquals([...known], [2]);
+	closeAll(a, hub, b);
+});
+
+Deno.test('reachability is reported to listeners', async () => {
+	const a = node(1);
+	const b = node(2);
+	const c = node(3);
+	const events: Array<[number, boolean]> = [];
+	a.onReachable(() => {
+		throw new Error('broken');
+	});
+	const unsubscribe = a.onReachable((address, up) => {
+		events.push([address, up]);
+	});
+	link(a, b);
+	assertEquals(events, [[2, true]]);
+	link(b, c);
+	await within(a.waitForConnectionTo(3));
+	assertEquals(events, [[2, true], [3, true]]);
+	unlink(b, c);
+	await sleep(100);
+	assertEquals(events, [[2, true], [3, true], [3, false]]);
+	link(b, c);
+	await within(a.waitForConnectionTo(3));
+	unlink(a, b);
+	assertEquals(events.slice(3), [[3, true], [3, false], [2, false]]);
+
+	unsubscribe();
+	link(a, b);
+	await within(a.waitForConnectionTo(3));
+	assertEquals(events.length, 6);
+	closeAll(a, b, c);
 });
 
 Deno.test('missing handler answers with an error', async () => {
