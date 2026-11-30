@@ -130,6 +130,64 @@ async fn single_link(seed: u64) {
 	world.check().await;
 }
 
+async fn filtered(seed: u64) {
+	let mut world = World::new("filtered", seed);
+	let size = world.rng.random_range(4..=6u32);
+	let capacities: &[u16] = &[1, 2, CAPACITY];
+	let nodes: Vec<u32> = (1..=size).collect();
+	for node in &nodes {
+		world.add_node(*node);
+	}
+	for node in 2..=size {
+		let peer = world.rng.random_range(1..node);
+		let capacity = *capacities.choose(&mut world.rng).expect("capacities");
+		world.link(node, peer, NETWORK, capacity);
+	}
+	for _ in 0..300 {
+		match world.rng.random_range(0..100) {
+			0..50 => traffic(&mut world, &nodes),
+			50..80 => {
+				let Some((a, b)) = world.edge_list().choose(&mut world.rng).copied() else {
+					continue;
+				};
+				let (at, neighbor) = if world.rng.random_bool(0.5) {
+					(a, b)
+				} else {
+					(b, a)
+				};
+				let to = *nodes.choose(&mut world.rng).expect("nodes");
+				world.toggle_export(at, neighbor, to);
+			}
+			80..88 => {
+				let a = *nodes.choose(&mut world.rng).expect("nodes");
+				let b = *nodes.choose(&mut world.rng).expect("nodes");
+				let capacity = *capacities.choose(&mut world.rng).expect("capacities");
+				world.link(a, b, NETWORK, capacity);
+			}
+			roll => {
+				let Some((a, b)) = world.edge_list().choose(&mut world.rng).copied() else {
+					continue;
+				};
+				match roll {
+					88..94 => world.unlink(a, b),
+					94..97 => world.reconnect(a, b),
+					_ => world.relink(a, b),
+				}
+			}
+		}
+		world.pause(Duration::from_millis(2)).await;
+	}
+	world.export_all();
+	world.check().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn export_filter_churn_stays_consistent() {
+	for seed in seeds(4) {
+		filtered(seed).await;
+	}
+}
+
 #[tokio::test(start_paused = true)]
 async fn network_survives_churn() {
 	for seed in seeds(4) {

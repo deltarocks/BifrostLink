@@ -72,6 +72,7 @@ impl AddressT for u32 {
 
 pub const UNROUTED: u32 = 9001;
 pub const SEALED: u32 = 9002;
+pub const UNEXPORTED: u32 = 9003;
 pub const ISOLATED: std::ops::RangeInclusive<u32> = 9100..=9199;
 
 pub struct TestConfig;
@@ -81,6 +82,10 @@ impl Config for TestConfig {
 
 	fn import_route(_me: &u32, _neighbor: &u32, to: &u32, _path: &[u32]) -> bool {
 		*to != UNROUTED
+	}
+
+	fn export_route(_me: &u32, _neighbor: &u32, to: &u32, _path: &[u32]) -> bool {
+		*to != UNEXPORTED
 	}
 
 	fn forward(

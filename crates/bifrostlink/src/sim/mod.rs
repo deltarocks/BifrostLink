@@ -210,6 +210,7 @@ pub(crate) struct World {
 	next_id: u32,
 	issued: Vec<Issued>,
 	tasks: Vec<JoinHandle<()>>,
+	hidden: Arc<Mutex<BTreeSet<(u32, u32, u32)>>>,
 }
 
 impl World {
@@ -224,6 +225,7 @@ impl World {
 			next_id: 0,
 			issued: Vec::new(),
 			tasks: Vec::new(),
+			hidden: Default::default(),
 		}
 	}
 
@@ -247,7 +249,31 @@ impl World {
 				)),
 			}
 		});
+		let hidden = self.hidden.clone();
+		rpc.set_export_filter(move |neighbor, to, _path| {
+			!hidden
+				.lock()
+				.expect("hidden")
+				.contains(&(me, *neighbor, *to))
+		});
 		self.nodes.insert(me, rpc);
+	}
+
+	pub(crate) fn toggle_export(&mut self, at: u32, neighbor: u32, to: u32) {
+		{
+			let mut hidden = self.hidden.lock().expect("hidden");
+			if !hidden.remove(&(at, neighbor, to)) {
+				hidden.insert((at, neighbor, to));
+			}
+		}
+		self.nodes[&at].reexport(Some(&neighbor));
+	}
+
+	pub(crate) fn export_all(&mut self) {
+		self.hidden.lock().expect("hidden").clear();
+		for rpc in self.nodes.values() {
+			rpc.reexport(None);
+		}
 	}
 
 	pub(crate) fn node_ids(&self) -> Vec<u32> {

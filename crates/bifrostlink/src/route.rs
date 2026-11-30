@@ -1,4 +1,5 @@
 use std::collections::{HashMap, hash_map::Entry};
+use std::sync::Arc;
 
 use tracing::{debug, warn};
 
@@ -50,10 +51,14 @@ struct Neighbor<Address> {
 	told: HashMap<Address, Route<Address>>,
 }
 
+pub type ExportPolicy<Address> =
+	Arc<dyn Fn(&Address, &Address, &[Address]) -> bool + Send + Sync + 'static>;
+
 pub struct RouteSet<Address> {
 	me: Address,
 	neighbors: HashMap<Address, Neighbor<Address>>,
 	routes: HashMap<Address, HashMap<Via<Address>, Route<Address>>>,
+	export: ExportPolicy<Address>,
 }
 
 impl<Address> RouteSet<Address>
@@ -65,7 +70,28 @@ where
 			me,
 			neighbors: HashMap::new(),
 			routes: HashMap::new(),
+			export: Arc::new(|_, _, _| true),
 		}
+	}
+
+	pub fn set_export(&mut self, export: ExportPolicy<Address>) {
+		self.export = export;
+	}
+
+	#[must_use]
+	pub fn reexport(&mut self, neighbor: Option<&Address>) -> Vec<RouteEvent<Address>> {
+		let mut out = Vec::new();
+		let neighbors: Vec<Address> = match neighbor {
+			Some(neighbor) => vec![neighbor.clone()],
+			None => self.neighbors.keys().cloned().collect(),
+		};
+		let destinations: Vec<Address> = self.routes.keys().cloned().collect();
+		for neighbor in &neighbors {
+			for to in &destinations {
+				self.refresh(neighbor, to, &mut out);
+			}
+		}
+		out
 	}
 
 	#[must_use]
@@ -281,12 +307,19 @@ where
 	}
 
 	fn refresh(&mut self, neighbor: &Address, to: &Address, out: &mut Vec<RouteEvent<Address>>) {
-		let want = self.routes.get(to).and_then(|vias| {
-			vias.iter()
-				.filter(|(_, route)| !route.path.contains(neighbor))
-				.min_by_key(rank)
-				.map(|(_, route)| route.clone())
-		});
+		if !self.neighbors.contains_key(neighbor) {
+			return;
+		}
+		let want = self
+			.routes
+			.get(to)
+			.and_then(|vias| {
+				vias.iter()
+					.filter(|(_, route)| !route.path.contains(neighbor))
+					.min_by_key(rank)
+					.map(|(_, route)| route.clone())
+			})
+			.filter(|want| (self.export)(neighbor, to, &want.path));
 		let Some(state) = self.neighbors.get_mut(neighbor) else {
 			return;
 		};

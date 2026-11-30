@@ -83,6 +83,15 @@ pub trait Config: 'static {
 		true
 	}
 
+	fn export_route(
+		_me: &Self::Address,
+		_neighbor: &Self::Address,
+		_to: &Self::Address,
+		_path: &[Self::Address],
+	) -> bool {
+		true
+	}
+
 	fn forward(
 		_me: &Self::Address,
 		_arrived_from: &Self::Address,

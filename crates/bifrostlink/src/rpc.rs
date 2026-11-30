@@ -22,7 +22,7 @@ use crate::pipe::{
 use crate::resource::{self, Cleanup, RegisterResources, ResourceId};
 // use crate::polling::notification::OpaquePollingNotification;
 // use crate::polling::request::OpaquePollingRequest;
-use crate::route::{RouteEvent, RouteSet, Rtt};
+use crate::route::{ExportPolicy, RouteEvent, RouteSet, Rtt};
 use crate::util::AbortOnDrop;
 use crate::{AddressT, Config, Port, Transit, decode_body, encode_address, pds};
 use bytes::Bytes;
@@ -30,7 +30,7 @@ use futures::Future;
 use futures::future::BoxFuture;
 
 use tokio::sync::mpsc::UnboundedSender as Sender;
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
@@ -116,6 +116,19 @@ pub(crate) struct RpcInner<C: Config> {
 	carrier_available: HashMap<(&'static str, C::Address), bool>,
 	session_config: SessionConfig,
 	index_capacity: u16,
+	reachability: Vec<Sender<(C::Address, bool)>>,
+}
+
+fn export_policy<C: Config>(
+	me: C::Address,
+	filter: Option<ExportPolicy<C::Address>>,
+) -> ExportPolicy<C::Address> {
+	Arc::new(move |neighbor, to, path| {
+		C::export_route(&me, neighbor, to, path)
+			&& filter
+				.as_ref()
+				.is_none_or(|filter| filter(neighbor, to, path))
+	})
 }
 
 type DatagramHandler<C> = Arc<dyn Fn(<C as Config>::Address, Bytes) + Send + Sync>;
@@ -669,11 +682,15 @@ impl<C: Config> RpcInner<C> {
 				RouteEvent::Reachable(to) => {
 					self.broker.reachable(&to, Instant::now());
 					self.inband_carrier(&to, true);
+					self.notify_reachability(&to, true);
 					self.tx
 						.send(RootEvent::NotifyConnectionWaiters(to))
 						.expect("not closed");
 				}
-				RouteEvent::Unreachable(to) => self.on_unreachable(to),
+				RouteEvent::Unreachable(to) => {
+					self.on_unreachable(to.clone());
+					self.notify_reachability(&to, false);
+				}
 				RouteEvent::Advertise {
 					neighbor,
 					to,
@@ -697,6 +714,19 @@ impl<C: Config> RpcInner<C> {
 				RouteEvent::Withdraw { neighbor, to } => self.withdraw(neighbor, to),
 			}
 		}
+	}
+	fn notify_reachability(&mut self, to: &C::Address, reachable: bool) {
+		self.reachability
+			.retain(|listener| listener.send((to.clone(), reachable)).is_ok());
+	}
+	fn reexport(&mut self, neighbor: Option<&C::Address>) {
+		let events = self.set.reexport(neighbor);
+		self.apply(events);
+	}
+	fn set_export_filter(&mut self, filter: ExportPolicy<C::Address>) {
+		self.set
+			.set_export(export_policy::<C>(self.me.clone(), Some(filter)));
+		self.reexport(None);
 	}
 	fn advertise(&self, neighbor: C::Address, to: C::Address, rtt: Rtt, path: Vec<C::Address>) {
 		let Some(connection) = self.connection(&neighbor) else {
@@ -1883,7 +1913,8 @@ impl<C: Config> Rpc<C> {
 		let (etx, mut erx) = unbounded_channel::<RootEvent<C::Address>>();
 		let (connection_tx, _) = broadcast::channel(1000);
 		let connection_tx2 = connection_tx.clone();
-		let set = RouteSet::new(me.clone());
+		let mut set = RouteSet::new(me.clone());
+		set.set_export(export_policy::<C>(me.clone(), None));
 
 		let (set_pending, get_pending) = tokio::sync::oneshot::channel();
 		let join_handle = tokio::spawn(async move {
@@ -1984,6 +2015,7 @@ impl<C: Config> Rpc<C> {
 				..SessionConfig::default()
 			},
 			index_capacity: CAPACITY,
+			reachability: Vec::new(),
 		}));
 		inner.write().expect("write").this = Arc::downgrade(&inner);
 		set_pending
@@ -2005,6 +2037,24 @@ impl<C: Config> Rpc<C> {
 	pub fn replace_direct(&self, to: C::Address, port: Port, rtt: Rtt) {
 		let mut inner = self.inner.write().expect("write");
 		inner.replace_direct(to, port, rtt);
+	}
+
+	pub fn set_export_filter(
+		&self,
+		filter: impl Fn(&C::Address, &C::Address, &[C::Address]) -> bool + Send + Sync + 'static,
+	) {
+		let mut inner = self.inner.write().expect("write");
+		inner.set_export_filter(Arc::new(filter));
+	}
+	pub fn reexport(&self, neighbor: Option<&C::Address>) {
+		let mut inner = self.inner.write().expect("write");
+		inner.reexport(neighbor);
+	}
+	pub fn reachability(&self) -> UnboundedReceiver<(C::Address, bool)> {
+		let (tx, rx) = unbounded_channel();
+		let mut inner = self.inner.write().expect("write");
+		inner.reachability.push(tx);
+		rx
 	}
 
 	#[doc(hidden)]
@@ -3090,6 +3140,227 @@ mod tests {
 			inner.connection(&9).expect("connected").outbox.clone()
 		};
 		assert_eq!(b_to_9.assigned(&1), Some(sender));
+	}
+
+	type Hidden = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(u32, u32)>>>;
+	fn hiding(rpc: &Rpc<TestConfig>, pairs: &[(u32, u32)]) -> Hidden {
+		let hidden = Hidden::default();
+		hidden.lock().expect("lock").extend(pairs.iter().copied());
+		rpc.set_export_filter({
+			let hidden = hidden.clone();
+			move |neighbor, to, _path| !hidden.lock().expect("lock").contains(&(*neighbor, *to))
+		});
+		hidden
+	}
+	fn seen_by(rpc: &Rpc<TestConfig>) -> UnboundedReceiver<u64> {
+		let (tx, rx) = unbounded_channel();
+		pinger::Server::register_endpoints(
+			Pinger {
+				delay: None,
+				seen: Some(tx),
+			},
+			rpc,
+		);
+		rx
+	}
+	fn seen(value: u64) -> Bytes {
+		packet::request(
+			&0u32,
+			pinger::SERVICE_ID,
+			pinger::method::SEEN,
+			None,
+			&varint(value),
+		)
+		.message
+	}
+
+	#[tokio::test]
+	async fn export_refused_routes_are_not_offered() {
+		use crate::testing::UNEXPORTED;
+
+		let (a, hub) = linked();
+		let b = Rpc::<TestConfig>::new(3);
+		let unexported = Rpc::<TestConfig>::new(UNEXPORTED);
+		let _hidden = hiding(&hub, &[(3, 1)]);
+		let mut seen = seen_by(&b);
+		link(&hub, &b);
+		link(&hub, &unexported);
+		sleep(SETTLE).await;
+		assert!(has(&a, 3) && !has(&b, 1));
+		assert!(has(&hub, UNEXPORTED) && !has(&a, UNEXPORTED) && !has(&b, UNEXPORTED));
+		assert!(has(&unexported, 1) && has(&unexported, 3));
+
+		let refused = timeout(WAIT, client(&a, 3).ping(1))
+			.await
+			.expect("refusal reported");
+		assert!(
+			refused
+				.expect_err("refused")
+				.0
+				.contains("could not forward")
+		);
+		client(&a, 3).seen(1).expect("sent");
+		sleep(SETTLE).await;
+		assert!(seen.try_recv().is_err());
+	}
+
+	#[tokio::test]
+	async fn sender_which_was_not_offered_is_dropped() {
+		let b = Rpc::<TestConfig>::new(3);
+		let mut seen = seen_by(&b);
+		let Port {
+			sender: hub,
+			receiver: _hub_rx,
+			abort_handle: _hub_abort,
+		} = fake_peer(&b, 2);
+
+		hub.send(wire(self::seen(1), index_of(1), PEER))
+			.await
+			.expect("open");
+		sleep(SETTLE).await;
+		assert!(seen.try_recv().is_err());
+
+		hub.send(internal::add_forwarded(&3u32, index_of(1), &1u32, Rtt(0), &[]).message)
+			.await
+			.expect("open");
+		hub.send(wire(self::seen(2), index_of(1), PEER))
+			.await
+			.expect("open");
+		let got = timeout(WAIT, seen.recv()).await.expect("delivered");
+		assert_eq!(got, Some(2));
+	}
+
+	#[tokio::test]
+	async fn reexport_applies_a_changed_filter() {
+		let (a, hub) = linked();
+		let b = Rpc::<TestConfig>::new(3);
+		let far = Rpc::<TestConfig>::new(4);
+		answering(&a);
+		let hidden = hiding(&hub, &[(3, 1)]);
+		link(&hub, &b);
+		link(&b, &far);
+		sleep(SETTLE).await;
+		assert!(has(&a, 4) && !has(&b, 1) && !has(&far, 1));
+
+		hidden.lock().expect("lock").clear();
+		sleep(SETTLE).await;
+		assert!(!has(&b, 1), "the filter is applied on reexport");
+		hub.reexport(Some(&3));
+		for rpc in [&b, &far] {
+			let answer = timeout(WAIT, client(rpc, 1).ping(1))
+				.await
+				.expect("answered");
+			assert_eq!(answer.expect("response"), 2);
+		}
+
+		hidden.lock().expect("lock").extend([(3, 1), (1, 3)]);
+		hub.reexport(None);
+		sleep(SETTLE).await;
+		assert!(!has(&b, 1) && !has(&far, 1) && !has(&a, 3));
+		assert!(has(&a, 4) && has(&b, 4) && has(&far, 2));
+
+		hidden.lock().expect("lock").clear();
+		hub.reexport(None);
+		let answer = timeout(WAIT, client(&far, 1).ping(2))
+			.await
+			.expect("answered");
+		assert_eq!(answer.expect("response"), 3);
+	}
+
+	#[tokio::test]
+	async fn setting_a_filter_withdraws_offered_routes() {
+		let (a, hub) = linked();
+		let b = Rpc::<TestConfig>::new(3);
+		link(&hub, &b);
+		sleep(SETTLE).await;
+		assert!(has(&b, 1));
+		let _hidden = hiding(&hub, &[(3, 1)]);
+		sleep(SETTLE).await;
+		assert!(!has(&b, 1) && has(&a, 3));
+	}
+
+	#[tokio::test]
+	async fn refused_route_is_not_leaked_by_updates() {
+		let a = Rpc::<TestConfig>::new(1);
+		let via = Rpc::<TestConfig>::new(4);
+		let hub = Rpc::<TestConfig>::new(2);
+		let b = Rpc::<TestConfig>::new(3);
+		let _hidden = hiding(&hub, &[(3, 1)]);
+		let (pa, pv) = connect();
+		a.add_direct(4, pa, Rtt(5)).expect("first connection");
+		via.add_direct(1, pv, Rtt(5)).expect("first connection");
+		let (pv, ph) = connect();
+		via.add_direct(2, pv, Rtt(5)).expect("first connection");
+		hub.add_direct(4, ph, Rtt(5)).expect("first connection");
+		link(&hub, &b);
+		sleep(SETTLE).await;
+		assert!(has(&hub, 1) && has(&b, 4) && !has(&b, 1));
+
+		link(&a, &hub);
+		sleep(SETTLE).await;
+		assert!(!has(&b, 1));
+		unlink(&a, &hub);
+		sleep(SETTLE).await;
+		assert!(has(&hub, 1) && !has(&b, 1));
+		unlink(&hub, &b);
+		link(&hub, &b);
+		sleep(SETTLE).await;
+		assert!(has(&b, 4) && !has(&b, 1));
+	}
+
+	#[tokio::test]
+	async fn refused_route_is_not_leaked_by_index_reuse() {
+		let hub = Rpc::<TestConfig>::new(2);
+		let b = Rpc::<TestConfig>::new(3);
+		hub.set_index_capacity(1);
+		let hidden = hiding(&hub, &[]);
+		link(&hub, &b);
+		let _first = fake_peer(&hub, 4);
+		sleep(SETTLE).await;
+		let _waiting = fake_peer(&hub, 1);
+		sleep(SETTLE).await;
+		assert!(has(&b, 4) && !has(&b, 1), "the only index is taken");
+
+		hidden.lock().expect("lock").insert((3, 1));
+		hub.reexport(Some(&3));
+		hub.remove_direct(4);
+		sleep(SETTLE).await;
+		assert!(!has(&b, 4));
+		assert!(!has(&b, 1), "freed index is not given to a refused route");
+
+		let _later = fake_peer(&hub, 5);
+		sleep(SETTLE).await;
+		assert!(has(&b, 5) && !has(&b, 1));
+
+		hidden.lock().expect("lock").clear();
+		hub.reexport(Some(&3));
+		hub.remove_direct(5);
+		sleep(SETTLE).await;
+		assert!(has(&b, 1), "freed index went to the allowed route");
+	}
+
+	#[tokio::test]
+	async fn reachability_is_reported() {
+		let a = Rpc::<TestConfig>::new(1);
+		let b = Rpc::<TestConfig>::new(2);
+		let c = Rpc::<TestConfig>::new(3);
+		let mut events = a.reachability();
+		let dropped = a.reachability();
+		let mut next = async || timeout(WAIT, events.recv()).await.expect("reported");
+		link(&a, &b);
+		assert_eq!(next().await, Some((2, true)));
+		link(&b, &c);
+		assert_eq!(next().await, Some((3, true)));
+		unlink(&b, &c);
+		assert_eq!(next().await, Some((3, false)));
+		link(&b, &c);
+		assert_eq!(next().await, Some((3, true)));
+
+		drop(dropped);
+		unlink(&a, &b);
+		assert_eq!(next().await, Some((3, false)));
+		assert_eq!(next().await, Some((2, false)));
+		assert_eq!(a.inner.read().expect("read").reachability.len(), 1);
 	}
 
 	#[test]
