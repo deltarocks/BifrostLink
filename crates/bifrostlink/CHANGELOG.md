@@ -2,6 +2,16 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.6.1] 2026-11-30
+
+### Added features
+
+- Route export policy and reachability events
+
+### Other changes
+
+- test: Route policy and reachability
+
 ## [v0.6.0] 2026-11-29
 
 ### Breaking changes

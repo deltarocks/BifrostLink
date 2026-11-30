@@ -12,7 +12,7 @@ use tokio::time::{sleep, timeout};
 use crate::link::TableState;
 use crate::testing::generated::test::pinger;
 use crate::testing::{TestConfig, TestError};
-use crate::{Port, Rpc, Rtt};
+use crate::{Config as _, Port, Rpc, Rtt};
 
 mod scenarios;
 
@@ -211,6 +211,7 @@ pub(crate) struct World {
 	issued: Vec<Issued>,
 	tasks: Vec<JoinHandle<()>>,
 	hidden: Arc<Mutex<BTreeSet<(u32, u32, u32)>>>,
+	reachability: BTreeMap<u32, UnboundedReceiver<(u32, bool)>>,
 }
 
 impl World {
@@ -226,11 +227,13 @@ impl World {
 			issued: Vec::new(),
 			tasks: Vec::new(),
 			hidden: Default::default(),
+			reachability: BTreeMap::new(),
 		}
 	}
 
 	pub(crate) fn add_node(&mut self, me: u32) {
 		let rpc = Rpc::<TestConfig>::new(me);
+		self.reachability.insert(me, rpc.reachability());
 		pinger::Server::register_endpoints(
 			Server {
 				me,
@@ -428,6 +431,73 @@ impl World {
 		self.edges[&key(a, b)].capacity
 	}
 
+	fn exports(&self, at: u32, neighbor: u32, to: u32) -> bool {
+		TestConfig::export_route(&at, &neighbor, &to, &[])
+			&& !self
+				.hidden
+				.lock()
+				.expect("hidden")
+				.contains(&(at, neighbor, to))
+	}
+
+	fn passes(&self, at: u32, neighbor: u32, to: u32) -> bool {
+		self.exports(at, neighbor, to) && TestConfig::import_route(&neighbor, &at, &to, &[])
+	}
+
+	fn unrestricted(&self, to: u32) -> bool {
+		self.edges
+			.keys()
+			.filter(|(a, b)| *a != to && *b != to)
+			.all(|(a, b)| self.passes(*a, *b, to) && self.passes(*b, *a, to))
+	}
+
+	fn reachable(&self) -> BTreeMap<u32, BTreeSet<u32>> {
+		let mut reachable: BTreeMap<u32, BTreeSet<u32>> = self
+			.nodes
+			.keys()
+			.map(|node| (*node, BTreeSet::new()))
+			.collect();
+		for to in self.nodes.keys().copied() {
+			let mut seen = self.neighbors(to);
+			let mut queue: VecDeque<u32> = seen.iter().copied().collect();
+			while let Some(at) = queue.pop_front() {
+				for next in self.neighbors(at) {
+					if next != to && !seen.contains(&next) && self.passes(at, next, to) {
+						seen.insert(next);
+						queue.push_back(next);
+					}
+				}
+			}
+			for from in seen {
+				reachable.get_mut(&from).expect("node").insert(to);
+			}
+		}
+		reachable
+	}
+
+	fn delivers(&self, states: &BTreeMap<u32, NodeState<u32>>, from: u32, to: u32) -> bool {
+		let mut at = from;
+		for _ in 0..=self.nodes.len() {
+			let Some(next) = states[&at].next_hops.get(&to).copied() else {
+				return false;
+			};
+			if at != from {
+				let indexed = states[&at]
+					.links
+					.get(&next)
+					.is_some_and(|link| link.table.live.values().any(|known| *known == from));
+				if !indexed || !TestConfig::import_route(&next, &at, &from, &[]) {
+					return false;
+				}
+			}
+			if next == to {
+				return true;
+			}
+			at = next;
+		}
+		false
+	}
+
 	fn check_links(&self, states: &BTreeMap<u32, NodeState<u32>>, problems: &mut Vec<String>) {
 		for (a, state) in states {
 			let expected = self.neighbors(*a);
@@ -442,6 +512,11 @@ impl World {
 					continue;
 				}
 				let table = &link.table;
+				for to in &link.told {
+					if !self.exports(*a, *b, *to) {
+						problems.push(format!("{a}->{b}: told {to}, which policy hides"));
+					}
+				}
 				if link.closed {
 					problems.push(format!("{a}->{b}: the connection is closed"));
 				}
@@ -485,10 +560,16 @@ impl World {
 		}
 	}
 
-	fn check_routes(&self, states: &BTreeMap<u32, NodeState<u32>>, problems: &mut Vec<String>) {
+	fn check_routes(
+		&self,
+		states: &BTreeMap<u32, NodeState<u32>>,
+		reachable: &BTreeMap<u32, BTreeSet<u32>>,
+		problems: &mut Vec<String>,
+	) {
 		let full = self.fully_indexed();
 		for (a, state) in states {
 			let component = self.component(*a);
+			let allowed = &reachable[a];
 			let routes: BTreeSet<u32> = state.routes.iter().copied().collect();
 			if !routes.is_subset(&component) {
 				problems.push(format!(
@@ -496,10 +577,16 @@ impl World {
 					&routes - &component
 				));
 			}
-			if full && routes != component {
+			let refused = &(&routes & &component) - allowed;
+			if !refused.is_empty() {
 				problems.push(format!(
-					"{a} has no routes to {:?} in its component",
-					&component - &routes
+					"{a} has routes to {refused:?}, which policy keeps from it"
+				));
+			}
+			let missing = allowed - &routes;
+			if full && !missing.is_empty() {
+				problems.push(format!(
+					"{a} has no routes to {missing:?}, which policy allows"
 				));
 			}
 			let parked: BTreeSet<u32> = state.parked.iter().copied().collect();
@@ -520,6 +607,12 @@ impl World {
 						problems.push(format!("{a}->{to}: {at} forwards to non-neighbor {next}"));
 						break;
 					}
+					if next != *to && !self.passes(next, at, *to) {
+						problems.push(format!(
+							"{a}->{to}: {at} forwards through {next}, which may not offer it"
+						));
+						break;
+					}
 					if next == *to {
 						break;
 					}
@@ -536,32 +629,65 @@ impl World {
 	async fn probe(&mut self, states: &BTreeMap<u32, NodeState<u32>>, problems: &mut Vec<String>) {
 		let full = self.fully_indexed();
 		let mut probes = Vec::new();
-		for (from, state) in states {
-			let targets: BTreeSet<u32> = if full {
-				self.component(*from)
-			} else {
-				state.routes.iter().copied().collect()
-			};
-			for to in targets {
+		for from in states.keys().copied() {
+			for to in self.component(from) {
+				let delivers = self.delivers(states, from, to) && self.delivers(states, to, from);
+				if full && !delivers && self.unrestricted(from) && self.unrestricted(to) {
+					problems.push(format!(
+						"probe {from}->{to} can't be delivered, though no policy covers either end"
+					));
+				}
 				let id = self.next_id();
-				let value = pack(*from, to, id);
-				let client = pinger::Client::new(self.nodes[from].remote(to));
+				let value = pack(from, to, id);
+				let client = pinger::Client::new(self.nodes[&from].remote(to));
 				probes.push(async move {
 					let result = timeout(PROBE, client.ping(value)).await;
-					(*from, to, value, result)
+					(from, to, value, delivers, result)
 				});
 			}
 		}
-		for (from, to, value, result) in futures::future::join_all(probes).await {
-			match result {
-				Ok(Ok(answer)) if answer == value + 1 => {}
-				Ok(Ok(answer)) => {
+		for (from, to, value, delivers, result) in futures::future::join_all(probes).await {
+			match (result, delivers) {
+				(Ok(Ok(answer)), _) if answer != value + 1 => {
 					problems.push(format!("probe {from}->{to} got the answer {answer:#x}"))
 				}
-				Ok(Err(e)) if full => problems.push(format!("probe {from}->{to} failed: {e}")),
-				Err(_) if full => problems.push(format!("probe {from}->{to} got no answer")),
-				Ok(Err(_)) => self.log.lock().expect("log").count("probes failed"),
-				Err(_) => self.log.lock().expect("log").count("probes unanswered"),
+				(Ok(Ok(_)), true) => self.log.lock().expect("log").count("probes answered"),
+				(Ok(Ok(_)), false) => problems.push(format!(
+					"probe {from}->{to} was answered, though routes and indexes can't carry it"
+				)),
+				(Ok(Err(e)), true) => problems.push(format!("probe {from}->{to} failed: {e}")),
+				(Err(_), true) => problems.push(format!("probe {from}->{to} got no answer")),
+				(_, false) => self.log.lock().expect("log").count("probes refused"),
+			}
+		}
+	}
+
+	fn check_reachability(
+		&mut self,
+		states: &BTreeMap<u32, NodeState<u32>>,
+		problems: &mut Vec<String>,
+	) {
+		for (me, events) in &mut self.reachability {
+			let mut reported = BTreeMap::new();
+			while let Ok((to, up)) = events.try_recv() {
+				let state = if up { "reachable" } else { "unreachable" };
+				if to == *me {
+					problems.push(format!("{me} reported itself {state}"));
+				}
+				if reported.insert(to, up).unwrap_or(false) == up {
+					problems.push(format!("{me} reported {to} {state} twice in a row"));
+				}
+			}
+			let reachable: BTreeSet<u32> = reported
+				.into_iter()
+				.filter(|(_, up)| *up)
+				.map(|(to, _)| to)
+				.collect();
+			let routes: BTreeSet<u32> = states[me].routes.iter().copied().collect();
+			if reachable != routes {
+				problems.push(format!(
+					"{me} reported {reachable:?} reachable, but has routes to {routes:?}"
+				));
 			}
 		}
 	}
@@ -574,8 +700,10 @@ impl World {
 			.map(|(id, rpc)| (*id, rpc.sim_state()))
 			.collect();
 		let mut problems = Vec::new();
+		let reachable = self.reachable();
 		self.check_links(&states, &mut problems);
-		self.check_routes(&states, &mut problems);
+		self.check_routes(&states, &reachable, &mut problems);
+		self.check_reachability(&states, &mut problems);
 		self.probe(&states, &mut problems).await;
 		for task in self.tasks.drain(..) {
 			task.abort();
@@ -589,6 +717,11 @@ impl World {
 			.count();
 		let mut stats = log.stats;
 		stats.insert("requests lost while the target stayed reachable", hung);
+		stats.insert("fully indexed", usize::from(self.fully_indexed()));
+		stats.insert(
+			"filters in force",
+			self.hidden.lock().expect("hidden").len(),
+		);
 		eprintln!("{} seed {}: {stats:?}", self.name, self.seed);
 		problems.extend(log.violations);
 		assert!(

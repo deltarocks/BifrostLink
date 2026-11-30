@@ -5,6 +5,7 @@ use rand::seq::IndexedRandom as _;
 
 use super::{Profile, World, seeds};
 use crate::link::CAPACITY;
+use crate::testing::{UNEXPORTED, UNROUTED};
 
 const NETWORK: Profile = Profile {
 	max: Duration::from_micros(300),
@@ -133,15 +134,24 @@ async fn single_link(seed: u64) {
 async fn filtered(seed: u64) {
 	let mut world = World::new("filtered", seed);
 	let size = world.rng.random_range(4..=6u32);
-	let capacities: &[u16] = &[1, 2, CAPACITY];
-	let nodes: Vec<u32> = (1..=size).collect();
+	let capacities: &[u16] = if world.rng.random_bool(0.5) {
+		&[1, 2, CAPACITY]
+	} else {
+		&[CAPACITY]
+	};
+	let mut nodes: Vec<u32> = (1..=size).collect();
+	for special in [UNROUTED, UNEXPORTED] {
+		if world.rng.random_bool(0.5) {
+			nodes.push(special);
+		}
+	}
 	for node in &nodes {
 		world.add_node(*node);
 	}
-	for node in 2..=size {
-		let peer = world.rng.random_range(1..node);
+	for i in 1..nodes.len() {
+		let peer = nodes[world.rng.random_range(0..i)];
 		let capacity = *capacities.choose(&mut world.rng).expect("capacities");
-		world.link(node, peer, NETWORK, capacity);
+		world.link(nodes[i], peer, NETWORK, capacity);
 	}
 	for _ in 0..300 {
 		match world.rng.random_range(0..100) {
@@ -155,7 +165,12 @@ async fn filtered(seed: u64) {
 				} else {
 					(b, a)
 				};
-				let to = *nodes.choose(&mut world.rng).expect("nodes");
+				let others: Vec<u32> = nodes
+					.iter()
+					.copied()
+					.filter(|to| *to != at && *to != neighbor)
+					.collect();
+				let to = *others.choose(&mut world.rng).expect("others");
 				world.toggle_export(at, neighbor, to);
 			}
 			80..88 => {
@@ -177,7 +192,9 @@ async fn filtered(seed: u64) {
 		}
 		world.pause(Duration::from_millis(2)).await;
 	}
-	world.export_all();
+	if world.rng.random_bool(0.5) {
+		world.export_all();
+	}
 	world.check().await;
 }
 
