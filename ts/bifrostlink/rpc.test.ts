@@ -13,6 +13,7 @@ import { CONTROL_HIGH } from './outbox.ts';
 import * as packet from './packet.ts';
 import {
 	AlreadyConnectedError,
+	ForgottenError,
 	ListenerDeadError,
 	ResponseError,
 	type Rpc,
@@ -1101,5 +1102,80 @@ Deno.test('brokered pipe end is sent once', async () => {
 	assertEquals(await within(piper(a, 2).ignore({ io: y })), 0n);
 	await assertRejects(() => piper(a, 2).ignore({ io: y }));
 	x.dispose();
+	closeAll(a, b);
+});
+
+class CountingPinger extends Pinger {
+	pings = 0;
+
+	override ping(
+		from: number,
+		request: { value: bigint },
+		signal: AbortSignal,
+	): Promise<bigint> {
+		this.pings++;
+		return super.ping(from, request, signal);
+	}
+}
+
+Deno.test('an aborted request that waits for a route is never sent', async () => {
+	const a = node(1);
+	const b = node(2);
+	const server = new CountingPinger();
+	test.Pinger.register_endpoints(server, b);
+	const abort = new AbortController();
+	const pending = pinger(a, 2).ping({ value: 1n }, abort.signal);
+	abort.abort(new Error('gave up'));
+	await assertRejects(() => pending, Error, 'gave up');
+	link(a, b);
+	assertEquals(await within(pinger(a, 2).ping({ value: 5n })), 6n);
+	await sleep(50);
+	assertEquals(server.pings, 1);
+	closeAll(a, b);
+});
+
+Deno.test('waiting for a connection can be aborted', async () => {
+	const a = node(1);
+	const b = node(2);
+	const abort = new AbortController();
+	const waiting = a.waitForConnectionTo(2, { signal: abort.signal });
+	abort.abort(new Error('stopped waiting'));
+	await assertRejects(() => waiting, Error, 'stopped waiting');
+	await assertRejects(
+		() =>
+			b.remote(1).waitForConnection({
+				signal: AbortSignal.abort(new Error('never started')),
+			}),
+		Error,
+		'never started',
+	);
+	link(a, b);
+	await within(
+		a.waitForConnectionTo(2, { signal: new AbortController().signal }),
+	);
+	closeAll(a, b);
+});
+
+Deno.test('forgetting an address drops everything that waits for it', async () => {
+	const a = node(1);
+	const b = node(2);
+	const server = new CountingPinger();
+	test.Pinger.register_endpoints(server, b);
+	test.Giver.register_endpoints(new Giver((res) => res.dispose()), b);
+	const released = signal();
+	const request = pinger(a, 2).ping({ value: 1n });
+	pinger(a, 2).seen({ value: 7n });
+	new test.Giver.Client(a.remote(2)).give({
+		res: new Resource(7n, released.fire),
+	});
+	const waiting = a.waitForConnectionTo(2);
+	a.forget(2);
+	await assertRejects(() => request, ForgottenError);
+	await assertRejects(() => waiting, ForgottenError);
+	await within(released.done);
+	link(a, b);
+	assertEquals(await within(pinger(a, 2).ping({ value: 2n })), 3n);
+	await sleep(50);
+	assertEquals([server.pings, server.observed], [1, []]);
 	closeAll(a, b);
 });

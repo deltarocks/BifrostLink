@@ -26,6 +26,7 @@ export {
 	Call,
 	type DatagramHandler,
 	type Encoded,
+	ForgottenError,
 	ListenerDeadError,
 	type NotificationHandler,
 	type Port,
@@ -35,6 +36,7 @@ export {
 	Rpc,
 	type RpcOptions,
 	type Transit,
+	type WaitOptions,
 } from './rpc.ts';
 export { ID as INTERNAL_SERVICE_ID } from './internal.ts';
 export { type Duplex, duplexPair } from './stream.ts';

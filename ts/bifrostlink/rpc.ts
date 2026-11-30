@@ -75,6 +75,17 @@ export class AlreadyConnectedError extends Error {
 	}
 }
 
+export class ForgottenError extends Error {
+	override name = 'ForgottenError';
+	constructor(
+		message = 'the address was forgotten before a route to it appeared',
+	) {
+		super(message);
+	}
+}
+
+export type WaitOptions = { signal?: AbortSignal };
+
 export class ListenerDeadError extends Error {
 	override name = 'ListenerDeadError';
 	constructor(message = 'listener for your request has been dead') {
@@ -129,6 +140,8 @@ type Endpoint<A> =
 	};
 
 type Completion = { ok: Uint8Array } | { error: Error };
+
+type Held = { message: Uint8Array; rid?: number; resources?: Parked };
 
 type PendingResponse = {
 	target: Key;
@@ -300,8 +313,8 @@ export class Call<A> {
 export class Remote<A> {
 	constructor(readonly rpc: Rpc<A>, readonly address: A) {}
 
-	waitForConnection(): Promise<void> {
-		return this.rpc.waitForConnectionTo(this.address);
+	waitForConnection(opts?: WaitOptions): Promise<void> {
+		return this.rpc.waitForConnectionTo(this.address, opts);
 	}
 
 	request<T>(
@@ -351,7 +364,7 @@ export class Rpc<A> {
 	#responses = new Map<number, PendingResponse>();
 	#lastRequestId = 0;
 	#resources = new Map<ResourceId, { holder: Key; cleanup: Cleanup }>();
-	#parked = new Map<Key, Uint8Array[]>();
+	#parked = new Map<Key, Held[]>();
 	#waiters = new Map<
 		Key,
 		Set<{ resolve: () => void; reject: (e: Error) => void }>
@@ -593,8 +606,12 @@ export class Rpc<A> {
 		}
 	}
 
-	waitForConnectionTo(address: A): Promise<void> {
+	waitForConnectionTo(address: A, opts?: WaitOptions): Promise<void> {
 		const key = keyOf(this.#encodeAddress(address));
+		const signal = opts?.signal;
+		if (signal?.aborted) {
+			return Promise.reject(signal.reason);
+		}
 		if (this.#set.has(key)) {
 			return Promise.resolve();
 		}
@@ -607,8 +624,47 @@ export class Rpc<A> {
 				waiters = new Set();
 				this.#waiters.set(key, waiters);
 			}
-			waiters.add({ resolve, reject });
+			const onAbort = () => {
+				const current = this.#waiters.get(key);
+				if (current?.delete(waiter)) {
+					if (current.size === 0) {
+						this.#waiters.delete(key);
+					}
+					reject(signal!.reason);
+				}
+			};
+			const waiter = {
+				resolve: () => {
+					signal?.removeEventListener('abort', onAbort);
+					resolve();
+				},
+				reject: (e: Error) => {
+					signal?.removeEventListener('abort', onAbort);
+					reject(e);
+				},
+			};
+			waiters.add(waiter);
+			signal?.addEventListener('abort', onAbort, { once: true });
 		});
+	}
+
+	forget(address: A): void {
+		const key = keyOf(this.#encodeAddress(address));
+		const held = this.#parked.get(key) ?? [];
+		this.#parked.delete(key);
+		for (const { rid, resources } of held) {
+			this.#release(resources);
+			const pending = rid === undefined ? undefined : this.#responses.get(rid);
+			if (pending !== undefined && pending.target === key) {
+				this.#responses.delete(rid!);
+				pending.complete({ error: new ForgottenError() });
+			}
+		}
+		const waiters = this.#waiters.get(key);
+		this.#waiters.delete(key);
+		for (const waiter of waiters ?? []) {
+			waiter.reject(new ForgottenError());
+		}
 	}
 
 	registerService(id: number, name: string): void {
@@ -833,7 +889,12 @@ export class Rpc<A> {
 		return new Promise<T>((resolve, reject) => {
 			const onAbort = () => {
 				if (this.#responses.delete(id)) {
-					this.#deliver(toKey, internal.cancelRequest(id));
+					const held = this.#unpark(toKey, id);
+					if (held !== undefined) {
+						this.#release(held.resources);
+					} else {
+						this.#deliver(toKey, internal.cancelRequest(id));
+					}
 					reject(signal!.reason);
 				}
 			};
@@ -855,7 +916,7 @@ export class Rpc<A> {
 			signal?.addEventListener('abort', onAbort, { once: true });
 			const message = internal.request(service, method, id, encoded.body);
 			this.#registerResources(toKey, encoded.parked);
-			this.#deliver(toKey, message);
+			this.#deliver(toKey, message, { rid: id, resources: encoded.parked });
 		});
 	}
 
@@ -873,7 +934,7 @@ export class Rpc<A> {
 		const encoded = encodeWith(toBytes, serialize);
 		const message = internal.request(service, method, null, encoded.body);
 		this.#registerResources(toKey, encoded.parked);
-		this.#deliver(toKey, message);
+		this.#deliver(toKey, message, { resources: encoded.parked });
 	}
 
 	__datagram(to: A, channel: bigint, payload: Uint8Array): boolean {
@@ -1278,17 +1339,42 @@ export class Rpc<A> {
 		return this.#forwarderFor(peer)?.outbox ?? null;
 	}
 
-	#deliver(to: Key, message: Uint8Array): void {
+	#deliver(
+		to: Key,
+		message: Uint8Array,
+		extra: Omit<Held, 'message'> = {},
+	): void {
 		if (this.#closed) {
 			return;
 		}
 		const outbox = this.#outboxFor(to);
 		if (outbox === null || !this.#sendParked(to, outbox)) {
-			this.#park(to, message);
+			this.#park(to, { message, ...extra });
 			return;
 		}
 		if (!outbox.route(message, local(to), CONTROL)) {
-			this.#park(to, message);
+			this.#park(to, { message, ...extra });
+		}
+	}
+
+	#unpark(to: Key, rid: number): Held | undefined {
+		const held = this.#parked.get(to);
+		const at = held?.findIndex((h) => h.rid === rid) ?? -1;
+		if (at < 0) {
+			return undefined;
+		}
+		const [found] = held!.splice(at, 1);
+		if (held!.length === 0) {
+			this.#parked.delete(to);
+		}
+		return found;
+	}
+
+	#release(resources: Parked | undefined): void {
+		for (const [id, cleanup] of resources ?? []) {
+			if (this.#resources.delete(id)) {
+				cleanup();
+			}
 		}
 	}
 
@@ -1310,7 +1396,7 @@ export class Rpc<A> {
 		this.#parked.delete(to);
 		log.debug(`route appeared, sending ${held.length} held messages`);
 		while (held.length > 0) {
-			if (!outbox.route(held[0], local(to), CONTROL)) {
+			if (!outbox.route(held[0].message, local(to), CONTROL)) {
 				this.#parked.set(to, held);
 				return false;
 			}
@@ -1319,7 +1405,7 @@ export class Rpc<A> {
 		return true;
 	}
 
-	#park(to: Key, message: Uint8Array): void {
+	#park(to: Key, message: Held): void {
 		let held = this.#parked.get(to);
 		if (held === undefined) {
 			held = [];
