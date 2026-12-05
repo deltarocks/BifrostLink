@@ -66,11 +66,7 @@ fn typescript_resources_go_through_the_runtime() {
 	pds2_core::generator::typescript::generator(&types(&reg), &mut out, &reg).unwrap();
 	let holder = &out[&PathBuf::from("Holder.ts")];
 	assert!(holder.contains("handle: Resource<pds$u8.Ty>;"), "{holder}");
-	let resource = out
-		.iter()
-		.find(|(path, _)| path.to_string_lossy().starts_with("resource"))
-		.map(|(_, v)| v)
-		.expect("resource module");
+	let resource = &out[&PathBuf::from("u8_resource.ts")];
 	for expected in [
 		"import { type Input, type Output, type Resource, resource } from \"../pds.ts\";",
 		"resource.serialize(_0, output);",
