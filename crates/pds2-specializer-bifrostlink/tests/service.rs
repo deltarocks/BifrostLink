@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use pds2_core::generator::split::Split;
 use pds2_core::generator::{rust, typescript};
+use pds2_core::module::{ModuleSpec, NoFiles, parse_program};
 use pds2_core::specializer::Registry;
 use pds2_core::{ast, definition, hir, mir};
 use pds2_specializer_bifrostlink::service_id;
@@ -36,10 +37,15 @@ fn types(schema: &str) -> Result<mir::TypeMap> {
 	mir::from_hir(&hir::parse_ast(ast::parse(schema)?, &reg)?, &reg)
 }
 
+fn program(schema: &str, reg: &Registry) -> Result<(mir::TypeMap, Vec<definition::DefinitionUse>)> {
+	let root = ModuleSpec::File("schema.pds".to_owned());
+	let program = parse_program(&root, Some(ast::parse(schema)?), &NoFiles, reg)?;
+	Ok((mir::from_hir(&program.ns, reg)?, program.definitions))
+}
+
 fn compile(schema: &str) -> Result<BTreeMap<PathBuf, String>> {
 	let reg = registry();
-	let (block, uses) = definition::lower(ast::parse(schema)?, &reg)?;
-	let types = mir::from_hir(&hir::parse_ast(block, &reg)?, &reg)?;
+	let (types, uses) = program(schema, &reg)?;
 	let mut out = Default::default();
 	rust::generate(&types, &mut out, &reg, None, None, &uses)?;
 	Ok(out.into_iter().collect())
@@ -47,8 +53,7 @@ fn compile(schema: &str) -> Result<BTreeMap<PathBuf, String>> {
 
 fn compile_ts(schema: &str) -> Result<BTreeMap<PathBuf, String>> {
 	let reg = registry();
-	let (block, uses) = definition::lower(ast::parse(schema)?, &reg)?;
-	let types = mir::from_hir(&hir::parse_ast(block, &reg)?, &reg)?;
+	let (types, uses) = program(schema, &reg)?;
 	let mut out = Default::default();
 	typescript::generator(&types, &mut out, &reg)?;
 	definition::generate_typescript(&types, &uses, &reg, &mut out)?;
@@ -61,8 +66,7 @@ fn compile_split(
 	module: &str,
 ) -> Result<BTreeMap<PathBuf, String>> {
 	let reg = registry();
-	let (block, uses) = definition::lower(ast::parse(schema)?, &reg)?;
-	let types = mir::from_hir(&hir::parse_ast(block, &reg)?, &reg)?;
+	let (types, uses) = program(schema, &reg)?;
 	let split = Split {
 		name: "app".to_owned(),
 		prelude: String::new(),

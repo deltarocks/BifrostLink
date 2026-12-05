@@ -21,7 +21,7 @@ namespace(remowt) {
 
 A `request` answers with the type after `=>` (nothing for none), a
 `notification` never answers. The block of either holds the fields of a
-protodef `container`, so `container` has to be declared. Every method needs an
+protodef `container`, so the schema declares or imports `container`. Every method needs an
 `id`, unique within its service: it is sent as a varint after the service id,
 the first 4 bytes (big endian) of the SHA3-256 of the service's full name
 (`remowt::Pty`). Two services of one schema with the same id fail to generate.
@@ -47,7 +47,7 @@ The service's `mod.rs` then holds:
 Generated code expects the crate to provide `pds` as bifrostlink's runtime
 (`pub mod pds { pub use bifrostlink::pds::*; }`).
 
-`resource => T` is a `bifrostlink::Resource<T>`: a value whose cleanup runs
+`specializer:bifrostlink` declares `resource`, `pipe` and `result`. `resource => T` is a `bifrostlink::Resource<T>`: a value whose cleanup runs
 where it came from once its receiver drops it. It can't be cloned or compared,
 so every type holding one derives only `Debug`, and views can't include it.
 

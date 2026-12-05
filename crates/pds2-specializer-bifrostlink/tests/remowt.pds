@@ -1,47 +1,9 @@
-@scalar u8 @encoding be
-def_native(u8);
-
-@scalar u16 @encoding be
-def_native(u16);
-
-@scalar i32 @encoding be
-def_native(i32);
-
-@scalar bool @encoding be
-def_native(bool);
+import("specializer:bytes", u8, u16, i32, bool);
+import("specializer:protodef", pstring, option, container);
+import("specializer:bifrostlink", resource);
 
 @scalar u64 @encoding varint64
 def_native(varint);
-
-@specializer pstring
-def_native(pstring) {
-	type(Count);
-};
-
-@specializer option
-def_native(option) {
-	type(Value);
-};
-
-@specializer container
-def_native(container) {
-	body {
-		item(field) {
-			type(Value);
-		};
-
-		item(virtual_field) {
-			argument(value);
-
-			type(Value);
-		};
-	};
-};
-
-@specializer resource
-def_native(resource) {
-	type(Value);
-};
 
 namespace(remowt) {
 	def(ShellId) { export; } => varint;

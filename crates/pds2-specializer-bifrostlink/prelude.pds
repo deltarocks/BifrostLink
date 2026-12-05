@@ -1,0 +1,15 @@
+import("specializer:bytes", u8);
+
+@specializer resource
+def_native(resource) {
+	type(Value);
+};
+
+@specializer pipe
+def_native(pipe);
+
+@specializer result
+def_native(result) {
+	type(Ok);
+	type(Err);
+};
