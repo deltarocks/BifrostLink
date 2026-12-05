@@ -41,6 +41,7 @@ fn check_shadowing(value: &Value) -> Result<()> {
 			Ok(())
 		}
 		Value::List(items) => items.iter().try_for_each(check_shadowing),
+		Value::Concat(items) => items.iter().try_for_each(check_shadowing),
 		Value::Record(fields) => fields.iter().try_for_each(|(_, v)| check_shadowing(v)),
 		Value::Binary(_, a, b) => {
 			check_shadowing(a)?;
