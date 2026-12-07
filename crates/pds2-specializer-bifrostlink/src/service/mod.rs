@@ -4,6 +4,7 @@ use pds2_core::definition::{Definition, DefinitionUse, ExtraModule, LowerCtx, Lo
 use pds2_core::generator::GeneratorOutput;
 use pds2_core::generator::rust::DefinitionRustCtx;
 use pds2_core::mir;
+use pds2_core::specializer::Registry;
 use sha3::{Digest, Sha3_256};
 
 mod lower;
@@ -67,6 +68,7 @@ impl Definition for Service {
 		&self,
 		uses: &[&DefinitionUse],
 		types: &mir::TypeMap,
+		_reg: &Registry,
 		output: &mut GeneratorOutput,
 	) -> Result<()> {
 		typescript::generate(uses, types, output)

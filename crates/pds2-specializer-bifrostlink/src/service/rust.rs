@@ -64,7 +64,11 @@ pub fn generate(uses: &[&DefinitionUse], ctx: &DefinitionRustCtx) -> Result<Vec<
 				.collect();
 			let tokens =
 				service(s, &namespace, ctx).with_context(|| format!("service {}", s.full_name))?;
-			Ok(ExtraModule { namespace, tokens })
+			Ok(ExtraModule {
+				namespace,
+				tokens,
+				file: None,
+			})
 		})
 		.collect()
 }

@@ -192,5 +192,6 @@ pub fn lower(
 			full_name,
 			methods,
 		}),
+		paths: Vec::new(),
 	})
 }
