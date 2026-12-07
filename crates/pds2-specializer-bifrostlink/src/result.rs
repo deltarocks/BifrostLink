@@ -43,7 +43,7 @@ impl NativeCodegen<Rust> for ResultNative {
 		let err_use = ctx.specialization_use(ERR).context("result err type")?;
 		let (ok, err) = (ok_use.target, err_use.target);
 		let (ok_slot, err_slot) = (Ident::new(OK), Ident::new(ERR));
-		let tag = (ctx.resolve)("u8").ok_or_else(|| anyhow!("result needs the `u8` native"))?;
+		let tag = ctx.specialization("Tag")?;
 		let read_ok = ctx.slot_new(&ok_slot, quote!($(ctx.deserialize_call(ok_use))?));
 		let read_err = ctx.slot_new(&err_slot, quote!($(ctx.deserialize_call(err_use))?));
 		let (pinput, poutput, presult) = pds_io();
@@ -123,7 +123,7 @@ impl NativeCodegen<JavaScript> for ResultNative {
 		let ok_use = ctx.specialization_use(OK).context("result ok type")?;
 		let err_use = ctx.specialization_use(ERR).context("result err type")?;
 		let (ok, err) = (ok_use.target, err_use.target);
-		let tag = (ctx.resolve)("u8").ok_or_else(|| anyhow!("result needs the `u8` native"))?;
+		let tag = ctx.specialization("Tag")?;
 		let (pinput, poutput) = (&ctx.runtime_type("Input"), &ctx.runtime_type("Output"));
 		let perror = &ctx.runtime("PdsError");
 		let names = ctx.names;

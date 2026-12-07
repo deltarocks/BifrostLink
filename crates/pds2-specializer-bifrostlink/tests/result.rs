@@ -17,10 +17,16 @@ def_native(container) {
 	};
 };
 @specializer bifrostlink::result
-def_native(result) {
+def_native(raw_result) {
 	type(Ok);
 	type(Err);
+	type(Tag);
 };
+def(result) {
+	type(Ok);
+	type(Err);
+	names_target;
+} => raw_result(Ok: Ok, Err: Err, Tag: u8);
 def(Holder) => container {
 	field(outcome) => result(Ok: u16, Err: u8);
 };

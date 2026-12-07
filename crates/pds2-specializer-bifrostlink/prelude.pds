@@ -9,7 +9,14 @@ def_native(resource) {
 def_native(pipe);
 
 @specializer result
-def_native(result) {
+def_native(bifrostlink_result) {
 	type(Ok);
 	type(Err);
+	type(Tag);
 };
+
+def(result) {
+	type(Ok);
+	type(Err);
+	names_target;
+} => bifrostlink_result(Ok: Ok, Err: Err, Tag: u8);

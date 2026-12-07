@@ -28,8 +28,6 @@ fn register_facets(reg: &mut Facets) {
 pub fn register(reg: &mut Registry) {
 	reg.register_definition("service", service::Service);
 	let library = reg.library("bifrostlink");
-	library
-		.set_prelude(include_str!("../prelude.pds"))
-		.add_helpers("result", &["u8"]);
+	library.set_prelude(include_str!("../prelude.pds"));
 	register_facets(library);
 }
