@@ -5,16 +5,16 @@ use pds2_core::specializer::Registry;
 use pds2_core::{ast, hir, mir};
 
 const SCHEMA: &str = r#"
-@scalar u8 @encoding be
+@scalar u8 @encoding bytes::be
 def_native(u8);
-@specializer container
+@specializer protodef::container
 def_native(container) {
 	body {
 		item(field) { type(Value); };
 		item(virtual_field) { argument(value); type(Value); };
 	};
 };
-@specializer union
+@specializer protodef::union
 def_native(union) {
 	body {
 		item(variant) { argument(match); type(Value) => void; };
@@ -26,7 +26,7 @@ def_native(union) {
 def_native(void) {
 	is_void;
 };
-@specializer pipe
+@specializer bifrostlink::pipe
 def_native(pipe);
 def(Holder) => container {
 	field(io) => pipe;

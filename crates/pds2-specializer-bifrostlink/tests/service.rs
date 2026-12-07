@@ -12,9 +12,9 @@ use pds2_specializer_bifrostlink::service_id;
 const SCHEMA: &str = include_str!("remowt.pds");
 
 const NATIVES: &str = r#"
-@scalar u8 @encoding be
+@scalar u8 @encoding bytes::be
 def_native(u8);
-@specializer container
+@specializer protodef::container
 def_native(container) {
 	body {
 		item(field) { type(Value); };

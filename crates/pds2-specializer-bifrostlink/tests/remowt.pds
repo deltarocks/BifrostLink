@@ -2,7 +2,7 @@ import("specializer:bytes", u8, u16, i32, bool);
 import("specializer:protodef", pstring, option, container);
 import("specializer:bifrostlink", resource);
 
-@scalar u64 @encoding varint64
+@scalar u64 @encoding bytes::varint64
 def_native(varint);
 
 namespace(remowt) {
