@@ -1,105 +1,14 @@
-@scalar u8 @encoding be
-def_native(u8);
-
-@scalar u16 @encoding be
-def_native(u16);
-
-@scalar u32 @encoding be
-def_native(u32);
+import("specializer:bytes", u8, u16, u32, bool, void);
+import("specializer:protodef", container, union, array, option, pstring, buffer);
 
 @view borrow
 def_native(addressIndex);
 
-@scalar bool @encoding be
-def_native(bool);
-
-@scalar u64 @encoding varint64
+@scalar u64 @encoding bytes::varint64
 def_native(varint);
 
-@scalar bytes @encoding raw
+@scalar bytes @encoding bytes::raw
 def_native(restBuffer);
-
-@specializer buffer
-def_native(buffer) {
-	variant(inline) {
-		type(Count);
-	};
-
-	variant(sized) {
-		argument(count);
-	};
-};
-
-@specializer pstring
-def_native(pstring) {
-	type(Count);
-};
-
-@specializer option
-def_native(option) {
-	type(Value);
-};
-
-@specializer array
-def_native(array) {
-	variant(inline) {
-		type(Count);
-
-		virtual_field(size) => Count;
-	};
-
-	variant(sized) {
-		argument(count);
-
-		virtual_field(size) => varint;
-	};
-
-	type(Value);
-};
-
-@specializer container
-def_native(container) {
-	body {
-		item(field) {
-			type(Value);
-		};
-
-		item(virtual_field) {
-			argument(value);
-
-			type(Value);
-		};
-	};
-};
-
-@specializer union
-def_native(union) {
-	body {
-		item(variant) {
-			argument(match);
-
-			type(Value) => void;
-		};
-
-		item(default) {
-			anonymous;
-
-			type(Value) => void;
-		};
-	};
-
-	variant(external) {
-		argument(tag);
-	};
-
-	variant(inline) {
-		type(Tag);
-	};
-};
-
-def_native(void) {
-	is_void;
-};
 
 def(Address) {
 	export;

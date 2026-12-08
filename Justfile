@@ -1,4 +1,4 @@
-pds2 := "cargo run -q --manifest-path ../pds2/Cargo.toml --"
+pds2 := env_var_or_default("PDS2", "nix run .#pds2 --")
 schema := "crates/bifrostlink/schema/bifrostlink.pds"
 test_schema := "crates/bifrostlink/src/testing/test.pds"
 out := "crates/bifrostlink/src/generated"

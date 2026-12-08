@@ -1,6 +1,6 @@
 use bytes::{Bytes, BytesMut};
 
-use crate::generated::view::{Header, Header0, Header1, header};
+use crate::generated::view::{Header, HeaderRequest, HeaderResponse, header};
 use crate::link::PEER;
 use crate::{AddressT, decode_body, pds};
 
@@ -96,7 +96,7 @@ pub(crate) fn request<A: AddressT>(
 ) -> OutgoingMessage<A> {
 	OutgoingMessage {
 		to: receiver.clone(),
-		message: envelope(&Header::Request(Header0 {
+		message: envelope(&Header::Request(HeaderRequest {
 			sender: &UNSTAMPED,
 			receiver: &UNSTAMPED,
 			service,
@@ -115,7 +115,7 @@ pub(crate) fn response<A: AddressT>(
 ) -> OutgoingMessage<A> {
 	OutgoingMessage {
 		to: to.clone(),
-		message: envelope(&Header::Response(Header1 {
+		message: envelope(&Header::Response(HeaderResponse {
 			rid: rid.0,
 			from: &UNSTAMPED,
 			to: &UNSTAMPED,
