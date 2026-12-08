@@ -9,6 +9,7 @@ import {
 import { Resource } from './resource.ts';
 import * as internal from './internal.ts';
 import { PEER } from './link.ts';
+import { log, setLogger } from './log.ts';
 import { CONTROL_HIGH } from './outbox.ts';
 import * as packet from './packet.ts';
 import {
@@ -215,6 +216,81 @@ Deno.test('refused routes are not learned', async () => {
 	await sleep(100);
 	assertEquals(await within(pinger(a, 3).ping({ value: 1n })), 2n);
 	closeAll(a, hub, open);
+});
+
+Deno.test('a withdrawn refused route is not reported as unknown', async () => {
+	const warnings: string[] = [];
+	const saved = { warn: log.warn, debug: log.debug };
+	setLogger({ warn: (...data) => warnings.push(data.join(' ')) });
+	try {
+		const a = node(1, policy);
+		const left = node(2, policy);
+		const right = node(4, policy);
+		const unrouted = node(UNROUTED, policy);
+		const open = node(3, policy);
+		test.Pinger.register_endpoints(new Pinger(), open);
+		const reachable = reachableFrom(a);
+		for (const hub of [left, right]) {
+			link(a, hub);
+			link(hub, unrouted);
+			link(hub, open);
+		}
+		await within(a.waitForConnectionTo(3));
+		await within(left.waitForConnectionTo(UNROUTED));
+		await within(right.waitForConnectionTo(UNROUTED));
+		assert(reachable.has(3));
+		assert(!reachable.has(UNROUTED));
+
+		unrouted.close();
+		open.close();
+		await within((async () => {
+			while (reachable.has(3)) {
+				await sleep(5);
+			}
+		})());
+		await sleep(100);
+		assertEquals(
+			warnings.filter((w) => w.includes('withdrew an unknown route')),
+			[],
+		);
+		closeAll(a, left, right);
+	} finally {
+		setLogger(saved);
+	}
+});
+
+Deno.test('a peer dropping one of two overlapping routes withdraws without an unknown route warning', async () => {
+	const warnings: string[] = [];
+	const saved = { warn: log.warn, debug: log.debug };
+	setLogger({ warn: (...data) => warnings.push(data.join(' ')) });
+	try {
+		const a = node(1, policy);
+		const left = node(2, policy);
+		const right = node(4, policy);
+		const unrouted = node(UNROUTED, policy);
+		const open = node(3, policy);
+		test.Pinger.register_endpoints(new Pinger(), open);
+		for (const hub of [left, right]) {
+			link(a, hub);
+			link(hub, unrouted);
+			link(hub, open);
+		}
+		await within(a.waitForConnectionTo(3));
+		await within(left.waitForConnectionTo(UNROUTED));
+		await within(right.waitForConnectionTo(UNROUTED));
+
+		unlink(left, unrouted);
+		unlink(left, open);
+		await sleep(100);
+		assertEquals(await within(pinger(a, 3).ping({ value: 1n })), 2n);
+		assertEquals(
+			warnings.filter((w) => w.includes('withdrew an unknown route')),
+			[],
+		);
+		closeAll(a, left, right, unrouted, open);
+	} finally {
+		setLogger(saved);
+	}
 });
 
 function reachableFrom(rpc: Rpc<number>): Set<number> {

@@ -1564,8 +1564,10 @@ export class Rpc<A> {
 		const { to, flushed } = connection.outbox.forget(index);
 		if (to === undefined) {
 			log.warn(`peer withdrew unknown address index ${index}`);
-		} else {
+		} else if (this.#set.learnedFrom(connection.key, to)) {
 			this.#apply(this.#set.withdrawn(connection.key, to));
+		} else {
+			log.debug('peer withdrew a refused route');
 		}
 		flushed.then((flushed) => {
 			if (flushed) {
