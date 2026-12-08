@@ -426,7 +426,7 @@ fn call(g: &Gen) -> rust::Tokens {
 	match g.kind {
 		MethodKind::Request { .. } => {
 			let decode = match &g.response {
-				Some(r) => r.deserialize.clone(),
+				Some(r) => closure_arg(&quote!(__input), quote!($(&r.deserialize)(__input)), 4),
 				None => quote!(|_| ::core::result::Result::Ok(())),
 			};
 			let send = layout::call(

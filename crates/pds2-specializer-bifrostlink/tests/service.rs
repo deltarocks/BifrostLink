@@ -181,6 +181,21 @@ fn generates_typescript_server_and_client() {
 }
 
 #[test]
+fn client_decodes_a_generic_native_response_through_a_closure() {
+	let out = compile(
+		"import(\"specializer:bytes\", u8, void);\nimport(\"specializer:protodef\", container);\nservice(S) { request(a, id: 1) { field(b) => u8; } => void; };",
+	)
+	.unwrap();
+	let module = &out[&PathBuf::from("s/mod.rs")];
+	assert!(
+		squash(module).contains(&squash(
+			"|__input| self::a::response::deserialize(__input),"
+		)),
+		"{module}"
+	);
+}
+
+#[test]
 fn typescript_client_omits_empty_requests() {
 	let out = compile_ts(&format!(
 		"{NATIVES}service(S) {{ request(a, id: 1) {{}} => u8; notification(b, id: 2) {{}}; }};"

@@ -2,6 +2,35 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.2.0] 2026-12-09
+
+### Breaking changes
+
+- Import statement
+- Namespace specializers and encodings by library
+- Demote test statement to custom def
+
+### Added features
+
+- Bitstrings
+- Import statement
+- Namespace specializers and encodings by library
+- Aliases forward use-site arguments, types and bodies
+
+### Bugfixes
+
+- Response closure
+
+### Other changes
+
+- refactor: Demote test statement to custom def
+
+### Dependencies
+
+- Updated `pds2-core` to 0.3.0
+- Updated `pds2-specializer-bytes` to 0.2.0
+- Updated `pds2-specializer-protodef` to 0.2.0
+
 ## [v0.1.4] 2026-12-05
 
 ### Added features
