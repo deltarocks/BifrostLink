@@ -30,7 +30,7 @@ check-gen:
 test:
 	cargo test --workspace
 	cargo build -p bifrostlink-ports --example interop_peer
-	deno test --allow-run --allow-read --allow-env ts
+	deno test --allow-run --allow-read --allow-env --allow-net=127.0.0.1 ts
 
 sim seeds="500" seed="1":
 	MADSIM_TEST_SEED={{seed}} MADSIM_TEST_NUM={{seeds}} MADSIM_TEST_JOBS={{num_cpus()}} RUSTFLAGS="--cfg madsim" CARGO_TARGET_DIR=target/madsim cargo test -p bifrostlink --lib sim::

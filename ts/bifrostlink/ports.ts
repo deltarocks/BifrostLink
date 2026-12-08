@@ -32,14 +32,15 @@ export function messagePort(
 ): Port {
 	const ready = Promise.resolve(target);
 	let stopped = false;
-	let listener: ((event: MessageEvent) => void) | null = null;
+	let detach: (() => void) | null = null;
 	const stop = () => {
+		if (stopped) {
+			return;
+		}
 		stopped = true;
+		detach?.();
+		detach = null;
 		ready.then((target) => {
-			if (listener !== null) {
-				target.removeEventListener('message', listener);
-				listener = null;
-			}
 			if (typeof MessagePort !== 'undefined' && target instanceof MessagePort) {
 				target.close();
 			}
@@ -51,7 +52,10 @@ export function messagePort(
 			if (stopped) {
 				return;
 			}
-			listener = (event) => {
+			const listener = (event: MessageEvent) => {
+				if (stopped) {
+					return;
+				}
 				const data = bytes(event.data);
 				if (data === null) {
 					log.debug('ignoring a non-binary message');
@@ -60,6 +64,7 @@ export function messagePort(
 				controller.enqueue(data);
 			};
 			port.addEventListener('message', listener);
+			detach = () => port.removeEventListener('message', listener);
 			port.start?.();
 		},
 		cancel: stop,
@@ -95,8 +100,10 @@ export function webSocket(socket: WebSocket): Port {
 			socket.close();
 		}
 	};
+	const done = new AbortController();
 	const readable = new ReadableStream<Uint8Array>({
 		start(controller) {
+			const { signal } = done;
 			socket.addEventListener('message', (event) => {
 				const data = bytes(event.data);
 				if (data === null) {
@@ -104,16 +111,16 @@ export function webSocket(socket: WebSocket): Port {
 					return;
 				}
 				controller.enqueue(data);
-			});
+			}, { signal });
 			socket.addEventListener('close', () => {
-				try {
-					controller.close();
-				} catch {
-					return;
-				}
-			});
+				done.abort();
+				controller.close();
+			}, { signal });
 		},
-		cancel: close,
+		cancel() {
+			done.abort();
+			close();
+		},
 	});
 	const writable = new WritableStream<Uint8Array>({
 		async write(chunk) {
@@ -163,6 +170,7 @@ export interface ExtensionPort {
 
 export function extensionPort(port: ExtensionPort): Port {
 	let connected = true;
+	let detach = () => {};
 	const disconnect = () => {
 		if (connected) {
 			connected = false;
@@ -171,28 +179,39 @@ export function extensionPort(port: ExtensionPort): Port {
 	};
 	const readable = new ReadableStream<Uint8Array>({
 		start(controller) {
-			port.onMessage.addListener((message) => {
+			const onMessage = (message: unknown) => {
 				if (typeof message !== 'string') {
 					log.warn('ignoring a non-string extension message');
 					return;
 				}
+				let data: Uint8Array;
 				try {
-					controller.enqueue(k8Decode(message));
+					data = k8Decode(message);
 				} catch (e) {
+					detach();
 					controller.error(e);
 					disconnect();
-				}
-			});
-			port.onDisconnect.addListener(() => {
-				connected = false;
-				try {
-					controller.close();
-				} catch {
 					return;
 				}
-			});
+				controller.enqueue(data);
+			};
+			const onDisconnect = () => {
+				connected = false;
+				detach();
+				controller.close();
+			};
+			port.onMessage.addListener(onMessage);
+			port.onDisconnect.addListener(onDisconnect);
+			detach = () => {
+				detach = () => {};
+				port.onMessage.removeListener(onMessage);
+				port.onDisconnect.removeListener(onDisconnect);
+			};
 		},
-		cancel: disconnect,
+		cancel() {
+			detach();
+			disconnect();
+		},
 	});
 	const writable = new WritableStream<Uint8Array>({
 		write(chunk) {
