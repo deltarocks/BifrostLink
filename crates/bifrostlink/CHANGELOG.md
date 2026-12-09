@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.6.3] 2026-12-09
+
+### Other changes
+
+- build: Update pds2
+
 ## [v0.6.2] 2026-11-30
 
 ### Added features

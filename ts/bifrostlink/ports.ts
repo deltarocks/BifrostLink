@@ -79,6 +79,12 @@ export function messagePort(
 	return { readable, writable };
 }
 
+export const SOCKET_LOW = 16 << 10;
+export const SOCKET_HIGH = 4 << 20;
+const DRAIN_POLL_MAX_MS = 16;
+const RATE_SAMPLE_MS = 8;
+const QUEUED_MS = 8;
+
 export function webSocket(socket: WebSocket): Port {
 	socket.binaryType = 'arraybuffer';
 	const opened = socket.readyState === WebSocket.OPEN
@@ -98,6 +104,39 @@ export function webSocket(socket: WebSocket): Port {
 			socket.readyState === WebSocket.OPEN
 		) {
 			socket.close();
+		}
+	};
+	let high = SOCKET_LOW;
+	let sent = 0;
+	let sampledAt = performance.now();
+	let sampledDrained = 0;
+	const sample = () => {
+		const now = performance.now();
+		const elapsed = now - sampledAt;
+		if (elapsed < RATE_SAMPLE_MS) {
+			return;
+		}
+		const buffered = socket.bufferedAmount;
+		const drained = sent - buffered;
+		if (buffered === 0) {
+			high = Math.min(high * 2, SOCKET_HIGH);
+		} else {
+			const rate = (drained - sampledDrained) / elapsed;
+			high = Math.min(Math.max(rate * QUEUED_MS, SOCKET_LOW), SOCKET_HIGH);
+		}
+		sampledAt = now;
+		sampledDrained = drained;
+	};
+	const drained = async (signal: AbortSignal) => {
+		let delay = 1;
+		while (
+			socket.bufferedAmount > high &&
+			socket.readyState === WebSocket.OPEN &&
+			!signal.aborted
+		) {
+			await new Promise((resolve) => setTimeout(resolve, delay));
+			sample();
+			delay = Math.min(delay * 2, DRAIN_POLL_MAX_MS);
 		}
 	};
 	const done = new AbortController();
@@ -123,9 +162,12 @@ export function webSocket(socket: WebSocket): Port {
 		},
 	});
 	const writable = new WritableStream<Uint8Array>({
-		async write(chunk) {
+		async write(chunk, controller) {
 			await opened;
 			socket.send(chunk as Uint8Array<ArrayBuffer>);
+			sent += chunk.length;
+			sample();
+			await drained(controller.signal);
 		},
 		close,
 		abort: close,

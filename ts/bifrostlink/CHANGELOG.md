@@ -2,6 +2,21 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.3] 2026-12-09
+
+### Added features
+
+- Websocket backpressure
+
+### Bugfixes
+
+- A port drops what arrives after it closed
+- A withdrawn route that was refused
+
+### Other changes
+
+- build: Update pds2
+
 ## [v0.3.2] 2026-11-30
 
 ### Added features
