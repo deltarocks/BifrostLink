@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.6.4] 2026-12-09
+
+### Other changes
+
+- build: Update dependencies
+
 ## [v0.6.3] 2026-12-09
 
 ### Other changes

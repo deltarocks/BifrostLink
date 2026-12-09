@@ -1,4 +1,4 @@
-pds2 := env_var_or_default("PDS2", "nix run .#pds2 --")
+pds2 := "pds2"
 schema := "crates/bifrostlink/schema/bifrostlink.pds"
 test_schema := "crates/bifrostlink/src/testing/test.pds"
 out := "crates/bifrostlink/src/generated"

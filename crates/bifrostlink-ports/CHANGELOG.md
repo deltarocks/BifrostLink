@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.4.4] 2026-12-09
+
+### Dependencies
+
+- Updated `bifrostlink` to 0.6.4
+
 ## [v0.4.3] 2026-12-09
 
 ### Dependencies

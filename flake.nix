@@ -30,6 +30,7 @@
         {
           system,
           pkgs,
+          inputs',
           ...
         }:
         let
@@ -54,6 +55,8 @@
               cargo-release
               rustPlatform.bindgenHook
               pam
+
+              inputs'.pds2.packages.pds2
             ];
           };
         };
