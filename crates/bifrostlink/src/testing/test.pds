@@ -1,11 +1,30 @@
 import("specializer:bytes", u8, bool);
-import("specializer:protodef", container, union, array);
-import("specializer:bifrostlink", resource, pipe);
+import("specializer:protodef", container, union, array, option, pstring);
+import("specializer:bifrostlink", resource, pipe, iterator);
 
 @scalar u64 @encoding bytes::varint64
 def_native(varint);
 
 namespace(test) {
+	@display("access denied")
+	error(Denied);
+
+	@display("io failed: {message}")
+	error(IoFailed) {
+		field(message) => pstring(Count: varint);
+	};
+
+	@display("not found: {key}")
+	error(NotFound) {
+		field(key) => varint;
+	};
+
+	error(FutureError) {
+		field(detail) => pstring(Count: varint);
+	};
+
+	throws(Denied);
+
 	service(Pinger) {
 		request(ping, id: 1, cancel: true) {
 			field(value) => varint;
@@ -43,6 +62,8 @@ namespace(test) {
 	};
 
 	service(Piper) {
+		throws(IoFailed);
+
 		request(echo, id: 1) {
 			field(io) => pipe;
 		} => varint;
@@ -68,6 +89,46 @@ namespace(test) {
 		request(send, id: 7) {
 			field(io) => pipe;
 			field(len) => varint;
+		} => varint;
+	};
+
+	service(Errors) {
+		throws(IoFailed);
+
+		request(ok_or_service_err, id: 1) {
+			field(mode) => u8;
+		} => varint;
+
+		request(lookup, id: 2) {
+			field(key) => varint;
+			throws(NotFound);
+		} => varint;
+
+		request(unknown_err, id: 3) {
+			throws(FutureError);
+		} => varint;
+	};
+
+	service(Streamer) {
+		throws(IoFailed);
+
+		request(range, id: 1) {
+			field(count) => varint;
+			field(fail_at) => option => varint;
+			throws(NotFound);
+		} => iterator => varint;
+
+		request(sum, id: 2) {
+			field(values) => iterator => varint;
+		} => varint;
+
+		request(echo_stream, id: 3) {
+			field(values) => iterator => varint;
+		} => iterator => varint;
+
+		request(reject_early, id: 4) {
+			field(values) => iterator => varint;
+			throws(NotFound);
 		} => varint;
 	};
 };

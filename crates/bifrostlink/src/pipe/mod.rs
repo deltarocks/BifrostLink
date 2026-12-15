@@ -559,11 +559,8 @@ mod tests {
 	use tokio::time::{sleep, timeout};
 
 	use super::{Pipe, PipeStream};
-	use crate::testing::generated::test::Stdio;
-	use crate::testing::generated::test::piper;
-	use crate::testing::{
-		FailingProvider, MemCarrier, MemProvider, TestConfig, TestError, link, linked,
-	};
+	use crate::testing::generated::test::{IoFailed, Stdio, piper};
+	use crate::testing::{FailingProvider, MemCarrier, MemProvider, TestConfig, link, linked};
 	use crate::{Rpc, WeakRpc};
 
 	const WAIT: Duration = Duration::from_secs(5);
@@ -582,24 +579,27 @@ mod tests {
 		});
 	}
 
-	fn failure(e: std::io::Error) -> TestError {
-		TestError(e.to_string())
+	fn failure(e: std::io::Error) -> piper::Error {
+		IoFailed {
+			message: e.to_string(),
+		}
+		.into()
 	}
 
 	impl piper::Server<TestConfig> for Arc<Piper> {
-		async fn echo(&self, _from: u32, io: Pipe) -> Result<u64, TestError> {
+		async fn echo(&self, _from: u32, io: Pipe) -> Result<u64, piper::Error> {
 			echo(io.connect().await.map_err(failure)?);
 			Ok(1)
 		}
-		async fn ignore(&self, _from: u32, io: Pipe) -> Result<u64, TestError> {
+		async fn ignore(&self, _from: u32, io: Pipe) -> Result<u64, piper::Error> {
 			drop(io);
 			Ok(0)
 		}
-		async fn hold(&self, _from: u32, io: Pipe) -> Result<u64, TestError> {
+		async fn hold(&self, _from: u32, io: Pipe) -> Result<u64, piper::Error> {
 			self.held.lock().unwrap().push(io);
 			Ok(0)
 		}
-		async fn spawn(&self, _from: u32, stdin: Stdio) -> Result<u64, TestError> {
+		async fn spawn(&self, _from: u32, stdin: Stdio) -> Result<u64, piper::Error> {
 			match stdin {
 				Stdio::Null => Ok(0),
 				Stdio::Pipe(io) => {
@@ -608,7 +608,7 @@ mod tests {
 				}
 			}
 		}
-		async fn offer(&self, from: u32) -> Result<Pipe, TestError> {
+		async fn offer(&self, from: u32) -> Result<Pipe, piper::Error> {
 			let rpc = self.rpc.clone().and_then(WeakRpc::upgrade).expect("rpc");
 			let (pipe, accept) = rpc.remote(from).pipe("offer").await.map_err(failure)?;
 			tokio::spawn(async move {
@@ -618,13 +618,13 @@ mod tests {
 			});
 			Ok(pipe)
 		}
-		async fn drain(&self, _from: u32, io: Pipe) -> Result<u64, TestError> {
+		async fn drain(&self, _from: u32, io: Pipe) -> Result<u64, piper::Error> {
 			let mut stream = io.connect().await.map_err(failure)?;
 			let mut got = Vec::new();
 			stream.read_to_end(&mut got).await.map_err(failure)?;
 			Ok(got.len() as u64)
 		}
-		async fn send(&self, _from: u32, io: Pipe, len: u64) -> Result<u64, TestError> {
+		async fn send(&self, _from: u32, io: Pipe, len: u64) -> Result<u64, piper::Error> {
 			let mut stream = io.connect().await.map_err(failure)?;
 			tokio::spawn(async move {
 				let _ = stream.write_all(&pattern(len as usize)).await;
@@ -648,7 +648,7 @@ mod tests {
 		client(a, to)
 			.echo(pipe)
 			.await
-			.map_err(|e| std::io::Error::other(e.0))?;
+			.map_err(|e| std::io::Error::other(e.to_string()))?;
 		let stream = timeout(WAIT, accept.accept()).await.expect("accepted")?;
 		let (mut reader, mut writer) = tokio::io::split(stream);
 		let data = pattern(len);
@@ -945,8 +945,9 @@ mod tests {
 			.await
 			.expect("settled")
 			.expect_err("reset");
+		let msg = e.to_string();
 		assert!(
-			e.0.contains("no such pipe") || e.0.contains("abandoned"),
+			msg.contains("no such pipe") || msg.contains("abandoned"),
 			"{e}"
 		);
 	}

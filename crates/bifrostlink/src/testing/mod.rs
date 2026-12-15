@@ -12,7 +12,6 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
-use crate::error::{ListenerForYourRequestHasBeenDeadError, ResponseError};
 use crate::{
 	AddressT, Config, PipeCarrier, PipeOffer, PipeProvider, PipeStream, Port, Rpc, Rtt, Transit,
 	WeakRpc, pds,
@@ -30,35 +29,6 @@ use crate::{
 pub mod generated;
 
 use generated::test::pinger;
-
-#[derive(Debug)]
-pub struct TestError(pub String);
-impl std::fmt::Display for TestError {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		write!(f, "{}", self.0)
-	}
-}
-impl From<ResponseError> for TestError {
-	fn from(e: ResponseError) -> Self {
-		TestError(e.0)
-	}
-}
-impl From<TestError> for ResponseError {
-	fn from(e: TestError) -> Self {
-		ResponseError(e.0)
-	}
-}
-impl From<pds::Error> for TestError {
-	fn from(e: pds::Error) -> Self {
-		TestError(e.to_string())
-	}
-}
-impl From<ListenerForYourRequestHasBeenDeadError> for TestError {
-	fn from(_: ListenerForYourRequestHasBeenDeadError) -> Self {
-		TestError("listener dead".into())
-	}
-}
-impl crate::error::ErrorT for TestError {}
 
 impl AddressT for u32 {
 	fn encode(&self, output: &mut pds::Output) -> pds::Result<()> {
@@ -78,7 +48,6 @@ pub const ISOLATED: std::ops::RangeInclusive<u32> = 9100..=9199;
 pub struct TestConfig;
 impl Config for TestConfig {
 	type Address = u32;
-	type Error = TestError;
 
 	fn import_route(_me: &u32, _neighbor: &u32, to: &u32, _path: &[u32]) -> bool {
 		*to != UNROUTED
@@ -109,7 +78,7 @@ pub struct Pinger {
 	pub seen: Option<UnboundedSender<u64>>,
 }
 impl pinger::Server<TestConfig> for Pinger {
-	async fn ping(&self, _from: u32, value: u64) -> Result<u64, TestError> {
+	async fn ping(&self, _from: u32, value: u64) -> Result<u64, pinger::Error> {
 		if let Some(delay) = self.delay {
 			tokio::time::sleep(delay).await;
 		}

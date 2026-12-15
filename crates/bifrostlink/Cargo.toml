@@ -16,6 +16,7 @@ bytes.workspace = true
 futures.workspace = true
 rand.workspace = true
 pds-bytes-runtime.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 
 [target.'cfg(not(madsim))'.dependencies]

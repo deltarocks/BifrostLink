@@ -1,7 +1,7 @@
 use crate::generated::bifrostlink::internal::{
 	SERVICE_ID, add_forwarded, cancel_request, method, pipe_connected, pipe_failed, pipe_join,
 	pipe_join_failed, pipe_joined, pipe_leave, pipe_offer, pipe_release, remove_forwarded,
-	resource_dropped, update_forwarded,
+	resource_dropped, stream_credit, update_forwarded,
 };
 use crate::pipe::rendezvous::{self, Message};
 use std::hash::Hash;
@@ -27,7 +27,7 @@ fn message<A: AddressT, T>(
 ) -> OutgoingMessage<A> {
 	let mut output = pds::Output::new();
 	serialize(value, &mut output).expect("internal message should be encodable");
-	packet::request(to, SERVICE_ID, method, None, &output.into_inner())
+	packet::request(to, SERVICE_ID, method, None, None, &output.into_inner())
 }
 
 pub(crate) fn add_forwarded<A: AddressT>(
@@ -84,6 +84,7 @@ pub(crate) fn remove_forwarded<A: AddressT>(
 		SERVICE_ID,
 		method::REMOVE_FORWARDED,
 		Some(rid),
+		None,
 		&output.into_inner(),
 	)
 }
@@ -95,6 +96,23 @@ pub(crate) fn cancel_request<A: AddressT>(to: &A, rid: &RequestId) -> OutgoingMe
 		method::CANCEL_REQUEST,
 		&value,
 		cancel_request::request::serialize,
+	)
+}
+
+pub(crate) fn stream_credit<A: AddressT>(
+	to: &A,
+	rid: &RequestId,
+	credits: u64,
+) -> OutgoingMessage<A> {
+	let value = stream_credit::Request {
+		rid: rid.0,
+		credits,
+	};
+	message(
+		to,
+		method::STREAM_CREDIT,
+		&value,
+		stream_credit::request::serialize,
 	)
 }
 
@@ -296,6 +314,10 @@ pub(crate) enum Incoming<A> {
 	CancelRequest {
 		rid: RequestId,
 	},
+	StreamCredit {
+		rid: RequestId,
+		credits: u64,
+	},
 	ResourceDropped {
 		id: ResourceId,
 	},
@@ -438,6 +460,13 @@ pub(crate) fn decode<A: AddressT>(method: u64, body: &Bytes) -> pds::Result<Inco
 		method::PIPE_RELEASE => {
 			let r = decode_body(body, pipe_release::request::deserialize)?;
 			Incoming::Rendezvous(Message::Release { id: r.id })
+		}
+		method::STREAM_CREDIT => {
+			let r = decode_body(body, stream_credit::request::deserialize)?;
+			Incoming::StreamCredit {
+				rid: RequestId(r.rid),
+				credits: r.credits,
+			}
 		}
 		_ => return Err(pds::Error::InvalidValue),
 	})

@@ -9,10 +9,13 @@ import {
 	writeVarint,
 } from '@deltarocks/pds-bytes-runtime/protobuf';
 import type { PipeHost } from './pipe/host.ts';
+import type { Pipe } from './pipe/mod.ts';
 
 export type Cleanup = () => void;
 export type ResourceId = bigint;
 export type Parked = Array<[ResourceId, Cleanup]>;
+export type Pump = (signal: AbortSignal) => Promise<void>;
+export type PipePairFn = (hint: string) => [Pipe, Pipe];
 
 let lastId = 0n;
 
@@ -20,7 +23,12 @@ export function nextResourceId(): ResourceId {
 	return ++lastId;
 }
 
-type Encoding = { parked: Parked; destination: Uint8Array };
+type Encoding = {
+	parked: Parked;
+	pumps: Pump[];
+	destination: Uint8Array;
+	pipePair: PipePairFn | null;
+};
 type Decoding = { makeDrop: (id: ResourceId) => Cleanup; pipes: PipeHost };
 
 let encoding: Encoding | null = null;
@@ -29,13 +37,14 @@ let decoding: Decoding | null = null;
 export function withEncode<R>(
 	destination: Uint8Array,
 	f: () => R,
-): { result: R; parked: Parked } {
+	pipePair: PipePairFn | null = null,
+): { result: R; parked: Parked; pumps: Pump[] } {
 	const prev = encoding;
-	const context: Encoding = { parked: [], destination };
+	const context: Encoding = { parked: [], pumps: [], destination, pipePair };
 	encoding = context;
 	try {
 		const result = f();
-		return { result, parked: context.parked };
+		return { result, parked: context.parked, pumps: context.pumps };
 	} catch (e) {
 		for (const [, cleanup] of context.parked) {
 			cleanup();
@@ -62,6 +71,18 @@ export function withDecode<R>(
 
 export function encodeDestination(): Uint8Array | null {
 	return encoding?.destination ?? null;
+}
+
+export function encodePipePair(hint: string): [Pipe, Pipe] | null {
+	return encoding?.pipePair ? encoding.pipePair(hint) : null;
+}
+
+export function pushPump(pump: Pump): boolean {
+	if (encoding === null) {
+		return false;
+	}
+	encoding.pumps.push(pump);
+	return true;
 }
 
 export function decodePipeHost(): PipeHost | null {

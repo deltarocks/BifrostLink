@@ -1,5 +1,22 @@
+export {
+	BifrostError,
+	type ErrorDecoder,
+	type ErrorEncoder,
+	RpcError,
+	type RpcErrorCode,
+	type RpcErrorDetails,
+	StreamError,
+	type StreamErrorCode,
+} from './error.ts';
+export { ID as INTERNAL_SERVICE_ID } from './internal.ts';
+export { Channel, type InputStream } from './iterator.ts';
 export { k8Decode, k8Encode } from './k8.ts';
 export { type Logger, setLogger } from './log.ts';
+export {
+	DEFAULT_STREAM_WINDOW,
+	OutputStream,
+	type StreamOptions,
+} from './output_stream.ts';
 export type { PipeStream } from './pipe/host.ts';
 export {
 	Pipe,
@@ -27,16 +44,14 @@ export {
 	type DatagramHandler,
 	type Encoded,
 	ForgottenError,
-	ListenerDeadError,
 	type NotificationHandler,
 	type Port,
 	Remote,
 	type RequestHandler,
-	ResponseError,
 	Rpc,
 	type RpcOptions,
+	type StreamHandler,
 	type Transit,
 	type WaitOptions,
 } from './rpc.ts';
-export { ID as INTERNAL_SERVICE_ID } from './internal.ts';
 export { type Duplex, duplexPair } from './stream.ts';

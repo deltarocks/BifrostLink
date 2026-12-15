@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{
 	connection::{ConnectionEnding, ConnectionMessage},
-	outbox::Outbox,
+	outbox::{Lane, Outbox},
 	packet::{OutgoingMessage, RequestId},
 	pipe::rendezvous::{Message, Token},
 	resource::ResourceId,
@@ -14,6 +14,11 @@ pub enum RootEvent<Address> {
 
 	OutgoingMessage(OutgoingMessage<Address>),
 
+	OutgoingOnLane {
+		out: OutgoingMessage<Address>,
+		lane: Lane,
+	},
+
 	Send {
 		out: OutgoingMessage<Address>,
 		rid: Option<RequestId>,
@@ -23,6 +28,12 @@ pub enum RootEvent<Address> {
 	CancelRequest {
 		to: Address,
 		rid: RequestId,
+	},
+
+	GrantStreamCredit {
+		to: Address,
+		rid: RequestId,
+		credits: u64,
 	},
 
 	Forget(Address),

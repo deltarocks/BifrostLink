@@ -6,9 +6,9 @@ use std::sync::{Arc, RwLock, Weak};
 use std::time::Instant;
 
 use crate::connection::{Connection, ConnectionMessage};
-use crate::error::{ListenerForYourRequestHasBeenDeadError, ResponseError};
+use crate::error::{HandlerError, RpcError, StreamClosed};
 use crate::event::RootEvent;
-use crate::generated::view::Header;
+use crate::generated::view::{Header, ResponseStatus, RpcFailure};
 use crate::internal::{self, Incoming};
 use crate::link::{CAPACITY, PEER};
 use crate::outbox::{Addressing, BulkPush, Lane, Outbox};
@@ -19,10 +19,14 @@ use crate::pipe::session::{Frame, SessionConfig};
 use crate::pipe::{
 	Forget, Outcome, Pipe, PipeAccept, PipeCarrier, PipeHost, PipeProvider, PipeStream, SESSION,
 };
-use crate::resource::{self, Cleanup, RegisterResources, ResourceId};
+use crate::resource::{self, Cleanup, Pump, RegisterResources, ResourceId};
 // use crate::polling::notification::OpaquePollingNotification;
 // use crate::polling::request::OpaquePollingRequest;
 use crate::route::{ExportPolicy, RouteEvent, RouteSet, Rtt};
+use crate::stream::{
+	DEFAULT_STREAM_WINDOW, OutputStream, RawSink, RawSinkErased, StreamCancelGuard, StreamCredits,
+	StreamEvent, TryAcquireError,
+};
 use crate::util::AbortOnDrop;
 use crate::{AddressT, Config, Port, Transit, decode_body, encode_address, pds};
 use bytes::Bytes;
@@ -36,10 +40,16 @@ use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
 type RequestFn<C> = Arc<
+	dyn Fn(<C as Config>::Address, Call<C>) -> BoxFuture<'static, Result<Encoded, HandlerError>>
+		+ Send
+		+ Sync,
+>;
+type StreamFn<C> = Arc<
 	dyn Fn(
 			<C as Config>::Address,
 			Call<C>,
-		) -> BoxFuture<'static, Result<Encoded, <C as Config>::Error>>
+			RawSink<C>,
+		) -> BoxFuture<'static, Result<(), HandlerError>>
 		+ Send
 		+ Sync,
 >;
@@ -50,6 +60,9 @@ enum Endpoint<C: Config> {
 	Request {
 		cancellable: bool,
 		handler: RequestFn<C>,
+	},
+	Stream {
+		handler: StreamFn<C>,
 	},
 	Notification {
 		blocking: bool,
@@ -66,12 +79,20 @@ impl<C: Config> Clone for Endpoint<C> {
 				cancellable: *cancellable,
 				handler: handler.clone(),
 			},
+			Endpoint::Stream { handler } => Endpoint::Stream {
+				handler: handler.clone(),
+			},
 			Endpoint::Notification { blocking, handler } => Endpoint::Notification {
 				blocking: *blocking,
 				handler: handler.clone(),
 			},
 		}
 	}
+}
+
+struct RunningRequest {
+	abort: AbortHandle,
+	credits: Option<Arc<StreamCredits>>,
 }
 
 pub(crate) struct RpcInner<C: Config> {
@@ -84,7 +105,7 @@ pub(crate) struct RpcInner<C: Config> {
 	services: HashMap<u32, &'static str>,
 	endpoints: HashMap<(u32, u64), Endpoint<C>>,
 	// TODO: Should requester to be a second map key here?
-	running_requests: HashMap<(C::Address, RequestId), AbortHandle>,
+	running_requests: HashMap<(C::Address, RequestId), RunningRequest>,
 
 	// pub(crate) polling_request_handler:
 	// 	HashMap<&'static str, Sender<OpaquePollingRequest<C::Address>>>,
@@ -379,9 +400,35 @@ fn pipe_host<C: Config>(
 	Arc::new(Host { rpc, peer, tx })
 }
 
-struct PendingResponse<C: Config> {
-	target: C::Address,
-	complete: oneshot::Sender<Result<Bytes, C::Error>>,
+enum UnaryOutcome {
+	Ok(Bytes),
+	Thrown {
+		id: u32,
+		name: String,
+		message: String,
+		body: Bytes,
+	},
+	Failed(RpcError),
+}
+
+enum PendingResponse<C: Config> {
+	Unary {
+		target: C::Address,
+		complete: oneshot::Sender<UnaryOutcome>,
+	},
+	Stream {
+		target: C::Address,
+		credits_left: u64,
+		events: Sender<StreamEvent>,
+	},
+}
+
+impl<C: Config> PendingResponse<C> {
+	fn target(&self) -> &C::Address {
+		match self {
+			Self::Unary { target, .. } | Self::Stream { target, .. } => target,
+		}
+	}
 }
 
 const PARKED_LIMIT: usize = 4096;
@@ -390,24 +437,142 @@ const MAX_REQUEST_ID: u64 = (1 << 53) - 1;
 pub struct Encoded {
 	body: Vec<u8>,
 	parked: Vec<(ResourceId, Cleanup)>,
+	pumps: Vec<Pump>,
 }
 
-fn encode<E: From<pds::Error>>(
+fn encode_with_rpc<C: Config>(
+	rpc: &Rpc<C>,
 	destination: Vec<u8>,
 	serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
-) -> Result<Encoded, E> {
-	let (body, parked) = resource::with_encode(destination, || {
-		let mut output = pds::Output::new();
-		serialize(&mut output).map(|()| output.into_inner())
-	});
+) -> Result<Encoded, RpcError> {
+	let rpc_for_pipes = rpc.clone();
+	let (body, parked, pumps) = resource::with_encode(
+		destination,
+		Some(Box::new(move |hint| rpc_for_pipes.pipe_pair(hint))),
+		|| {
+			let mut output = pds::Output::new();
+			serialize(&mut output).map(|()| output.into_inner())
+		},
+	);
 	match body {
-		Ok(body) => Ok(Encoded { body, parked }),
+		Ok(body) => Ok(Encoded {
+			body,
+			parked,
+			pumps,
+		}),
 		Err(e) => {
 			for (_, cleanup) in parked {
 				cleanup();
 			}
-			Err(e.into())
+			drop(pumps);
+			Err(RpcError::Encode(e))
 		}
+	}
+}
+
+fn encode_response(
+	destination: Vec<u8>,
+	serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+) -> Result<Encoded, HandlerError> {
+	let (body, parked, pumps) = resource::with_encode(destination, None, || {
+		let mut output = pds::Output::new();
+		serialize(&mut output).map(|()| output.into_inner())
+	});
+	match body {
+		Ok(body) => Ok(Encoded {
+			body,
+			parked,
+			pumps,
+		}),
+		Err(e) => {
+			for (_, cleanup) in parked {
+				cleanup();
+			}
+			drop(pumps);
+			Err(HandlerError::Rpc(RpcError::Encode(e)))
+		}
+	}
+}
+
+fn spawn_pumps(pumps: Vec<Pump>) -> Vec<AbortHandle> {
+	pumps
+		.into_iter()
+		.map(|pump| tokio::spawn(pump).abort_handle())
+		.collect()
+}
+
+struct RawSinkImpl<C: Config> {
+	rpc: Weak<RwLock<RpcInner<C>>>,
+	me: C::Address,
+	peer: C::Address,
+	rid: RequestId,
+	tx: Sender<RootEvent<C::Address>>,
+	credits: Arc<StreamCredits>,
+}
+
+impl<C: Config> RawSinkImpl<C> {
+	fn send_encoded_after_credit(
+		&self,
+		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+	) -> Result<(), StreamClosed> {
+		let encoded = match encode_response(encode_address(&self.peer), serialize) {
+			Ok(encoded) => encoded,
+			Err(e) => {
+				warn!("failed to encode stream item for {:?}: {e:?}", self.peer);
+				self.credits.grant(1);
+				return Err(StreamClosed);
+			}
+		};
+		let Some(rpc) = self.rpc.upgrade() else {
+			for (_, cleanup) in encoded.parked {
+				cleanup();
+			}
+			return Err(StreamClosed);
+		};
+		if !encoded.parked.is_empty() {
+			rpc.write()
+				.expect("write")
+				.handle_register_resources(RegisterResources {
+					holder: self.peer.clone(),
+					items: encoded.parked,
+				});
+		}
+		let out = packet::response_item(&self.rid, &self.peer, &encoded.body);
+		let lane = packet::stream_lane(&self.me, &self.peer, &self.rid);
+		self.tx
+			.send(RootEvent::OutgoingOnLane { out, lane })
+			.map_err(|_| StreamClosed)
+	}
+}
+
+impl<C: Config> RawSinkErased for RawSinkImpl<C> {
+	fn try_send_item(
+		&self,
+		serialize: &mut dyn FnMut(&mut pds::Output) -> pds::Result<()>,
+	) -> Result<(), TryAcquireError> {
+		self.credits.try_acquire()?;
+		self.send_encoded_after_credit(serialize)
+			.map_err(|_| TryAcquireError::Closed)
+	}
+
+	fn send_item(
+		self: Arc<Self>,
+		serialize: Box<dyn FnOnce(&mut pds::Output) -> pds::Result<()> + Send>,
+	) -> BoxFuture<'static, Result<(), StreamClosed>> {
+		Box::pin(async move {
+			self.credits.acquire().await?;
+			self.send_encoded_after_credit(serialize)
+		})
+	}
+
+	fn is_closed(&self) -> bool {
+		self.credits.is_closed()
+	}
+
+	fn closed(self: Arc<Self>) -> BoxFuture<'static, ()> {
+		Box::pin(async move {
+			self.credits.closed().await;
+		})
 	}
 }
 
@@ -421,24 +586,25 @@ impl<C: Config> Call<C> {
 	pub fn decode<T>(
 		&self,
 		deserialize: impl FnOnce(&mut pds::Input<'_>) -> pds::Result<T>,
-	) -> Result<T, C::Error> {
+	) -> Result<T, HandlerError> {
 		let make = resource::drop_notifier::<C>(self.from.clone(), self.tx.clone());
 		let pipes = pipe_host(self.rpc.clone(), self.from.clone(), self.tx.clone());
 		resource::with_decode(make, pipes, || decode_body(&self.body, deserialize)).map_err(|e| {
 			warn!("malformed message from {:?}: {e}", self.from);
-			e.into()
+			HandlerError::BadRequest(e.to_string())
 		})
 	}
 	pub fn encode(
 		&self,
 		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
-	) -> Result<Encoded, C::Error> {
-		encode(encode_address(&self.from), serialize)
+	) -> Result<Encoded, HandlerError> {
+		encode_response(encode_address(&self.from), serialize)
 	}
 }
 
 struct Held {
 	message: Bytes,
+	lane: Lane,
 	rid: Option<RequestId>,
 	resources: Vec<ResourceId>,
 }
@@ -447,15 +613,22 @@ pub struct CancelRequestGuard<C: Config> {
 	to: C::Address,
 	rid: RequestId,
 	tx: tokio::sync::mpsc::UnboundedSender<RootEvent<C::Address>>,
+	pumps: Vec<AbortHandle>,
 	defused: bool,
 }
 impl<C: Config> CancelRequestGuard<C> {
 	pub fn defuse(&mut self) {
 		self.defused = true;
+		for p in self.pumps.drain(..) {
+			p.abort();
+		}
 	}
 }
 impl<C: Config> Drop for CancelRequestGuard<C> {
 	fn drop(&mut self) {
+		for p in self.pumps.drain(..) {
+			p.abort();
+		}
 		if self.defused {
 			return;
 		};
@@ -532,10 +705,14 @@ impl<C: Config> RpcInner<C> {
 		self.connection(&self.set.next_hop(address)?)
 	}
 	fn deliver(&mut self, to: C::Address, message: Bytes) {
+		self.deliver_on_lane(to, message, Lane::Control);
+	}
+	fn deliver_on_lane(&mut self, to: C::Address, message: Bytes, lane: Lane) {
 		self.deliver_held(
 			to,
 			Held {
 				message,
+				lane,
 				rid: None,
 				resources: Vec::new(),
 			},
@@ -555,14 +732,16 @@ impl<C: Config> RpcInner<C> {
 		}
 		let Held {
 			message,
+			lane,
 			rid,
 			resources,
 		} = held;
-		if let Err(message) = outbox.route(message, Addressing::Local(&to), Lane::Control) {
+		if let Err(message) = outbox.route(message, Addressing::Local(&to), lane) {
 			self.park(
 				to,
 				Held {
 					message,
+					lane,
 					rid,
 					resources,
 				},
@@ -588,12 +767,31 @@ impl<C: Config> RpcInner<C> {
 		}
 	}
 	fn cancel_request(&mut self, to: C::Address, rid: RequestId) {
+		self.responses.remove(&rid);
 		if let Some(held) = self.unpark(&to, &rid) {
-			self.responses.remove(&rid);
 			self.release(held.resources);
 			return;
 		}
 		let out = internal::cancel_request(&to, &rid);
+		self.deliver(out.to, out.message);
+	}
+	fn grant_stream_credit(&mut self, to: C::Address, rid: RequestId, credits: u64) {
+		if credits == 0 {
+			return;
+		}
+		let Some(PendingResponse::Stream {
+			target,
+			credits_left,
+			..
+		}) = self.responses.get_mut(&rid)
+		else {
+			return;
+		};
+		if *target != to {
+			return;
+		}
+		*credits_left = credits_left.saturating_add(credits);
+		let out = internal::stream_credit(&to, &rid, credits);
 		self.deliver(out.to, out.message);
 	}
 	fn forget(&mut self, to: &C::Address) {
@@ -629,13 +827,15 @@ impl<C: Config> RpcInner<C> {
 		);
 		while let Some(Held {
 			message,
+			lane,
 			rid,
 			resources,
 		}) = held.pop_front()
 		{
-			if let Err(message) = outbox.route(message, Addressing::Local(to), Lane::Control) {
+			if let Err(message) = outbox.route(message, Addressing::Local(to), lane) {
 				held.push_front(Held {
 					message,
+					lane,
 					rid,
 					resources,
 				});
@@ -659,12 +859,13 @@ impl<C: Config> RpcInner<C> {
 		held.push_back(message);
 	}
 	fn notify(&mut self, to: C::Address, service: u32, method: u64, encoded: Encoded) {
-		let message = packet::request(&to, service, method, None, &encoded.body);
+		let message = packet::request(&to, service, method, None, None, &encoded.body);
 		let resources = encoded.parked.iter().map(|(id, _)| *id).collect();
 		self.handle_register_resources(RegisterResources {
 			holder: to,
 			items: encoded.parked,
 		});
+		let _ = spawn_pumps(encoded.pumps);
 		self.tx
 			.send(RootEvent::Send {
 				out: message,
@@ -674,26 +875,116 @@ impl<C: Config> RpcInner<C> {
 			.expect("not closed");
 	}
 
-	pub fn complete_response(
+	fn handle_response(
 		&mut self,
 		from: C::Address,
 		id: RequestId,
-		data: Result<Bytes, C::Error>,
+		status: ResponseStatus<'_>,
+		raw: &Bytes,
 	) {
-		let Entry::Occupied(pending) = self.responses.entry(id.clone()) else {
-			warn!("completed already timed out request: {id:?}");
+		let Entry::Occupied(mut entry) = self.responses.entry(id.clone()) else {
+			warn!("response for unknown or completed request: {id:?}");
 			return;
 		};
-		if data.is_ok() && pending.get().target != from {
+		let is_failure = matches!(
+			status,
+			ResponseStatus::Failed(_) | ResponseStatus::StreamFailed(_)
+		);
+		if !is_failure && *entry.get().target() != from {
 			warn!(
 				"response to {id:?} came from {from:?} instead of {:?}",
-				pending.get().target
+				entry.get().target()
 			);
 			return;
 		}
-		if pending.remove().complete.send(data).is_err() {
-			warn!("failed to complete response");
-		};
+		match entry.get_mut() {
+			PendingResponse::Unary { .. } => {
+				let outcome = match status {
+					ResponseStatus::Ok(body) => UnaryOutcome::Ok(raw.slice_ref(body)),
+					ResponseStatus::Thrown(t) => UnaryOutcome::Thrown {
+						id: t.id,
+						name: t.name.to_owned(),
+						message: t.message.to_owned(),
+						body: raw.slice_ref(t.body),
+					},
+					ResponseStatus::Failed(f) => {
+						UnaryOutcome::Failed(packet::failure_to_rpc_error(&f))
+					}
+					ResponseStatus::Item(_)
+					| ResponseStatus::StreamEnd
+					| ResponseStatus::StreamThrown(_)
+					| ResponseStatus::StreamFailed(_) => UnaryOutcome::Failed(RpcError::Protocol(
+						"received streaming response frame for unary request".into(),
+					)),
+				};
+				let PendingResponse::Unary { complete, .. } = entry.remove() else {
+					unreachable!();
+				};
+				if complete.send(outcome).is_err() {
+					warn!("failed to complete unary response");
+				}
+			}
+			PendingResponse::Stream {
+				credits_left,
+				events,
+				..
+			} => match status {
+				ResponseStatus::Item(body) => {
+					if *credits_left == 0 {
+						let target = entry.get().target().clone();
+						let PendingResponse::Stream { events, .. } = entry.remove() else {
+							unreachable!();
+						};
+						let _ = events.send(StreamEvent::Failed(RpcError::Protocol(
+							"peer exceeded stream credit window".into(),
+						)));
+						let out = internal::cancel_request(&target, &id);
+						self.deliver(out.to, out.message);
+						return;
+					}
+					*credits_left -= 1;
+					let _ = events.send(StreamEvent::Item(raw.slice_ref(body)));
+				}
+				ResponseStatus::StreamEnd => {
+					let PendingResponse::Stream { events, .. } = entry.remove() else {
+						unreachable!();
+					};
+					let _ = events.send(StreamEvent::End);
+				}
+				ResponseStatus::StreamThrown(t) => {
+					let PendingResponse::Stream { events, .. } = entry.remove() else {
+						unreachable!();
+					};
+					let _ = events.send(StreamEvent::Thrown {
+						id: t.id,
+						name: t.name.to_owned(),
+						message: t.message.to_owned(),
+						body: raw.slice_ref(t.body),
+					});
+				}
+				ResponseStatus::StreamFailed(f) => {
+					let PendingResponse::Stream { events, .. } = entry.remove() else {
+						unreachable!();
+					};
+					let _ = events.send(StreamEvent::Failed(packet::failure_to_rpc_error(&f)));
+				}
+				ResponseStatus::Ok(_) | ResponseStatus::Thrown(_) | ResponseStatus::Failed(_) => {
+					let target = entry.get().target().clone();
+					let PendingResponse::Stream { events, .. } = entry.remove() else {
+						unreachable!();
+					};
+					let err = match status {
+						ResponseStatus::Failed(f) => packet::failure_to_rpc_error(&f),
+						_ => RpcError::Protocol(
+							"received unary response frame for streaming request".into(),
+						),
+					};
+					let _ = events.send(StreamEvent::Failed(err));
+					let out = internal::cancel_request(&target, &id);
+					self.deliver(out.to, out.message);
+				}
+			},
+		}
 	}
 
 	// If CancelRequestGuard is dropped, then the inflight request is
@@ -705,27 +996,24 @@ impl<C: Config> RpcInner<C> {
 		service: u32,
 		method: u64,
 		encoded: Encoded,
-	) -> (
-		oneshot::Receiver<Result<Bytes, C::Error>>,
-		CancelRequestGuard<C>,
-	) {
+	) -> (oneshot::Receiver<UnaryOutcome>, CancelRequestGuard<C>) {
 		let id = self.next_request_id();
 
 		let (complete, pending) = oneshot::channel();
-		// TODO: If request target is dead, all the responses for it should be dropped.
 		self.responses.insert(
 			id.clone(),
-			PendingResponse {
+			PendingResponse::Unary {
 				target: to.clone(),
 				complete,
 			},
 		);
-		let message = packet::request(&to, service, method, Some(&id), &encoded.body);
+		let message = packet::request(&to, service, method, Some(&id), None, &encoded.body);
 		let resources = encoded.parked.iter().map(|(id, _)| *id).collect();
 		self.handle_register_resources(RegisterResources {
 			holder: to.clone(),
 			items: encoded.parked,
 		});
+		let pumps = spawn_pumps(encoded.pumps);
 		self.tx
 			.send(RootEvent::Send {
 				out: message,
@@ -738,15 +1026,79 @@ impl<C: Config> RpcInner<C> {
 			CancelRequestGuard {
 				tx: self.tx.clone(),
 				to,
-				rid: id.clone(),
+				rid: id,
+				pumps,
 				defused: false,
 			},
 		)
 	}
-	fn respond_with_error(&mut self, rid: RequestId, to: C::Address, error: &str) {
+
+	fn request_stream(
+		&mut self,
+		to: C::Address,
+		service: u32,
+		method: u64,
+		window: u32,
+		encoded: Encoded,
+	) -> (
+		RequestId,
+		UnboundedReceiver<StreamEvent>,
+		Sender<RootEvent<C::Address>>,
+		Vec<AbortHandle>,
+	) {
+		let id = self.next_request_id();
+		let window = window.max(1);
+		let (events_tx, events_rx) = unbounded_channel();
+		self.responses.insert(
+			id.clone(),
+			PendingResponse::Stream {
+				target: to.clone(),
+				credits_left: u64::from(window),
+				events: events_tx,
+			},
+		);
+		let message = packet::request(
+			&to,
+			service,
+			method,
+			Some(&id),
+			Some(u64::from(window)),
+			&encoded.body,
+		);
+		let resources = encoded.parked.iter().map(|(id, _)| *id).collect();
+		self.handle_register_resources(RegisterResources {
+			holder: to.clone(),
+			items: encoded.parked,
+		});
+		let pumps = spawn_pumps(encoded.pumps);
 		self.tx
-			.send(packet::response(&rid, &to, Some(error), &[]).into())
-			.expect("not closed")
+			.send(RootEvent::Send {
+				out: message,
+				rid: Some(id.clone()),
+				resources,
+			})
+			.expect("not closed");
+		(id, events_rx, self.tx.clone(), pumps)
+	}
+
+	fn respond_failure(
+		&mut self,
+		rid: RequestId,
+		to: C::Address,
+		streaming: bool,
+		failure: RpcFailure<'_>,
+	) {
+		if streaming {
+			let lane = packet::stream_lane(&self.me, &to, &rid);
+			let out = packet::response_stream_failed(&rid, &to, &failure);
+			self.tx
+				.send(RootEvent::OutgoingOnLane { out, lane })
+				.expect("not closed");
+		} else {
+			self.tx
+				.send(packet::response_failed(&rid, &to, &failure).into())
+				.expect("not closed");
+		}
 	}
 	fn add_direct(&mut self, to: C::Address, port: Port, rtt: Rtt) -> Result<(), AlreadyConnected> {
 		if self.connection(&to).is_some() {
@@ -896,7 +1248,7 @@ impl<C: Config> RpcInner<C> {
 			if flushed.await.is_err() {
 				return;
 			}
-			let ack = packet::response(&rid, &source, None, &[]);
+			let ack = packet::response_ok(&rid, &source, &[]);
 			let _ = outbox.push(ack.message, Lane::Control);
 		});
 	}
@@ -1108,7 +1460,30 @@ impl<C: Config> RpcInner<C> {
 		self.brokered_sessions
 			.retain(|_, rendezvous| *rendezvous != to);
 		self.inband_carrier(&to, false);
-		self.responses.retain(|_, pending| pending.target != to);
+		self.responses.retain(|_, pending| match pending {
+			PendingResponse::Unary { target, .. } => *target != to,
+			PendingResponse::Stream { target, events, .. } => {
+				if *target != to {
+					return true;
+				}
+				let _ = events.send(StreamEvent::Failed(RpcError::Disconnected));
+				false
+			}
+		});
+		let dead_streams: Vec<(C::Address, RequestId)> = self
+			.running_requests
+			.iter()
+			.filter(|((sender, _), req)| *sender == to && req.credits.is_some())
+			.map(|(k, _)| k.clone())
+			.collect();
+		for key in dead_streams {
+			if let Some(req) = self.running_requests.remove(&key) {
+				if let Some(credits) = req.credits {
+					credits.close();
+				}
+				req.abort.abort();
+			}
+		}
 		self.offered_pipes.retain(|_, pipe| {
 			if pipe.peer != to {
 				return true;
@@ -1132,8 +1507,18 @@ impl<C: Config> RpcInner<C> {
 		}
 	}
 	fn received_cancel_request(&mut self, source: C::Address, rid: RequestId) {
-		if let Some(handle) = self.running_requests.remove(&(source, rid)) {
-			handle.abort();
+		if let Some(req) = self.running_requests.remove(&(source, rid)) {
+			if let Some(credits) = req.credits {
+				credits.close();
+			}
+			req.abort.abort();
+		}
+	}
+	fn received_stream_credit(&mut self, source: C::Address, rid: RequestId, credits: u64) {
+		if let Some(req) = self.running_requests.get(&(source, rid))
+			&& let Some(c) = &req.credits
+		{
+			c.grant(credits);
 		}
 	}
 	fn received_resource_dropped(&mut self, source: C::Address, id: ResourceId) {
@@ -1160,6 +1545,10 @@ impl<C: Config> RpcInner<C> {
 			| Incoming::RemoveForwarded { .. } => return,
 			Incoming::CancelRequest { rid } => {
 				self.received_cancel_request(source, rid);
+				return;
+			}
+			Incoming::StreamCredit { rid, credits } => {
+				self.received_stream_credit(source, rid, credits);
 				return;
 			}
 			Incoming::ResourceDropped { id } => {
@@ -1442,6 +1831,56 @@ impl<C: Config> RpcInner<C> {
 	}
 }
 
+fn handler_error_packet<A: AddressT>(
+	rid: &RequestId,
+	to: &A,
+	streaming: bool,
+	err: HandlerError,
+) -> OutgoingMessage<A> {
+	match err {
+		HandlerError::Thrown {
+			id,
+			name,
+			message,
+			body,
+		} => {
+			if streaming {
+				packet::response_stream_thrown(rid, to, id, name, &message, &body)
+			} else {
+				packet::response_thrown(rid, to, id, name, &message, &body)
+			}
+		}
+		HandlerError::BadRequest(msg) => {
+			let f = RpcFailure::BadRequest(&msg);
+			if streaming {
+				packet::response_stream_failed(rid, to, &f)
+			} else {
+				packet::response_failed(rid, to, &f)
+			}
+		}
+		HandlerError::Rpc(rpc_err) => {
+			let msg;
+			let f = match &rpc_err {
+				RpcError::Cancelled => RpcFailure::Cancelled,
+				RpcError::UnknownService => RpcFailure::UnknownService,
+				RpcError::UnknownMethod => RpcFailure::UnknownMethod,
+				RpcError::NotStreaming => RpcFailure::NotStreaming,
+				RpcError::BadRequest(s) => RpcFailure::BadRequest(s),
+				RpcError::Protocol(s) => RpcFailure::Protocol(s),
+				other => {
+					msg = other.to_string();
+					RpcFailure::Internal(&msg)
+				}
+			};
+			if streaming {
+				packet::response_stream_failed(rid, to, &f)
+			} else {
+				packet::response_failed(rid, to, &f)
+			}
+		}
+	}
+}
+
 async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMessage<C::Address>) {
 	let inner = rpc.inner;
 	let ConnectionMessage {
@@ -1501,22 +1940,19 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 				return;
 			}
 			if origin == me {
-				let data = match response.error {
-					Some(e) => Err(ResponseError(e.to_owned()).into()),
-					None => Ok(message.slice_ref(response.body)),
-				};
 				let mut inner = inner.write().expect("write");
 				let rid = RequestId(response.rid);
 				if sender_index == PEER && inner.acked(&packet_source, &rid) {
 					return;
 				}
-				inner.complete_response(from, rid, data);
+				inner.handle_response(from, rid, response.status, &message);
 				return;
 			}
 			if !C::forward(&me, &packet_source, &from, &origin, Transit::Response) {
 				warn!("refused to forward a response from {from:?} to {origin:?}");
 				return;
 			}
+			let lane = packet::response_lane(&from, &origin, response.rid, &response.status);
 			let inner = inner.write().expect("write");
 			let Some(forwarder) = inner.forwarder_for(&origin) else {
 				warn!("could not forward a response to {origin:?}");
@@ -1526,16 +1962,13 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 				sender: &from,
 				receiver: &origin,
 			};
-			if forwarder
-				.outbox
-				.route(message, addressing, Lane::Control)
-				.is_err()
-			{
+			if forwarder.outbox.route(message, addressing, lane).is_err() {
 				warn!("failed to forward");
 			};
 		}
 		Header::Request(request) => {
 			let rid = request.rid.map(RequestId);
+			let stream_credits = request.stream_credits;
 			if !inner
 				.read()
 				.expect("read")
@@ -1571,16 +2004,22 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 						&message.slice_ref(request.body),
 					);
 					if let Some(rid) = rid {
-						inner.respond_with_error(rid, sender, "could not forward message: refused");
+						inner.respond_failure(
+							rid,
+							sender,
+							stream_credits.is_some(),
+							RpcFailure::Internal("could not forward message: refused"),
+						);
 					};
 					return;
 				}
 				let Some(outbox) = inner.outbox_for(&receiver) else {
 					if let Some(rid) = rid {
-						inner.respond_with_error(
+						inner.respond_failure(
 							rid,
 							sender,
-							"could not forward message: no connection",
+							stream_credits.is_some(),
+							RpcFailure::Internal("could not forward message: no connection"),
 						);
 					};
 					warn!("could not forward a message to {receiver:?}");
@@ -1605,10 +2044,11 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 				if outbox.route(message, addressing, lane).is_err() {
 					warn!("failed to forward a message from {sender:?} to {receiver:?}");
 					if let Some(rid) = rid {
-						inner.respond_with_error(
+						inner.respond_failure(
 							rid,
 							sender,
-							"could not forward message: no connection",
+							stream_credits.is_some(),
+							RpcFailure::Internal("could not forward message: no connection"),
 						);
 					}
 				};
@@ -1659,151 +2099,184 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 				}
 				return;
 			}
-			// TODO: Handler enum?
-			let endpoint = inner
-				.read()
-				.expect("read")
-				.endpoints
-				.get(&(service, method))
-				.cloned();
+			let (endpoint, service_known) = {
+				let r = inner.read().expect("read");
+				(
+					r.endpoints.get(&(service, method)).cloned(),
+					r.services.contains_key(&service),
+				)
+			};
 			let call = Call {
 				rpc: Arc::downgrade(&inner),
 				from: sender.clone(),
 				body: message.slice_ref(request.body),
 				tx: tx.clone(),
 			};
-			match (endpoint, rid) {
+			match (endpoint, rid, stream_credits) {
 				(
 					Some(Endpoint::Request {
 						cancellable,
 						handler,
 					}),
 					Some(rid),
+					None,
 				) => {
-					let task = tokio::task::spawn({
-						let inner = inner.clone();
-						let rid = rid.clone();
-						let sender = sender.clone();
-						async move {
-							let (response, parked) = match handler(sender.clone(), call).await {
-								Ok(encoded) => (
-									packet::response(&rid, &sender, None, &encoded.body),
-									encoded.parked,
-								),
-								Err(e) => (
-									packet::response(&rid, &sender, Some(&e.into().0), &[]),
+					let handler_task = tokio::task::spawn(handler(sender.clone(), call));
+					if cancellable {
+						let abort = handler_task.abort_handle();
+						inner.write().expect("write").running_requests.insert(
+							(sender.clone(), rid.clone()),
+							RunningRequest {
+								abort,
+								credits: None,
+							},
+						);
+					}
+					tokio::task::spawn(async move {
+						let result = handler_task.await;
+						let (response, parked) = match result {
+							Ok(Ok(encoded)) => (
+								Some(packet::response_ok(&rid, &sender, &encoded.body)),
+								encoded.parked,
+							),
+							Ok(Err(e)) => (
+								Some(handler_error_packet(&rid, &sender, false, e)),
+								vec![],
+							),
+							Err(join_err) if join_err.is_cancelled() => (None, vec![]),
+							Err(join_err) => {
+								warn!("request handler panicked: {join_err}");
+								(
+									Some(packet::response_failed(
+										&rid,
+										&sender,
+										&RpcFailure::Internal("handler panicked"),
+									)),
 									vec![],
-								),
-							};
-							{
-								let mut inner = inner.write().expect("write");
-								inner.running_requests.remove(&(sender.clone(), rid));
-								inner.handle_register_resources(RegisterResources {
-									holder: sender,
-									items: parked,
-								});
+								)
 							}
-							if tx.send(response.into()).is_err() {
-								warn!("failed to send response");
-							};
+						};
+						{
+							let mut inner = inner.write().expect("write");
+							inner.running_requests.remove(&(sender.clone(), rid));
+							inner.handle_register_resources(RegisterResources {
+								holder: sender,
+								items: parked,
+							});
+						}
+						if let Some(response) = response
+							&& tx.send(response.into()).is_err()
+						{
+							warn!("failed to send response");
 						}
 					});
-					if cancellable {
-						let handle = task.abort_handle();
-						inner
-							.write()
-							.expect("write")
-							.running_requests
-							.insert((sender, rid), handle);
-					}
-					// TODO: timeout/cancel
 				}
-				/*else if let Some(polling_handler) = polling_handler {
-					let ptx = polling_handler.clone();
-					let (rtx, rrx) = oneshot::channel();
-					let message = input.message.clone();
-					if let Err(SendError(poll)) = ptx.send(OpaquePollingRequest {
-						from: sender.clone(),
-						id: response.rid.clone(),
-						request: Some(message),
-						respond: Some(rtx),
-					}) {
-						poll.respond_err::<C::Error>(From::from(
-							ListenerForYourRequestHasBeenDeadError,
-						));
-						return;
+				(Some(Endpoint::Request { .. }), Some(rid), Some(_)) => {
+					inner
+						.write()
+						.expect("write")
+						.respond_failure(rid, sender, true, RpcFailure::NotStreaming);
+				}
+				(Some(Endpoint::Stream { .. }), Some(rid), Some(0)) => {
+					inner.write().expect("write").respond_failure(
+						rid,
+						sender,
+						true,
+						RpcFailure::Protocol("initial stream_credits must be > 0"),
+					);
+				}
+				(Some(Endpoint::Stream { handler }), Some(rid), Some(initial_credits)) => {
+					let credits = Arc::new(StreamCredits::new(initial_credits));
+					let raw_sink = RawSink {
+						inner: Arc::new(RawSinkImpl {
+							rpc: Arc::downgrade(&inner),
+							me: me.clone(),
+							peer: sender.clone(),
+							rid: rid.clone(),
+							tx: tx.clone(),
+							credits: credits.clone(),
+						}),
+						_marker: std::marker::PhantomData,
 					};
-
-					let response = response.clone();
-					let sender = sender.clone();
-
+					let handler_task = tokio::task::spawn(handler(sender.clone(), call, raw_sink));
+					let abort = handler_task.abort_handle();
+					inner.write().expect("write").running_requests.insert(
+						(sender.clone(), rid.clone()),
+						RunningRequest {
+							abort,
+							credits: Some(credits.clone()),
+						},
+					);
 					tokio::task::spawn(async move {
-						let response = match rrx.await {
-							Ok(v) => v,
-							Err(_) => {
-								if tx
-									.send(
-										C::encode_error_response(
-											response.rid,
-											sender.clone(),
-											"no response for polling request".to_string(),
-										)
-										.into(),
-									)
-									.is_err()
-								{
-									warn!("failed to send response");
-								};
-								return;
+						let result = handler_task.await;
+						credits.close();
+						{
+							let mut inner = inner.write().expect("write");
+							inner.running_requests.remove(&(sender.clone(), rid.clone()));
+						}
+						let lane = packet::stream_lane(&me, &sender, &rid);
+						let terminal = match result {
+							Ok(Ok(())) => Some(packet::response_stream_end(&rid, &sender)),
+							Ok(Err(e)) => Some(handler_error_packet(&rid, &sender, true, e)),
+							Err(join_err) if join_err.is_cancelled() => None,
+							Err(join_err) => {
+								warn!("stream handler panicked: {join_err}");
+								Some(packet::response_stream_failed(
+									&rid,
+									&sender,
+									&RpcFailure::Internal("handler panicked"),
+								))
 							}
 						};
-						if tx.send(response.into()).is_err() {
-							warn!("failed to send response");
-						};
+						if let Some(out) = terminal
+							&& tx.send(RootEvent::OutgoingOnLane { out, lane }).is_err()
+						{
+							warn!("failed to send stream terminal frame");
+						}
 					});
-				// TODO: timeout/cancel
-				} */
-				(Some(Endpoint::Notification { blocking, handler }), None) => {
+				}
+				(Some(Endpoint::Stream { .. }), Some(rid), None) => {
+					inner.write().expect("write").respond_failure(
+						rid,
+						sender,
+						false,
+						RpcFailure::Protocol("streaming method requires stream_credits"),
+					);
+				}
+				(Some(Endpoint::Notification { blocking, handler }), None, _) => {
 					let task = tokio::task::spawn(handler(sender, call));
 					if blocking {
 						if let Err(e) = task.await {
 							warn!("blocking notification handler failed: {e:?}");
 						};
 					}
-					// TODO: timeout/cancel
 				}
-				/*else if let Some(polling_handler) = polling_notification_handler {
-					let ptx = polling_handler.clone();
-					if ptx
-						.send(OpaquePollingNotification {
-							from: sender.clone(),
-							request: input.message.clone(),
-						})
-						.is_err()
-					{
-						warn!("polling notification listener dead");
-						return;
-					};
-				}*/
-				(None, Some(rid)) => {
+				(None, Some(rid), stream_credits) => {
 					warn!("no handler found for {service:#010x}/{method} request");
-					inner.write().expect("write").respond_with_error(
+					let failure = if service_known {
+						RpcFailure::UnknownMethod
+					} else {
+						RpcFailure::UnknownService
+					};
+					inner.write().expect("write").respond_failure(
 						rid,
 						sender,
-						&format!("no handler defined for {service:#010x}/{method}"),
+						stream_credits.is_some(),
+						failure,
 					);
 				}
-				(None, None) => {
+				(None, None, _) => {
 					warn!("no handler found for {service:#010x}/{method} notification")
 				}
-				(Some(Endpoint::Request { .. }), None) => {
+				(Some(Endpoint::Request { .. } | Endpoint::Stream { .. }), None, _) => {
 					warn!("{service:#010x}/{method} is a request, but was sent as a notification")
 				}
-				(Some(Endpoint::Notification { .. }), Some(rid)) => {
-					inner.write().expect("write").respond_with_error(
+				(Some(Endpoint::Notification { .. }), Some(rid), stream_credits) => {
+					inner.write().expect("write").respond_failure(
 						rid,
 						sender,
-						&format!("{service:#010x}/{method} is a notification"),
+						stream_credits.is_some(),
+						RpcFailure::Protocol("method is a notification"),
 					);
 				}
 			}
@@ -1832,6 +2305,7 @@ impl<C: Config> WeakRpc<C> {
 pub struct Remote<C: Config> {
 	rpc: Rpc<C>,
 	address: C::Address,
+	stream_window: u32,
 }
 impl<C: Config> Remote<C> {
 	pub async fn wait_for_connection(&self) -> Result<(), WaitError> {
@@ -1846,15 +2320,23 @@ impl<C: Config> Remote<C> {
 		&self.address
 	}
 
+	/// Set the credit window size used for streaming responses opened through this `Remote`.
+	pub fn with_stream_window(mut self, window: u32) -> Self {
+		self.stream_window = window.max(1);
+		self
+	}
+
 	#[doc(hidden)]
-	pub async fn __request<T>(
+	pub async fn __request<T, E: From<RpcError>>(
 		&self,
 		service: u32,
 		method: u64,
 		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
 		deserialize: impl FnOnce(&mut pds::Input<'_>) -> pds::Result<T>,
-	) -> Result<T, C::Error> {
-		let encoded = encode::<C::Error>(encode_address(&self.address), serialize)?;
+		decode_err: impl FnOnce(u32, String, String, Bytes) -> E,
+	) -> Result<T, E> {
+		let encoded = encode_with_rpc(&self.rpc, encode_address(&self.address), serialize)
+			.map_err(E::from)?;
 		let (ch, mut guard, tx) = {
 			let mut inner = self.rpc.inner.write().expect("write");
 			let tx = inner.tx.clone();
@@ -1864,15 +2346,97 @@ impl<C: Config> Remote<C> {
 		let res = ch.await;
 		guard.defuse();
 		match res {
-			Ok(Ok(body)) => {
+			Ok(UnaryOutcome::Ok(body)) => {
 				let make = resource::drop_notifier::<C>(self.address.clone(), tx.clone());
 				let pipes = pipe_host(Arc::downgrade(&self.rpc.inner), self.address.clone(), tx);
 				resource::with_decode(make, pipes, || decode_body(&body, deserialize))
-					.map_err(Into::into)
+					.map_err(|e| RpcError::Decode(e).into())
 			}
-			Ok(Err(e)) => Err(e),
-			Err(_) => Err(From::from(ListenerForYourRequestHasBeenDeadError)),
+			Ok(UnaryOutcome::Thrown {
+				id,
+				name,
+				message,
+				body,
+			}) => Err(decode_err(id, name, message, body)),
+			Ok(UnaryOutcome::Failed(e)) => Err(e.into()),
+			Err(_) => Err(RpcError::Disconnected.into()),
 		}
+	}
+
+	#[doc(hidden)]
+	pub fn __request_stream<T, E>(
+		&self,
+		service: u32,
+		method: u64,
+		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+		deserialize: impl Fn(&mut pds::Input<'_>) -> pds::Result<T> + Send + Sync + 'static,
+		decode_err: impl FnOnce(u32, String, String, Bytes) -> E + Send + 'static,
+	) -> OutputStream<T, E>
+	where
+		E: From<RpcError>,
+	{
+		let encoded = match encode_with_rpc(&self.rpc, encode_address(&self.address), serialize) {
+			Ok(encoded) => encoded,
+			Err(e) => return OutputStream::failed(e.into()),
+		};
+		let window = self.stream_window.max(1);
+		let (rid, rx, tx, pumps) = self.rpc.inner.write().expect("write").request_stream(
+			self.address.clone(),
+			service,
+			method,
+			window,
+			encoded,
+		);
+		let owner = self.address.clone();
+		let tx_for_drop = tx.clone();
+		let make_drop = Arc::new(move |id: ResourceId| {
+			let owner = owner.clone();
+			let tx = tx_for_drop.clone();
+			Box::new(move || {
+				if tx
+					.send(internal::resource_dropped(&owner, id).into())
+					.is_err()
+				{
+					warn!("resource {id:?} dropped after the rpc stopped");
+				}
+			}) as Cleanup
+		});
+		let pipes = pipe_host(
+			Arc::downgrade(&self.rpc.inner),
+			self.address.clone(),
+			tx.clone(),
+		);
+		let grant_to = self.address.clone();
+		let grant_rid = rid.clone();
+		let grant_tx = tx.clone();
+		let grant = Box::new(move |credits: u64| {
+			let _ = grant_tx.send(RootEvent::GrantStreamCredit {
+				to: grant_to.clone(),
+				rid: grant_rid.clone(),
+				credits,
+			});
+		});
+		let cancel_to = self.address.clone();
+		let cancel_tx = tx;
+		let guard = StreamCancelGuard::new(
+			Box::new(move || {
+				let _ = cancel_tx.send(RootEvent::CancelRequest {
+					to: cancel_to,
+					rid,
+				});
+			}),
+			pumps,
+		);
+		OutputStream::active(
+			rx,
+			Box::new(deserialize),
+			Box::new(decode_err),
+			make_drop,
+			pipes,
+			window,
+			grant,
+			guard,
+		)
 	}
 
 	#[doc(hidden)]
@@ -1881,8 +2445,8 @@ impl<C: Config> Remote<C> {
 		service: u32,
 		method: u64,
 		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
-	) -> Result<(), C::Error> {
-		let encoded = encode::<C::Error>(encode_address(&self.address), serialize)?;
+	) -> Result<(), RpcError> {
+		let encoded = encode_with_rpc(&self.rpc, encode_address(&self.address), serialize)?;
 		let mut inner = self.rpc.inner.write().expect("write");
 		inner.notify(self.address.clone(), service, method, encoded);
 		Ok(())
@@ -1974,6 +2538,7 @@ impl<C: Config> Clone for Remote<C> {
 		Self {
 			rpc: self.rpc.clone(),
 			address: self.address.clone(),
+			stream_window: self.stream_window,
 		}
 	}
 }
@@ -2033,6 +2598,12 @@ impl<C: Config> Rpc<C> {
 					RootEvent::OutgoingMessage(out) => {
 						inner.write().expect("write").deliver(out.to, out.message);
 					}
+					RootEvent::OutgoingOnLane { out, lane } => {
+						inner
+							.write()
+							.expect("write")
+							.deliver_on_lane(out.to, out.message, lane);
+					}
 					RootEvent::Send {
 						out,
 						rid,
@@ -2042,6 +2613,7 @@ impl<C: Config> Rpc<C> {
 							out.to,
 							Held {
 								message: out.message,
+								lane: Lane::Control,
 								rid,
 								resources,
 							},
@@ -2049,6 +2621,12 @@ impl<C: Config> Rpc<C> {
 					}
 					RootEvent::CancelRequest { to, rid } => {
 						inner.write().expect("write").cancel_request(to, rid);
+					}
+					RootEvent::GrantStreamCredit { to, rid, credits } => {
+						inner
+							.write()
+							.expect("write")
+							.grant_stream_credit(to, rid, credits);
 					}
 					RootEvent::Forget(to) => {
 						inner.write().expect("write").forget(&to);
@@ -2184,7 +2762,7 @@ impl<C: Config> Rpc<C> {
 		handler: F,
 	) where
 		F: Fn(C::Address, Call<C>) -> Fut + Send + Sync + 'static,
-		Fut: Future<Output = Result<Encoded, C::Error>> + Send + 'static,
+		Fut: Future<Output = Result<Encoded, HandlerError>> + Send + 'static,
 	{
 		let handler: RequestFn<C> = Arc::new(move |from, call| Box::pin(handler(from, call)));
 		self.inner.write().expect("write").register_endpoint(
@@ -2195,6 +2773,20 @@ impl<C: Config> Rpc<C> {
 				handler,
 			},
 		);
+	}
+
+	#[doc(hidden)]
+	pub fn __register_stream<F, Fut>(&self, service: u32, method: u64, handler: F)
+	where
+		F: Fn(C::Address, Call<C>, RawSink<C>) -> Fut + Send + Sync + 'static,
+		Fut: Future<Output = Result<(), HandlerError>> + Send + 'static,
+	{
+		let handler: StreamFn<C> =
+			Arc::new(move |from, call, sink| Box::pin(handler(from, call, sink)));
+		self.inner
+			.write()
+			.expect("write")
+			.register_endpoint(service, method, Endpoint::Stream { handler });
 	}
 
 	#[doc(hidden)]
@@ -2398,6 +2990,7 @@ impl<C: Config> Rpc<C> {
 		Remote {
 			rpc: self.clone(),
 			address,
+			stream_window: DEFAULT_STREAM_WINDOW,
 		}
 	}
 }
@@ -2426,7 +3019,7 @@ mod tests {
 
 	use super::{Encoded, JoinGuard, JoinWait, Joined, MAX_REQUEST_ID};
 	use crate::generated::PipeHandle;
-	use crate::generated::view::Header;
+	use crate::generated::view::{Header, ResponseStatus, RpcFailure};
 	use crate::internal::{self, Incoming};
 	use crate::link::PEER;
 	use crate::outbox::Lane;
@@ -2454,7 +3047,7 @@ mod tests {
 		}
 	}
 	impl pinger::Server<TestConfig> for Counting {
-		async fn ping(&self, _from: u32, value: u64) -> Result<u64, crate::testing::TestError> {
+		async fn ping(&self, _from: u32, value: u64) -> Result<u64, pinger::Error> {
 			self.pings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 			Ok(value + 1)
 		}
@@ -2769,7 +3362,7 @@ mod tests {
 		let refused = timeout(WAIT, client(&a, SEALED).ping(1))
 			.await
 			.expect("refusal reported");
-		assert!(refused.expect_err("refused").0.contains("refused"));
+		assert!(refused.expect_err("refused").to_string().contains("refused"));
 		let through = timeout(WAIT, client(&a, 3).ping(1))
 			.await
 			.expect("answered");
@@ -3021,7 +3614,7 @@ mod tests {
 			inner.apply(events);
 		}
 		assert!(has(&r, 99));
-		n_tx.send(packet::response(&rid, &1u32, Some("no route"), &[]).message)
+		n_tx.send(packet::response_failed(&rid, &1u32, &RpcFailure::Internal("no route")).message)
 			.await
 			.expect("open");
 		let result = timeout(WAIT, pending)
@@ -3046,12 +3639,12 @@ mod tests {
 			async move { c.ping(1).await }
 		});
 		let rid = forwarded_rid(&mut n_rx, 99).await;
-		n_tx.send(packet::response(&rid, &1u32, None, &varint(41)).message)
+		n_tx.send(packet::response_ok(&rid, &1u32, &varint(41)).message)
 			.await
 			.expect("open");
 		sleep(SETTLE).await;
 		assert!(!pending.is_finished());
-		let relayed = packet::response(&rid, &1u32, None, &varint(2)).message;
+		let relayed = packet::response_ok(&rid, &1u32, &varint(2)).message;
 		n_tx.send(wire(relayed, index_of(99), PEER))
 			.await
 			.expect("open");
@@ -3091,7 +3684,7 @@ mod tests {
 
 	struct Stuck;
 	impl pinger::Server<TestConfig> for Stuck {
-		async fn ping(&self, _from: u32, value: u64) -> Result<u64, crate::testing::TestError> {
+		async fn ping(&self, _from: u32, value: u64) -> Result<u64, pinger::Error> {
 			Ok(value)
 		}
 		async fn seen(&self, _from: u32, _value: u64) {
@@ -3113,6 +3706,7 @@ mod tests {
 						&2u32,
 						pinger::SERVICE_ID,
 						pinger::method::SEEN,
+						None,
 						None,
 						&varint(i),
 					)
@@ -3137,6 +3731,7 @@ mod tests {
 		Encoded {
 			body: vec![],
 			parked: vec![],
+			pumps: vec![],
 		}
 	}
 
@@ -3172,7 +3767,7 @@ mod tests {
 			.expect("connected")
 			.outbox
 			.clone();
-		let filler = packet::request(&2u32, 0xdead_beef, 0, None, &[0; 1024]).message;
+		let filler = packet::request(&2u32, 0xdead_beef, 0, None, None, &[0; 1024]).message;
 		for _ in 0..200 {
 			outbox.push(filler.clone(), Lane::Bulk(0)).expect("open");
 		}
@@ -3249,7 +3844,10 @@ mod tests {
 			.await
 			.expect("answered");
 		let error = result.expect_err("nobody serves ping");
-		assert!(error.0.contains("no handler defined for"), "{error}");
+		assert!(
+			matches!(error, pinger::Error::Rpc(crate::RpcError::UnknownService)),
+			"{error}"
+		);
 	}
 
 	#[tokio::test]
@@ -3361,6 +3959,7 @@ mod tests {
 			pinger::SERVICE_ID,
 			pinger::method::SEEN,
 			None,
+			None,
 			&varint(value),
 		)
 		.message
@@ -3388,7 +3987,7 @@ mod tests {
 		assert!(
 			refused
 				.expect_err("refused")
-				.0
+				.to_string()
 				.contains("could not forward")
 		);
 		client(&a, 3).seen(1).expect("sent");
@@ -3557,7 +4156,8 @@ mod tests {
 
 	#[test]
 	fn envelope_round_trips() {
-		let message = packet::request(&2u32, 0xdeadbeef, 300, Some(&RequestId(7)), b"body").message;
+		let message =
+			packet::request(&2u32, 0xdeadbeef, 300, Some(&RequestId(7)), None, b"body").message;
 		let message = wire(message, 513, 7);
 		let header = packet::decode(&message).expect("request envelope");
 		assert_eq!(packet::indexes(&header), (513, 7));
@@ -3565,14 +4165,15 @@ mod tests {
 			panic!("request envelope");
 		};
 		assert_eq!(
-			(view.service, view.method, view.rid),
-			(0xdeadbeef, 300, Some(7))
+			(view.service, view.method, view.rid, view.stream_credits),
+			(0xdeadbeef, 300, Some(7), None)
 		);
 		assert_eq!(view.body, b"body");
 		let owned = crate::decode_body(&message, crate::generated::header::deserialize).unwrap();
 		assert!(matches!(owned, crate::generated::Header::Request(r) if r.body == b"body"));
 
-		let message = packet::response(&RequestId(7), &1u32, Some("boom"), &[]).message;
+		let message =
+			packet::response_failed(&RequestId(7), &1u32, &RpcFailure::Internal("boom")).message;
 		let message = wire(message, 3, 65535);
 		let header = packet::decode(&message).expect("response envelope");
 		assert_eq!(packet::indexes(&header), (3, 65535));
@@ -3580,8 +4181,8 @@ mod tests {
 			panic!("response envelope");
 		};
 		assert_eq!(
-			(view.rid, view.error, view.body),
-			(7, Some("boom"), &[][..])
+			(view.rid, view.status),
+			(7, ResponseStatus::Failed(RpcFailure::Internal("boom")))
 		);
 	}
 }

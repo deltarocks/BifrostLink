@@ -14,6 +14,51 @@ def(Address) {
 	export;
 } => buffer(Count: varint);
 
+def(ThrownError) {
+	export;
+} => container {
+	field(id) => u32;
+	field(name) => pstring(Count: varint);
+	field(message) => pstring(Count: varint);
+	field(body) => restBuffer;
+};
+
+def(RpcFailure) {
+	export;
+} => union(Tag: u8) {
+	variant(unknown_service, match: 0);
+
+	variant(unknown_method, match: 1);
+
+	variant(bad_request, match: 2) => pstring(Count: varint);
+
+	variant(cancelled, match: 3);
+
+	variant(internal, match: 4) => pstring(Count: varint);
+
+	variant(not_streaming, match: 5);
+
+	variant(protocol, match: 6) => pstring(Count: varint);
+};
+
+def(ResponseStatus) {
+	export;
+} => union(Tag: u8) {
+	variant(ok, match: 0) => restBuffer;
+
+	variant(thrown, match: 1) => ThrownError;
+
+	variant(failed, match: 2) => RpcFailure;
+
+	variant(item, match: 3) => restBuffer;
+
+	variant(stream_end, match: 4);
+
+	variant(stream_thrown, match: 5) => ThrownError;
+
+	variant(stream_failed, match: 6) => RpcFailure;
+};
+
 def(Header) {
 	export;
 } => union(Tag: u8) {
@@ -23,6 +68,7 @@ def(Header) {
 		field(service) => u32;
 		field(method) => varint;
 		field(rid) => option => varint;
+		field(stream_credits) => option => varint;
 		field(body) => restBuffer;
 	};
 
@@ -30,8 +76,7 @@ def(Header) {
 		field(rid) => varint;
 		field(from) => addressIndex;
 		field(to) => addressIndex;
-		field(error) => option => pstring(Count: varint);
-		field(body) => restBuffer;
+		field(status) => ResponseStatus;
 	};
 };
 
@@ -169,6 +214,11 @@ namespace(bifrostlink) {
 
 		notification(pipe_release, id: 14) {
 			field(id) => varint;
+		};
+
+		notification(stream_credit, id: 15) {
+			field(rid) => varint;
+			field(credits) => varint;
 		};
 	};
 };

@@ -21,6 +21,12 @@ pub use resource::{Resource, ResourceId};
 mod pipe;
 pub use pipe::{Pipe, PipeAccept, PipeCarrier, PipeOffer, PipeProvider, PipeStream};
 
+mod iterator;
+pub use iterator::{InputStream, StreamSender};
+
+mod stream;
+pub use stream::{DEFAULT_STREAM_WINDOW, OutputStream, ResponseSink};
+
 // pub(crate) mod polling;
 // pub use polling::request::PollingRequest;
 
@@ -28,6 +34,7 @@ mod rpc;
 pub use rpc::{AlreadyConnected, Remote, Rpc, WaitError, WeakRpc};
 
 pub mod error;
+pub use error::{RpcError, StreamClosed, StreamError, TrySendError};
 
 pub mod pds {
 	pub use pds_bytes_runtime::*;
@@ -55,8 +62,6 @@ mod testing;
 
 // pub use polling::notification::PollingNotification;
 
-use self::error::ErrorT;
-
 pub trait AddressT: Clone + Hash + Eq + fmt::Debug + Send + Sync + 'static {
 	fn encode(&self, output: &mut pds::Output) -> pds::Result<()>;
 	fn decode(input: &mut pds::Input<'_>) -> pds::Result<Self>;
@@ -72,7 +77,6 @@ pub enum Transit {
 
 pub trait Config: 'static {
 	type Address: AddressT;
-	type Error: ErrorT;
 
 	fn import_route(
 		_me: &Self::Address,

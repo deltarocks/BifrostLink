@@ -12,11 +12,10 @@ import { PEER } from './link.ts';
 import { log, setLogger } from './log.ts';
 import { CONTROL_HIGH } from './outbox.ts';
 import * as packet from './packet.ts';
+import { RpcError } from './error.ts';
 import {
 	AlreadyConnectedError,
 	ForgottenError,
-	ListenerDeadError,
-	ResponseError,
 	type Rpc,
 	type RpcOptions,
 } from './rpc.ts';
@@ -185,7 +184,7 @@ Deno.test('refused transit is reported to the sender', async () => {
 
 	const refused = await assertRejects(
 		() => within(pinger(a, SEALED).ping({ value: 1n })),
-		ResponseError,
+		RpcError,
 	);
 	assertStringIncludes(refused.message, 'refused');
 	assertEquals(await within(pinger(a, 3).ping({ value: 1n })), 2n);
@@ -339,7 +338,7 @@ Deno.test('a route refused for export is not offered', async () => {
 
 	const refused = await assertRejects(
 		() => within(pinger(a, 3).ping({ value: 1n })),
-		ResponseError,
+		RpcError,
 	);
 	assertStringIncludes(refused.message, 'could not forward');
 	pinger(a, 3).seen({ value: 1n });
@@ -546,9 +545,9 @@ Deno.test('missing handler answers with an error', async () => {
 	link(a, b);
 	const e = await assertRejects(
 		() => within(pinger(a, 2).ping({ value: 1n })),
-		ResponseError,
+		RpcError,
 	);
-	assertStringIncludes(e.message, 'no handler defined for 0x');
+	assertEquals(e.code, 'unknown_service');
 	closeAll(a, b);
 });
 
@@ -564,9 +563,10 @@ Deno.test('handler errors reach the caller', async () => {
 	link(a, b);
 	const e = await assertRejects(
 		() => within(pinger(a, 2).ping({ value: 1n })),
-		ResponseError,
+		RpcError,
 	);
-	assertEquals(e.message, 'nope');
+	assertEquals(e.code, 'internal');
+	assertStringIncludes(e.message, 'nope');
 	closeAll(a, b);
 });
 
@@ -598,7 +598,8 @@ Deno.test('unreachable peer fails pending requests', async () => {
 	const pending = pinger(a, 2).ping({ value: 1n });
 	await sleep(50);
 	unlink(a, b);
-	await assertRejects(() => within(pending), ListenerDeadError);
+	const e = await assertRejects(() => within(pending), RpcError);
+	assertEquals(e.code, 'disconnected');
 	closeAll(a, b);
 });
 
@@ -880,7 +881,8 @@ Deno.test('a peer that stops reading is dropped', async () => {
 			(output) => output.write(new Uint8Array(64 << 10)),
 		);
 	}
-	await assertRejects(() => within(pending), ListenerDeadError);
+	const e = await assertRejects(() => within(pending), RpcError);
+	assertEquals(e.code, 'disconnected');
 	a.close();
 });
 

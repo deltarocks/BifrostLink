@@ -1,7 +1,13 @@
+use std::hash::Hash;
+
 use bytes::{Bytes, BytesMut};
 
-use crate::generated::view::{Header, HeaderRequest, HeaderResponse, header};
+use crate::error::RpcError;
+use crate::generated::view::{
+	Header, HeaderRequest, HeaderResponse, ResponseStatus, RpcFailure, ThrownError, header,
+};
 use crate::link::PEER;
+use crate::outbox::{Lane, flow_of};
 use crate::{AddressT, decode_body, pds};
 
 #[derive(Debug)]
@@ -9,72 +15,6 @@ pub struct OutgoingMessage<Address> {
 	pub(crate) to: Address,
 	pub(crate) message: Bytes,
 }
-
-// impl<Address> OutgoingMessage<Address>
-// where
-// 	Address: AddressT,
-// {
-// 	fn new<T: Serialize>(wrapper: PacketWrapper<Address, T>) -> Self {
-// 		let to = match &wrapper {
-// 			PacketWrapper::Response { request_origin, .. } => request_origin,
-// 			PacketWrapper::Request { receiver, .. } => receiver,
-// 		};
-// 		let bytes = BytesMut::new();
-// 		let mut writer = bytes.writer();
-// 		serde_json::to_writer(&mut writer, &wrapper).expect("serialization should not fail");
-// 		let bytes = writer.into_inner();
-// 		Self {
-// 			to: to.clone(),
-// 			message: bytes.freeze(),
-// 		}
-// 	}
-// 	pub(crate) fn new_notification<T: OutgoingNotification>(
-// 		sender: Address,
-// 		receiver: Address,
-// 		data: &T,
-// 	) -> Self {
-// 		Self::new(PacketWrapper::Request {
-// 			sender,
-// 			receiver,
-// 			request: T::name().to_owned(),
-// 			response: None,
-// 			data,
-// 		})
-// 	}
-// 	pub fn new_request<T: OutgoingRequest>(
-// 		sender: Address,
-// 		receiver: Address,
-// 		id: String,
-// 		data: &T,
-// 	) -> Self
-// 	where
-// 		T::Response: DeserializeOwned,
-// 	{
-// 		Self::new(PacketWrapper::Request {
-// 			sender,
-// 			receiver,
-// 			request: T::name().to_owned(),
-// 			response: Some(ResponseTo { rid: id.to_owned() }),
-// 			data,
-// 		})
-// 	}
-// 	pub fn new_error_response<E: Display>(rid: &str, receiver: Address, error: E) -> Self {
-// 		Self::new(PacketWrapper::Response {
-// 			rid: rid.to_owned(),
-// 			request_origin: receiver,
-// 			error: Some(error.to_string()),
-// 			data: (),
-// 		})
-// 	}
-// 	pub fn new_response<T: Serialize>(rid: &str, receiver: Address, data: &T) -> Self {
-// 		Self::new(PacketWrapper::Response {
-// 			rid: rid.to_owned(),
-// 			request_origin: receiver,
-// 			error: None,
-// 			data,
-// 		})
-// 	}
-// }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RequestId(pub u64);
@@ -92,6 +32,7 @@ pub(crate) fn request<A: AddressT>(
 	service: u32,
 	method: u64,
 	rid: Option<&RequestId>,
+	stream_credits: Option<u64>,
 	body: &[u8],
 ) -> OutgoingMessage<A> {
 	OutgoingMessage {
@@ -102,6 +43,7 @@ pub(crate) fn request<A: AddressT>(
 			service,
 			method,
 			rid: rid.map(|r| r.0),
+			stream_credits,
 			body,
 		})),
 	}
@@ -110,8 +52,7 @@ pub(crate) fn request<A: AddressT>(
 pub(crate) fn response<A: AddressT>(
 	rid: &RequestId,
 	to: &A,
-	error: Option<&str>,
-	body: &[u8],
+	status: &ResponseStatus<'_>,
 ) -> OutgoingMessage<A> {
 	OutgoingMessage {
 		to: to.clone(),
@@ -119,10 +60,118 @@ pub(crate) fn response<A: AddressT>(
 			rid: rid.0,
 			from: &UNSTAMPED,
 			to: &UNSTAMPED,
-			error,
-			body,
+			status: status.clone(),
 		})),
 	}
+}
+
+pub(crate) fn response_ok<A: AddressT>(
+	rid: &RequestId,
+	to: &A,
+	body: &[u8],
+) -> OutgoingMessage<A> {
+	response(rid, to, &ResponseStatus::Ok(body))
+}
+
+pub(crate) fn response_thrown<A: AddressT>(
+	rid: &RequestId,
+	to: &A,
+	id: u32,
+	name: &str,
+	message: &str,
+	body: &[u8],
+) -> OutgoingMessage<A> {
+	response(
+		rid,
+		to,
+		&ResponseStatus::Thrown(ThrownError {
+			id,
+			name,
+			message,
+			body,
+		}),
+	)
+}
+
+pub(crate) fn response_failed<A: AddressT>(
+	rid: &RequestId,
+	to: &A,
+	failure: &RpcFailure<'_>,
+) -> OutgoingMessage<A> {
+	response(rid, to, &ResponseStatus::Failed(failure.clone()))
+}
+
+pub(crate) fn response_item<A: AddressT>(
+	rid: &RequestId,
+	to: &A,
+	body: &[u8],
+) -> OutgoingMessage<A> {
+	response(rid, to, &ResponseStatus::Item(body))
+}
+
+pub(crate) fn response_stream_end<A: AddressT>(rid: &RequestId, to: &A) -> OutgoingMessage<A> {
+	response(rid, to, &ResponseStatus::StreamEnd)
+}
+
+pub(crate) fn response_stream_thrown<A: AddressT>(
+	rid: &RequestId,
+	to: &A,
+	id: u32,
+	name: &str,
+	message: &str,
+	body: &[u8],
+) -> OutgoingMessage<A> {
+	response(
+		rid,
+		to,
+		&ResponseStatus::StreamThrown(ThrownError {
+			id,
+			name,
+			message,
+			body,
+		}),
+	)
+}
+
+pub(crate) fn response_stream_failed<A: AddressT>(
+	rid: &RequestId,
+	to: &A,
+	failure: &RpcFailure<'_>,
+) -> OutgoingMessage<A> {
+	response(rid, to, &ResponseStatus::StreamFailed(failure.clone()))
+}
+
+pub(crate) fn failure_to_rpc_error(failure: &RpcFailure<'_>) -> RpcError {
+	match failure {
+		RpcFailure::UnknownService => RpcError::UnknownService,
+		RpcFailure::UnknownMethod => RpcError::UnknownMethod,
+		RpcFailure::BadRequest(msg) => RpcError::BadRequest((*msg).to_owned()),
+		RpcFailure::Cancelled => RpcError::Cancelled,
+		RpcFailure::Internal(msg) => RpcError::Internal((*msg).to_owned()),
+		RpcFailure::NotStreaming => RpcError::NotStreaming,
+		RpcFailure::Protocol(msg) => RpcError::Protocol((*msg).to_owned()),
+	}
+}
+
+pub(crate) fn response_lane(
+	from: &impl Hash,
+	to: &impl Hash,
+	rid: u64,
+	status: &ResponseStatus<'_>,
+) -> Lane {
+	match status {
+		ResponseStatus::Ok(_) | ResponseStatus::Thrown(_) | ResponseStatus::Failed(_) => {
+			Lane::Control
+		}
+		ResponseStatus::Item(_)
+		| ResponseStatus::StreamEnd
+		| ResponseStatus::StreamThrown(_)
+		| ResponseStatus::StreamFailed(_) => Lane::Bulk(flow_of((from, to, rid))),
+	}
+}
+
+pub(crate) fn stream_lane(from: &impl Hash, to: &impl Hash, rid: &RequestId) -> Lane {
+	Lane::Bulk(flow_of((from, to, rid.0)))
 }
 
 pub(crate) fn decode(message: &[u8]) -> pds::Result<Header<'_>> {

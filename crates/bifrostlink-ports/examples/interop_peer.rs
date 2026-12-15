@@ -1,8 +1,9 @@
 use std::sync::{Arc, Mutex};
 
-use bifrostlink::error::{ErrorT, ListenerForYourRequestHasBeenDeadError, ResponseError};
 use bifrostlink::pds::protobuf::{read_varint, write_varint};
-use bifrostlink::{AddressT, Config, Pipe, PipeStream, Resource, Rpc, Rtt, WeakRpc};
+use bifrostlink::{
+	AddressT, Config, InputStream, Pipe, PipeStream, Resource, ResponseSink, Rpc, Rtt, WeakRpc,
+};
 use bifrostlink_ports::stdio::from_stdio;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -25,7 +26,9 @@ mod pds_native {
 #[path = "../../bifrostlink/src/testing/generated/mod.rs"]
 mod generated;
 
-use generated::test::{Stdio, giver, pinger, piper, taker};
+use generated::test::{
+	Denied, FutureError, IoFailed, NotFound, Stdio, errors, giver, pinger, piper, streamer, taker,
+};
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
 struct Address(u32);
@@ -42,43 +45,16 @@ impl AddressT for Address {
 	}
 }
 
-#[derive(Debug)]
-struct Error(String);
-impl std::fmt::Display for Error {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str(&self.0)
-	}
-}
-impl From<ResponseError> for Error {
-	fn from(e: ResponseError) -> Self {
-		Error(e.0)
-	}
-}
-impl From<Error> for ResponseError {
-	fn from(e: Error) -> Self {
-		ResponseError(e.0)
-	}
-}
-impl From<pds::Error> for Error {
-	fn from(e: pds::Error) -> Self {
-		Error(e.to_string())
-	}
-}
-impl From<ListenerForYourRequestHasBeenDeadError> for Error {
-	fn from(_: ListenerForYourRequestHasBeenDeadError) -> Self {
-		Error("listener dead".into())
-	}
-}
-impl ErrorT for Error {}
-
 struct Link;
 impl Config for Link {
 	type Address = Address;
-	type Error = Error;
 }
 
-fn failure(e: std::io::Error) -> Error {
-	Error(e.to_string())
+fn failure(e: std::io::Error) -> piper::Error {
+	IoFailed {
+		message: e.to_string(),
+	}
+	.into()
 }
 
 fn pattern(len: usize) -> Vec<u8> {
@@ -108,7 +84,7 @@ impl Peer {
 }
 
 impl pinger::Server<Link> for Arc<Peer> {
-	async fn ping(&self, from: Address, value: u64) -> Result<u64, Error> {
+	async fn ping(&self, from: Address, value: u64) -> Result<u64, pinger::Error> {
 		if value >= 1000 {
 			return Ok(self.pinger(from).ping(value - 1000).await? + 1000);
 		}
@@ -129,10 +105,10 @@ impl giver::Server<Link> for Arc<Peer> {
 }
 
 impl taker::Server<Link> for Arc<Peer> {
-	async fn take(&self, _from: Address, res: Resource<u64>) -> Result<u64, Error> {
+	async fn take(&self, _from: Address, res: Resource<u64>) -> Result<u64, taker::Error> {
 		Ok(res.get_and_drop() + 1)
 	}
-	async fn ask(&self, from: Address) -> Result<Resource<u64>, Error> {
+	async fn ask(&self, from: Address) -> Result<Resource<u64>, taker::Error> {
 		let client = self.pinger(from);
 		Ok(Resource::new(99, move || {
 			tokio::spawn(async move {
@@ -143,19 +119,19 @@ impl taker::Server<Link> for Arc<Peer> {
 }
 
 impl piper::Server<Link> for Arc<Peer> {
-	async fn echo(&self, _from: Address, io: Pipe) -> Result<u64, Error> {
+	async fn echo(&self, _from: Address, io: Pipe) -> Result<u64, piper::Error> {
 		echo(io.connect().await.map_err(failure)?);
 		Ok(1)
 	}
-	async fn ignore(&self, _from: Address, io: Pipe) -> Result<u64, Error> {
+	async fn ignore(&self, _from: Address, io: Pipe) -> Result<u64, piper::Error> {
 		drop(io);
 		Ok(0)
 	}
-	async fn hold(&self, _from: Address, io: Pipe) -> Result<u64, Error> {
+	async fn hold(&self, _from: Address, io: Pipe) -> Result<u64, piper::Error> {
 		self.held.lock().expect("not poisoned").push(io);
 		Ok(0)
 	}
-	async fn spawn(&self, _from: Address, stdin: Stdio) -> Result<u64, Error> {
+	async fn spawn(&self, _from: Address, stdin: Stdio) -> Result<u64, piper::Error> {
 		match stdin {
 			Stdio::Null => Ok(0),
 			Stdio::Pipe(io) => {
@@ -164,7 +140,7 @@ impl piper::Server<Link> for Arc<Peer> {
 			}
 		}
 	}
-	async fn offer(&self, from: Address) -> Result<Pipe, Error> {
+	async fn offer(&self, from: Address) -> Result<Pipe, piper::Error> {
 		let (pipe, accept) = self
 			.rpc()
 			.remote(from)
@@ -178,19 +154,106 @@ impl piper::Server<Link> for Arc<Peer> {
 		});
 		Ok(pipe)
 	}
-	async fn drain(&self, _from: Address, io: Pipe) -> Result<u64, Error> {
+	async fn drain(&self, _from: Address, io: Pipe) -> Result<u64, piper::Error> {
 		let mut stream = io.connect().await.map_err(failure)?;
 		let mut got = Vec::new();
 		stream.read_to_end(&mut got).await.map_err(failure)?;
 		Ok(got.len() as u64)
 	}
-	async fn send(&self, _from: Address, io: Pipe, len: u64) -> Result<u64, Error> {
+	async fn send(&self, _from: Address, io: Pipe, len: u64) -> Result<u64, piper::Error> {
 		let mut stream = io.connect().await.map_err(failure)?;
 		tokio::spawn(async move {
 			let _ = stream.write_all(&pattern(len as usize)).await;
 			let _ = stream.shutdown().await;
 		});
 		Ok(len)
+	}
+}
+
+impl errors::Server<Link> for Arc<Peer> {
+	async fn ok_or_service_err(
+		&self,
+		_from: Address,
+		mode: u8,
+	) -> Result<u64, errors::ok_or_service_err::Error> {
+		match mode {
+			0 => Ok(42),
+			1 => Err(Denied {}.into()),
+			2 => Err(IoFailed {
+				message: "disk full".into(),
+			}
+			.into()),
+			_ => panic!("requested panic"),
+		}
+	}
+	async fn lookup(&self, _from: Address, key: u64) -> Result<u64, errors::lookup::Error> {
+		if key == 0 {
+			return Err(NotFound { key }.into());
+		}
+		Ok(key * 10)
+	}
+	async fn unknown_err(&self, _from: Address) -> Result<u64, errors::unknown_err::Error> {
+		Err(FutureError {
+			detail: "from the future".into(),
+		}
+		.into())
+	}
+}
+
+impl streamer::Server<Link> for Arc<Peer> {
+	async fn range(
+		&self,
+		_from: Address,
+		count: u64,
+		fail_at: Option<u64>,
+		sink: ResponseSink<u64>,
+	) -> Result<(), streamer::range::Error> {
+		for i in 0..count {
+			if fail_at == Some(i) {
+				return Err(NotFound { key: i }.into());
+			}
+			if sink.send(i).await.is_err() {
+				return Ok(());
+			}
+		}
+		Ok(())
+	}
+	async fn sum(
+		&self,
+		_from: Address,
+		mut values: InputStream<u64>,
+	) -> Result<u64, streamer::sum::Error> {
+		let mut total = 0u64;
+		while let Some(item) = values.next().await {
+			let v = item.map_err(|e| IoFailed {
+				message: e.to_string(),
+			})?;
+			total = total.wrapping_add(v);
+		}
+		Ok(total)
+	}
+	async fn echo_stream(
+		&self,
+		_from: Address,
+		mut values: InputStream<u64>,
+		sink: ResponseSink<u64>,
+	) -> Result<(), streamer::echo_stream::Error> {
+		while let Some(item) = values.next().await {
+			let v = item.map_err(|e| IoFailed {
+				message: e.to_string(),
+			})?;
+			if sink.send(v * 2).await.is_err() {
+				return Ok(());
+			}
+		}
+		Ok(())
+	}
+	async fn reject_early(
+		&self,
+		_from: Address,
+		_values: InputStream<u64>,
+	) -> Result<u64, streamer::reject_early::Error> {
+		Err(NotFound { key: 404 }.into())
 	}
 }
 
@@ -214,7 +277,9 @@ async fn main() {
 	pinger::Server::register_endpoints(served.clone(), &rpc);
 	giver::Server::register_endpoints(served.clone(), &rpc);
 	taker::Server::register_endpoints(served.clone(), &rpc);
-	piper::Server::register_endpoints(served, &rpc);
+	piper::Server::register_endpoints(served.clone(), &rpc);
+	errors::Server::register_endpoints(served.clone(), &rpc);
+	streamer::Server::register_endpoints(served, &rpc);
 	rpc.add_direct(peer, from_stdio(), Rtt(0))
 		.expect("first connection");
 	std::future::pending::<()>().await;

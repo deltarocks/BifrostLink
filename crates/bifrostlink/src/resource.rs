@@ -5,14 +5,17 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use futures::future::BoxFuture;
 use tokio::sync::mpsc::UnboundedSender as Sender;
 use tracing::warn;
 
 use crate::event::RootEvent;
-use crate::pipe::PipeHost;
+use crate::pipe::{Pipe, PipeHost};
 use crate::{Config, internal};
 
 pub(crate) type Cleanup = Box<dyn FnOnce() + Send + Sync>;
+pub(crate) type Pump = BoxFuture<'static, ()>;
+pub(crate) type PipePairFn = Box<dyn Fn(&str) -> (Pipe, Pipe)>;
 
 type MakeDrop = Box<dyn Fn(ResourceId) -> Cleanup>;
 
@@ -27,6 +30,8 @@ thread_local! {
 	// Set during encode, drained into resource registry afterwards
 	static SER_PARKED: RefCell<Option<Vec<(ResourceId, Cleanup)>>> = const { RefCell::new(None) };
 	static SER_DEST: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+	static SER_PUMPS: RefCell<Option<Vec<Pump>>> = const { RefCell::new(None) };
+	static SER_PIPE_PAIR: RefCell<Option<PipePairFn>> = const { RefCell::new(None) };
 	// Set during decode, Resource::deserialize pulls drop notifier from here
 	static DE_MAKE_DROP: RefCell<Option<MakeDrop>> = const { RefCell::new(None) };
 	static DE_PIPES: RefCell<Option<Arc<dyn PipeHost>>> = const { RefCell::new(None) };
@@ -38,6 +43,21 @@ pub(crate) fn next_id() -> ResourceId {
 
 pub(crate) fn destination<R>(f: impl FnOnce(Option<&Vec<u8>>) -> R) -> R {
 	SER_DEST.with(|d| f(d.borrow().as_ref()))
+}
+
+pub(crate) fn make_pipe_pair(hint: &str) -> Option<(Pipe, Pipe)> {
+	SER_PIPE_PAIR.with(|f| f.borrow().as_ref().map(|make| make(hint)))
+}
+
+pub(crate) fn push_pump(pump: Pump) -> bool {
+	SER_PUMPS.with(|p| {
+		let mut p = p.borrow_mut();
+		let Some(pumps) = p.as_mut() else {
+			return false;
+		};
+		pumps.push(pump);
+		true
+	})
 }
 
 pub(crate) fn pipe_host() -> Option<Arc<dyn PipeHost>> {
@@ -166,13 +186,16 @@ pub(crate) struct RegisterResources<Address> {
 
 pub(crate) fn with_encode<R>(
 	destination: Vec<u8>,
+	pipe_pair: Option<PipePairFn>,
 	f: impl FnOnce() -> R,
-) -> (R, Vec<(ResourceId, Cleanup)>) {
+) -> (R, Vec<(ResourceId, Cleanup)>, Vec<Pump>) {
 	struct Guard;
 	impl Drop for Guard {
 		fn drop(&mut self) {
 			SER_PARKED.with(|p| *p.borrow_mut() = None);
 			SER_DEST.with(|d| *d.borrow_mut() = None);
+			SER_PUMPS.with(|p| *p.borrow_mut() = None);
+			SER_PIPE_PAIR.with(|p| *p.borrow_mut() = None);
 		}
 	}
 	SER_PARKED.with(|p| {
@@ -180,10 +203,13 @@ pub(crate) fn with_encode<R>(
 		debug_assert!(prev.is_none(), "nested with_encode");
 	});
 	SER_DEST.with(|d| *d.borrow_mut() = Some(destination));
+	SER_PUMPS.with(|p| *p.borrow_mut() = Some(Vec::new()));
+	SER_PIPE_PAIR.with(|p| *p.borrow_mut() = pipe_pair);
 	let _g = Guard;
 	let r = f();
 	let parked = SER_PARKED.with(|p| p.borrow_mut().take().unwrap_or_default());
-	(r, parked)
+	let pumps = SER_PUMPS.with(|p| p.borrow_mut().take().unwrap_or_default());
+	(r, parked, pumps)
 }
 
 pub(crate) fn with_decode<R>(make: MakeDrop, pipes: Arc<dyn PipeHost>, f: impl FnOnce() -> R) -> R {
@@ -226,7 +252,7 @@ mod tests {
 
 	use super::Resource;
 	use crate::testing::generated::test::{giver, taker};
-	use crate::testing::{TestConfig, TestError, connect, linked};
+	use crate::testing::{TestConfig, connect, linked};
 	use crate::{Rpc, Rtt};
 
 	type Give = Arc<dyn Fn(Resource<u64>) + Send + Sync>;
@@ -251,12 +277,12 @@ mod tests {
 		ask: Mutex<Option<oneshot::Sender<()>>>,
 	}
 	impl taker::Server<TestConfig> for Taker {
-		async fn take(&self, _from: u32, res: Resource<u64>) -> Result<u64, TestError> {
+		async fn take(&self, _from: u32, res: Resource<u64>) -> Result<u64, taker::take::Error> {
 			let v = *res;
 			drop(res);
 			Ok(v + 1)
 		}
-		async fn ask(&self, _from: u32) -> Result<Resource<u64>, TestError> {
+		async fn ask(&self, _from: u32) -> Result<Resource<u64>, taker::ask::Error> {
 			let cleanup = self.ask.lock().unwrap().take().expect("called once");
 			Ok(Resource::new(99u64, signal(cleanup)))
 		}
@@ -475,7 +501,7 @@ mod tests {
 	fn double_serialize_errors() {
 		let res = Resource::new(1u64, || {});
 		let mut output = crate::pds::Output::new();
-		let (results, _parked) = super::with_encode(vec![], || {
+		let (results, _parked, _pumps) = super::with_encode(vec![], None, || {
 			let first = super::wire::serialize(&res, &mut output);
 			let second = super::wire::serialize(&res, &mut output);
 			(first, second)
@@ -489,8 +515,8 @@ mod tests {
 		let res = Resource::new(1u64, || {});
 		let size = super::wire::id_size(&res);
 		let mut output = crate::pds::Output::new();
-		let (result, _parked) =
-			super::with_encode(vec![], || super::wire::serialize(&res, &mut output));
+		let (result, _parked, _pumps) =
+			super::with_encode(vec![], None, || super::wire::serialize(&res, &mut output));
 		result.expect("serialized");
 		assert_eq!(output.into_inner().len(), size);
 	}

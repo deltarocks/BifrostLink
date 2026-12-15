@@ -11,7 +11,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::link::TableState;
 use crate::testing::generated::test::pinger;
-use crate::testing::{TestConfig, TestError};
+use crate::testing::TestConfig;
 use crate::{Config as _, Port, Rpc, Rtt};
 
 mod scenarios;
@@ -110,7 +110,7 @@ struct Server {
 }
 
 impl pinger::Server<TestConfig> for Server {
-	async fn ping(&self, from: u32, value: u64) -> Result<u64, TestError> {
+	async fn ping(&self, from: u32, value: u64) -> Result<u64, pinger::Error> {
 		let mut log = self.log.lock().expect("log");
 		log.arrived(Kind::Request, self.me, from, value);
 		Ok(value + 1)

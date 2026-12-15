@@ -13,6 +13,7 @@ import * as pipe_offer from './generated/bifrostlink/Internal/pipe_offer/Request
 import * as pipe_release from './generated/bifrostlink/Internal/pipe_release/Request.ts';
 import * as remove_forwarded from './generated/bifrostlink/Internal/remove_forwarded/Request.ts';
 import * as resource_dropped from './generated/bifrostlink/Internal/resource_dropped/Request.ts';
+import * as stream_credit from './generated/bifrostlink/Internal/stream_credit/Request.ts';
 import {
 	method,
 	SERVICE_ID,
@@ -20,6 +21,9 @@ import {
 } from './generated/bifrostlink/Internal/service.ts';
 import * as update_forwarded from './generated/bifrostlink/Internal/update_forwarded/Request.ts';
 import * as Header from './generated/Header.ts';
+import type * as ResponseStatus from './generated/ResponseStatus.ts';
+import type * as RpcFailure from './generated/RpcFailure.ts';
+import { RpcError } from './error.ts';
 import type { Key } from './key.ts';
 import { CONTROL, type Flow, type Lane } from './outbox.ts';
 import * as frames from './pipe/frame.ts';
@@ -55,6 +59,7 @@ export function request(
 	method: bigint,
 	rid: number | null,
 	body: Uint8Array,
+	streamCredits: number | null = null,
 ): Uint8Array {
 	return encode<Header.Ty>({
 		kind: 'request',
@@ -64,6 +69,7 @@ export function request(
 			service,
 			method,
 			rid: rid === null ? null : BigInt(rid),
+			stream_credits: streamCredits === null ? null : BigInt(streamCredits),
 			body,
 		},
 	}, Header.serialize);
@@ -71,8 +77,7 @@ export function request(
 
 export function response(
 	rid: number,
-	error: string | null,
-	body: Uint8Array,
+	status: ResponseStatus.Ty,
 ): Uint8Array {
 	return encode<Header.Ty>({
 		kind: 'response',
@@ -80,10 +85,100 @@ export function response(
 			rid: BigInt(rid),
 			from: UNSTAMPED,
 			to: UNSTAMPED,
-			error,
-			body,
+			status,
 		},
 	}, Header.serialize);
+}
+
+export function responseOk(rid: number, body: Uint8Array): Uint8Array {
+	return response(rid, { kind: 'ok', value: body });
+}
+
+export function responseThrown(
+	rid: number,
+	id: number,
+	name: string,
+	message: string,
+	body: Uint8Array,
+): Uint8Array {
+	return response(rid, { kind: 'thrown', value: { id, name, message, body } });
+}
+
+export function responseFailed(
+	rid: number,
+	failure: RpcFailure.Ty,
+): Uint8Array {
+	return response(rid, { kind: 'failed', value: failure });
+}
+
+export function responseItem(rid: number, body: Uint8Array): Uint8Array {
+	return response(rid, { kind: 'item', value: body });
+}
+
+export function responseStreamEnd(rid: number): Uint8Array {
+	return response(rid, { kind: 'stream_end' });
+}
+
+export function responseStreamThrown(
+	rid: number,
+	id: number,
+	name: string,
+	message: string,
+	body: Uint8Array,
+): Uint8Array {
+	return response(rid, {
+		kind: 'stream_thrown',
+		value: { id, name, message, body },
+	});
+}
+
+export function responseStreamFailed(
+	rid: number,
+	failure: RpcFailure.Ty,
+): Uint8Array {
+	return response(rid, { kind: 'stream_failed', value: failure });
+}
+
+export function streamLane(from: Key, to: Key, rid: bigint | number): Lane {
+	return { kind: 'bulk', flow: `s:${rid}:${from}:${to}` };
+}
+
+export function responseLane(
+	from: Key,
+	to: Key,
+	rid: bigint,
+	status: ResponseStatus.Ty,
+): Lane {
+	switch (status.kind) {
+		case 'ok':
+		case 'thrown':
+		case 'failed':
+			return CONTROL;
+		case 'item':
+		case 'stream_end':
+		case 'stream_thrown':
+		case 'stream_failed':
+			return streamLane(from, to, rid);
+	}
+}
+
+export function failureToRpcError(failure: RpcFailure.Ty): RpcError {
+	switch (failure.kind) {
+		case 'unknown_service':
+			return new RpcError('unknown_service', 'unknown service');
+		case 'unknown_method':
+			return new RpcError('unknown_method', 'unknown method');
+		case 'bad_request':
+			return new RpcError('bad_request', `bad request: ${failure.value}`);
+		case 'cancelled':
+			return new RpcError('cancelled', 'request cancelled');
+		case 'internal':
+			return new RpcError('internal', `remote internal error: ${failure.value}`);
+		case 'not_streaming':
+			return new RpcError('not_streaming', 'method is not streaming');
+		case 'protocol':
+			return new RpcError('protocol', `protocol error: ${failure.value}`);
+	}
 }
 
 function message<T>(
@@ -136,6 +231,17 @@ export function cancelRequest(
 		method.cancel_request,
 		{ rid: BigInt(rid) },
 		cancel_request.serialize,
+	);
+}
+
+export function streamCredit(
+	rid: number,
+	credits: number,
+): Uint8Array {
+	return message(
+		method.stream_credit,
+		{ rid: BigInt(rid), credits: BigInt(credits) },
+		stream_credit.serialize,
 	);
 }
 
@@ -286,6 +392,7 @@ export type Incoming =
 	}
 	| { kind: 'remove_forwarded'; index: number }
 	| { kind: 'cancel_request'; rid: bigint }
+	| { kind: 'stream_credit'; rid: bigint; credits: bigint }
 	| { kind: 'resource_dropped'; id: ResourceId }
 	| { kind: 'pipe_connected'; id: ResourceId; provider: string }
 	| { kind: 'pipe_failed'; id: ResourceId; error: string }
@@ -422,6 +529,10 @@ export function decode(m: bigint, body: Uint8Array): Incoming {
 					id: decodeBody(body, pipe_release.deserialize).id,
 				},
 			};
+		case method.stream_credit: {
+			const r = decodeBody(body, stream_credit.deserialize);
+			return { kind: 'stream_credit', rid: r.rid, credits: r.credits };
+		}
 		default:
 			throw new PdsError('InvalidValue', `unknown internal method ${m}`);
 	}

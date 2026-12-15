@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use bifrostlink::error::{ErrorT, ListenerForYourRequestHasBeenDeadError, ResponseError};
 use bifrostlink::{AddressT, Config, Port, Rpc, Rtt};
 use bytes::Bytes;
 use tokio::sync::mpsc::unbounded_channel;
@@ -50,44 +49,14 @@ impl AddressT for Address {
 	}
 }
 
-#[derive(Debug)]
-struct Error(String);
-impl std::fmt::Display for Error {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str(&self.0)
-	}
-}
-impl From<ResponseError> for Error {
-	fn from(e: ResponseError) -> Self {
-		Error(e.0)
-	}
-}
-impl From<Error> for ResponseError {
-	fn from(e: Error) -> Self {
-		ResponseError(e.0)
-	}
-}
-impl From<bifrostlink::pds::Error> for Error {
-	fn from(e: bifrostlink::pds::Error) -> Self {
-		Error(e.to_string())
-	}
-}
-impl From<ListenerForYourRequestHasBeenDeadError> for Error {
-	fn from(_: ListenerForYourRequestHasBeenDeadError) -> Self {
-		Error("listener dead".into())
-	}
-}
-impl ErrorT for Error {}
-
 struct Link;
 impl Config for Link {
 	type Address = Address;
-	type Error = Error;
 }
 
 struct Pinger;
 impl pinger::Server<Link> for Pinger {
-	async fn ping(&self, _from: Address, value: u64) -> Result<u64, Error> {
+	async fn ping(&self, _from: Address, value: u64) -> Result<u64, pinger::Error> {
 		Ok(value * 2)
 	}
 	async fn seen(&self, _from: Address, _value: u64) {}

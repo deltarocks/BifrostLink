@@ -1,4 +1,12 @@
-import { assert, assertEquals } from '@std/assert';
+import {
+	assert,
+	assertEquals,
+	assertInstanceOf,
+	assertRejects,
+	assertStringIncludes,
+} from '@std/assert';
+import { RpcError } from './error.ts';
+import { Channel } from './iterator.ts';
 import { lengthPrefixed } from './ports.ts';
 import { Resource } from './resource.ts';
 import type { Rpc } from './rpc.ts';
@@ -181,4 +189,122 @@ Deno.test('rust peer routes through a JS forwarder', async () => {
 	client.seen({ value: 3n });
 	await until(() => pinger.observed.includes(3n));
 	far.close();
+});
+
+Deno.test('typed errors and unknown errors cross the language boundary', async () => {
+	await using js = await peer(1, 2);
+	const client = new test.Errors.Client(js.rpc.remote(2));
+
+	assertEquals(await within(client.ok_or_service_err({ mode: 0 })), 42n);
+
+	const denied = await assertRejects(
+		() => within(client.ok_or_service_err({ mode: 1 })),
+		test.Denied.Error,
+	);
+	assertEquals(denied.message, 'access denied');
+
+	const io = await assertRejects(
+		() => within(client.ok_or_service_err({ mode: 2 })),
+		test.IoFailed.Error,
+	);
+	assertEquals(io.data.message, 'disk full');
+	assertEquals(io.message, 'io failed: disk full');
+
+	const panicErr = await assertRejects(
+		() => within(client.ok_or_service_err({ mode: 9 })),
+		RpcError,
+	);
+	assertEquals(panicErr.code, 'internal');
+
+	const nf = await assertRejects(
+		() => within(client.lookup({ key: 0n })),
+		test.NotFound.Error,
+	);
+	assertEquals(nf.data.key, 0n);
+	assertEquals(nf.message, 'not found: 0');
+	assertEquals(await within(client.lookup({ key: 7n })), 70n);
+
+	const unknown = await assertRejects(
+		() =>
+			within(
+				js.rpc.remote(2).request(
+					test.Errors.SERVICE_ID,
+					test.Errors.method.unknown_err,
+					() => {},
+					() => 0n,
+					test.ERROR_DECODERS,
+				),
+			),
+		RpcError,
+	);
+	assertEquals(unknown.code, 'unknown_error');
+	assertEquals(unknown.errorId, test.FutureError.ERROR_ID);
+	assertEquals(unknown.errorName, test.FutureError.ERROR_NAME);
+	assertStringIncludes(unknown.remoteMessage ?? '', 'from the future');
+});
+
+Deno.test('input, output, and bidirectional iterators cross the language boundary', async () => {
+	await using js = await peer(1, 2);
+	const client = new test.Streamer.Client(js.rpc.remote(2));
+
+	// 1. Output stream from Rust -> TS (exceeding credit window of 4)
+	const small = client.withStreamWindow(4);
+	const got: bigint[] = [];
+	for await (const v of small.range({ count: 60n, fail_at: null })) {
+		got.push(v);
+	}
+	assertEquals(got.length, 60);
+	assertEquals(got[0], 0n);
+	assertEquals(got[59], 59n);
+
+	// 2. Output stream mid-stream typed error from Rust -> TS
+	const mid: bigint[] = [];
+	let midErr: unknown = null;
+	try {
+		for await (const v of client.range({ count: 10n, fail_at: 3n })) {
+			mid.push(v);
+		}
+	} catch (e) {
+		midErr = e;
+	}
+	assertEquals(mid, [0n, 1n, 2n]);
+	assertInstanceOf(midErr, test.NotFound.Error);
+	assertEquals(midErr.data.key, 3n);
+
+	// 3. Output stream early break cancellation
+	let count = 0;
+	for await (const _v of small.range({ count: 10_000n, fail_at: null })) {
+		count++;
+		if (count === 3) break;
+	}
+	assertEquals(count, 3);
+
+	// 4. Input stream from TS -> Rust
+	async function* nums() {
+		for (let i = 1n; i <= 100n; i++) {
+			yield i;
+		}
+	}
+	assertEquals(await within(client.sum({ values: nums() })), 5050n);
+
+	// 5. Input stream early server rejection (Rust drops pipe without connecting)
+	const ch = new Channel<bigint>();
+	const rej = await assertRejects(
+		() => within(client.reject_early({ values: ch })),
+		test.NotFound.Error,
+	);
+	assertEquals(rej.data.key, 404n);
+	ch.close();
+
+	// 6. Bidirectional streaming TS <-> Rust in lockstep
+	const bidiIn = new Channel<bigint>();
+	const bidiOut = client.echo_stream({ values: bidiIn });
+	for (let i = 1n; i <= 10n; i++) {
+		bidiIn.push(i);
+		const step = await within(bidiOut.next());
+		assertEquals(step.done, false);
+		assertEquals(step.value, i * 2n);
+	}
+	bidiIn.close();
+	assertEquals((await within(bidiOut.next())).done, true);
 });

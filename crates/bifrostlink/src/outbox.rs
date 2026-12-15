@@ -497,7 +497,7 @@ mod tests {
 	}
 
 	fn addressed(to: u32) -> Bytes {
-		crate::packet::request(&to, 0xdead_beef, 0, None, b"x").message
+		crate::packet::request(&to, 0xdead_beef, 0, None, None, b"x").message
 	}
 
 	#[tokio::test]

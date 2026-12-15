@@ -1,3 +1,4 @@
+import * as iterators from './iterator.ts';
 import * as pipes from './pipe/mod.ts';
 import * as resources from './resource.ts';
 
@@ -12,4 +13,10 @@ export const pipe = {
 	serialize: pipes.serialize,
 	deserialize: pipes.deserialize,
 	size_of: pipes.size_of,
+};
+
+export const iterator = {
+	serialize: iterators.serialize,
+	deserialize: iterators.deserialize,
+	size_of: iterators.size_of,
 };
