@@ -3,11 +3,14 @@ use pds2_core::lang::JavaScript;
 use pds2_core::specializer::{Facets, Registry};
 use pds2_specializer_bytes::register_encoder;
 
+mod error;
+mod iterator;
 mod pipe;
 mod resource;
 mod result;
 mod service;
 
+pub use error::{ErrorData, ThrowsData, ThrowsEntry, error_id};
 pub use service::{Method, MethodKind, ServiceData, service_id};
 
 fn register_facets(reg: &mut Facets) {
@@ -19,6 +22,10 @@ fn register_facets(reg: &mut Facets) {
 	reg.register_codegen::<Rust>("pipe", pipe::PipeNative);
 	reg.register_codegen::<JavaScript>("pipe", pipe::PipeNative);
 	register_encoder(reg, "pipe", pipe::PipeNative);
+	reg.register_layout("iterator", iterator::IteratorNative);
+	reg.register_codegen::<Rust>("iterator", iterator::IteratorNative);
+	reg.register_codegen::<JavaScript>("iterator", iterator::IteratorNative);
+	register_encoder(reg, "iterator", iterator::IteratorNative);
 	reg.register_layout("result", result::ResultNative);
 	reg.register_codegen::<Rust>("result", result::ResultNative);
 	reg.register_codegen::<JavaScript>("result", result::ResultNative);
@@ -27,6 +34,8 @@ fn register_facets(reg: &mut Facets) {
 
 pub fn register(reg: &mut Registry) {
 	reg.register_definition("service", service::Service);
+	reg.register_definition("error", error::ErrorDef);
+	reg.register_definition("throws", error::ThrowsDef);
 	let library = reg.library("bifrostlink");
 	library.set_prelude(include_str!("../prelude.pds"));
 	register_facets(library);

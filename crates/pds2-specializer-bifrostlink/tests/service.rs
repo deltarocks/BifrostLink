@@ -164,7 +164,7 @@ fn generates_typescript_server_and_client() {
 		"rpc.registerNotification(SERVICE_ID, method.exited, true,".to_owned(),
 		"return call.encode(() => {});".to_owned(),
 		"resize(request: pds$remowt$Pty$resize$Request.Ty, signal?: AbortSignal,): Promise<void> {".to_owned(),
-		"(output) => pds$remowt$Pty$resize$Request.serialize(request, output), () => undefined, signal,);".to_owned(),
+		"(output) => pds$remowt$Pty$resize$Request.serialize(request, output), () => undefined, ERROR_DECODERS, signal,);".to_owned(),
 		"exited(request: pds$remowt$Pty$exited$Request.Ty): void {".to_owned(),
 	] {
 		assert!(module.contains(&squash(&expected)), "{expected:?} missing from:\n{service}");
@@ -382,4 +382,210 @@ fn module_package_types_stay_in_their_package() {
 		compile_split(&through_root, &["link", "other"], "link").unwrap_err()
 	);
 	assert!(e.contains("which only that package can use"), "{e}");
+}
+
+const ERR_NATIVES: &str = r#"
+@scalar u8 @encoding bytes::be
+def_native(u8);
+@specializer protodef::container
+def_native(container) {
+	body {
+		item(field) { type(Value); };
+		item(virtual_field) { argument(value); type(Value); };
+	};
+};
+@specializer bifrostlink::iterator
+def_native(iterator) {
+	type(Value);
+};
+"#;
+
+#[test]
+fn three_level_errors_and_throws_in_rust_and_ts() {
+	let schema = format!(
+		r#"{ERR_NATIVES}
+		namespace(app) {{
+			@display("auth denied")
+			error(AuthDenied);
+			error(RateLimited) {{
+				field(retry_ms) => u8;
+			}};
+			@display("missing code {{code}}")
+			error(Missing) {{
+				field(code) => u8;
+			}};
+
+			throws(AuthDenied);
+
+			service(Plain) {{
+				request(ping, id: 1) {{}} => u8;
+			}};
+
+			service(Files) {{
+				throws(RateLimited);
+				request(stat, id: 1) {{}} => u8;
+				request(read, id: 2) {{
+					throws(Missing);
+				}} => u8;
+			}};
+		}};
+	"#
+	);
+
+	// Rust checks
+	let out = compile(&schema).unwrap();
+	let proto = squash(&out[&PathBuf::from("app/mod.rs")]);
+	assert!(proto.contains(&squash("pub enum Error { AuthDenied(self::AuthDenied), Rpc(::bifrostlink::RpcError), }")), "{}", out[&PathBuf::from("app/mod.rs")]);
+	assert!(proto.contains(&squash("impl self::AuthDenied { pub const ERROR_ID: u32 =")), "{}", out[&PathBuf::from("app/mod.rs")]);
+	assert!(proto.contains(&squash("f.write_str(\"auth denied\")")), "{}", out[&PathBuf::from("app/mod.rs")]);
+	assert!(proto.contains(&squash("write!(f, \"missing code {}\", &self.code)")), "{}", out[&PathBuf::from("app/mod.rs")]);
+
+	// Plain service inherits protocol Error via type alias
+	let plain = squash(&out[&PathBuf::from("app/plain/mod.rs")]);
+	assert!(plain.contains(&squash("pub type Error = super::Error;")), "{}", out[&PathBuf::from("app/plain/mod.rs")]);
+	let plain_ping = squash(&out[&PathBuf::from("app/plain/ping/mod.rs")]);
+	assert!(plain_ping.contains(&squash("pub type Error = super::Error;")), "{}", out[&PathBuf::from("app/plain/ping/mod.rs")]);
+
+	// Files service gets its own enum with AuthDenied + RateLimited + Rpc and From<super::Error>
+	let files = squash(&out[&PathBuf::from("app/files/mod.rs")]);
+	assert!(files.contains(&squash("pub enum Error { AuthDenied(super::AuthDenied), RateLimited(super::RateLimited), Rpc(::bifrostlink::RpcError), }")), "{}", out[&PathBuf::from("app/files/mod.rs")]);
+	assert!(files.contains(&squash("impl ::core::convert::From<super::Error> for Error")), "{}", out[&PathBuf::from("app/files/mod.rs")]);
+
+	// Files::stat inherits Files::Error
+	let stat = squash(&out[&PathBuf::from("app/files/stat/mod.rs")]);
+	assert!(stat.contains(&squash("pub type Error = super::Error;")), "{}", out[&PathBuf::from("app/files/stat/mod.rs")]);
+
+	// Files::read gets its own enum with AuthDenied + RateLimited + Missing + Rpc and From<super::Error> + From<super::super::Error>
+	let read = squash(&out[&PathBuf::from("app/files/read/mod.rs")]);
+	assert!(read.contains(&squash("pub enum Error { AuthDenied(super::super::AuthDenied), RateLimited(super::super::RateLimited), Missing(super::super::Missing), Rpc(::bifrostlink::RpcError), }")), "{}", out[&PathBuf::from("app/files/read/mod.rs")]);
+	assert!(read.contains(&squash("impl ::core::convert::From<super::Error> for Error")), "{}", out[&PathBuf::from("app/files/read/mod.rs")]);
+	assert!(read.contains(&squash("impl ::core::convert::From<super::super::Error> for Error")), "{}", out[&PathBuf::from("app/files/read/mod.rs")]);
+
+	// TypeScript checks
+	let ts = compile_ts(&schema).unwrap();
+	let proto_err = &ts[&PathBuf::from("app/error.ts")];
+	assert!(proto_err.contains("AuthDenied"), "{proto_err}");
+	assert!(proto_err.contains("ERROR_DECODERS"), "{proto_err}");
+	assert!(proto_err.contains("isError"), "{proto_err}");
+	let files_svc = &ts[&PathBuf::from("app/Files/service.ts")];
+	assert!(files_svc.contains("RateLimited"), "{files_svc}");
+	assert!(files_svc.contains("pds$err$read.ERROR_DECODERS"), "{files_svc}");
+	assert!(ts.contains_key(&PathBuf::from("app/Files/read/error.ts")));
+	let missing_ts = &ts[&PathBuf::from("app/Missing.ts")];
+	assert!(missing_ts.contains("export class Error extends BifrostError<Ty>"), "{missing_ts}");
+	assert!(missing_ts.contains("\"missing code \" + String(data.code)"), "{missing_ts}");
+}
+
+#[test]
+fn output_and_input_iterators_in_service() {
+	let schema = format!(
+		r#"{ERR_NATIVES}
+		service(Stream) {{
+			request(download, id: 1) {{
+				field(id) => u8;
+			}} => iterator => u8;
+			request(upload, id: 2) {{
+				field(chunks) => iterator => u8;
+			}} => u8;
+			request(chat, id: 3) {{
+				field(incoming) => iterator => u8;
+			}} => iterator => u8;
+		}};
+	"#
+	);
+	let out = compile(&schema).unwrap();
+	let svc = squash(&out[&PathBuf::from("stream/mod.rs")]);
+	assert!(svc.contains(&squash("fn download(&self, from: C::Address, id: super::U8, sink: ::bifrostlink::ResponseSink<self::download::Response>,) -> impl ::core::future::Future<Output = ::core::result::Result<(), self::download::Error>,> + Send;")), "{}", out[&PathBuf::from("stream/mod.rs")]);
+	assert!(svc.contains(&squash("rpc.__register_stream(SERVICE_ID, method::DOWNLOAD,")), "{}", out[&PathBuf::from("stream/mod.rs")]);
+	assert!(svc.contains(&squash("pub fn download(&self, id: super::U8,) -> ::bifrostlink::OutputStream<self::download::Response, self::download::Error>")), "{}", out[&PathBuf::from("stream/mod.rs")]);
+	assert!(svc.contains(&squash("self.remote.__request_stream(SERVICE_ID, method::DOWNLOAD,")), "{}", out[&PathBuf::from("stream/mod.rs")]);
+	assert!(svc.contains(&squash("pub async fn upload(&self, chunks: ::bifrostlink::InputStream<super::U8>,) -> ::core::result::Result<self::upload::Response, self::upload::Error>")), "{}", out[&PathBuf::from("stream/mod.rs")]);
+	assert!(svc.contains(&squash("pub fn with_stream_window(self, window: u32) -> Self")), "{}", out[&PathBuf::from("stream/mod.rs")]);
+
+	let ts = compile_ts(&schema).unwrap();
+	let ts_svc = squash(&ts[&PathBuf::from("Stream/service.ts")]);
+	assert!(ts_svc.contains(&squash("download(from: A, request: pds$Stream$download$Request.Ty, signal: AbortSignal,): AsyncIterable<pds$Stream$download$Response.Ty>;")), "{}", ts[&PathBuf::from("Stream/service.ts")]);
+	assert!(ts_svc.contains(&squash("rpc.registerStream(SERVICE_ID, method.download, ERROR_ENCODERS,")), "{}", ts[&PathBuf::from("Stream/service.ts")]);
+	assert!(ts_svc.contains(&squash("download(request: pds$Stream$download$Request.Ty, options?: StreamOptions,): OutputStream<pds$Stream$download$Response.Ty>")), "{}", ts[&PathBuf::from("Stream/service.ts")]);
+	assert!(ts_svc.contains(&squash("this.remote.requestStream(SERVICE_ID, method.download,")), "{}", ts[&PathBuf::from("Stream/service.ts")]);
+	assert!(ts_svc.contains(&squash("withStreamWindow(window: number): Client<A>")), "{}", ts[&PathBuf::from("Stream/service.ts")]);
+}
+
+#[test]
+fn rejects_invalid_throws_and_iterators() {
+	// Non-error type in throws
+	let e = format!(
+		"{:#}",
+		compile(&format!(
+			"{ERR_NATIVES} def(NotErr) => container {{}}; service(S) {{ throws(NotErr); request(a, id: 1) {{}}; }};"
+		))
+		.unwrap_err()
+	);
+	assert!(e.contains("not declared with `error(...)`"), "{e}");
+
+	// Throws on notification
+	let e = format!(
+		"{:#}",
+		compile(&format!(
+			"{ERR_NATIVES} error(Boom); service(S) {{ notification(a, id: 1) {{ throws(Boom); }}; }};"
+		))
+		.unwrap_err()
+	);
+	assert!(e.contains("notifications cannot declare `throws(...)`"), "{e}");
+
+	// cancel: false on streaming response
+	let e = format!(
+		"{:#}",
+		compile(&format!(
+			"{ERR_NATIVES} service(S) {{ request(a, id: 1, cancel: false) {{}} => iterator => u8; }};"
+		))
+		.unwrap_err()
+	);
+	assert!(e.contains("streaming response requests are always cancellable"), "{e}");
+
+	// Nested iterator in response
+	let e = format!(
+		"{:#}",
+		compile(&format!(
+			"{ERR_NATIVES} def(Bad) => container {{ field(xs) => iterator => u8; }}; service(S) {{ request(a, id: 1) {{}} => Bad; }};"
+		))
+		.unwrap_err()
+	);
+	assert!(e.contains("nested `iterator` is not allowed in responses"), "{e}");
+
+	// Iterator of iterator in response
+	let e = format!(
+		"{:#}",
+		compile(&format!(
+			"{ERR_NATIVES} service(S) {{ request(a, id: 1) {{}} => iterator => iterator => u8; }};"
+		))
+		.unwrap_err()
+	);
+	assert!(e.contains("nested `iterator` is not allowed in responses"), "{e}");
+
+	// Iterator inside error(...)
+	let e = format!(
+		"{:#}",
+		compile(&format!(
+			"{ERR_NATIVES} error(Bad) {{ field(xs) => iterator => u8; }}; service(S) {{ request(a, id: 1) {{}}; }};"
+		))
+		.unwrap_err()
+	);
+	assert!(e.contains("cannot contain `iterator`"), "{e}");
+
+	// Duplicate variant name without alias
+	let e = format!(
+		"{:#}",
+		compile(&format!(
+			"{ERR_NATIVES} namespace(a) {{ error(Fail); }}; namespace(b) {{ error(Fail); }}; service(S) {{ throws(a::Fail, b::Fail); request(x, id: 1) {{}}; }};"
+		))
+		.unwrap_err()
+	);
+	assert!(e.contains("share variant name `Fail`"), "{e}");
+
+	// Disambiguated with `as` works!
+	compile(&format!(
+		"{ERR_NATIVES} namespace(a) {{ error(Fail); }}; namespace(b) {{ error(Fail); }}; service(S) {{ throws(a::Fail as AFail, b::Fail as BFail); request(x, id: 1) {{}}; }};"
+	))
+	.unwrap();
 }

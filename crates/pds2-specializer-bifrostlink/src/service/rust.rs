@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use genco::lang::{Rust, rust};
 use genco::prelude::*;
@@ -11,9 +9,11 @@ use pds2_core::generator::rust::{DefinitionRustCtx, RustNames};
 use pds2_core::mir::TypeKind;
 use pds2_specializer_protodef::container;
 
-use super::{Method, MethodKind, ServiceData};
+use crate::error::ResolvedError;
 
-const RESERVED: &[&str] = &["register_endpoints", "new", "clone"];
+use super::{Method, MethodKind, ResolvedMethod, ResolvedService, ServiceData, resolve_plan};
+
+const RESERVED: &[&str] = &["register_endpoints", "new", "clone", "with_stream_window"];
 
 struct Param {
 	name: String,
@@ -36,6 +36,7 @@ struct Gen {
 	deserialize: rust::Tokens,
 	params: Vec<Param>,
 	response: Option<Response>,
+	error_ty: Option<rust::Tokens>,
 }
 
 pub fn generate(uses: &[&DefinitionUse], ctx: &DefinitionRustCtx) -> Result<Vec<ExtraModule>> {
@@ -43,37 +44,234 @@ pub fn generate(uses: &[&DefinitionUse], ctx: &DefinitionRustCtx) -> Result<Vec<
 		.iter()
 		.map(|u| u.data::<ServiceData>())
 		.collect::<Result<Vec<_>>>()?;
-	let mut ids: BTreeMap<u32, &str> = BTreeMap::new();
-	for s in &services {
-		if let Some(other) = ids.insert(s.id(), &s.full_name) {
-			bail!(
-				"services {other} and {} have the same id {:#010x}",
-				s.full_name,
-				s.id()
-			);
-		}
+	if services.is_empty() {
+		return Ok(vec![]);
 	}
-	services
-		.into_iter()
-		.map(|s| {
-			let namespace: Vec<Ident> = s
-				.namespace
-				.iter()
-				.cloned()
-				.chain([s.name.clone()])
-				.collect();
-			let tokens =
-				service(s, &namespace, ctx).with_context(|| format!("service {}", s.full_name))?;
-			Ok(ExtraModule {
-				namespace,
-				tokens,
-				file: None,
-			})
-		})
-		.collect()
+	let plan = resolve_plan(&services, ctx.all_definitions(), ctx.types())?;
+	let mut out = Vec::new();
+
+	// 1. Protocol-level Error enum at the longest common namespace prefix.
+	let proto_names = ctx.names_in(&plan.protocol_ns)?;
+	out.push(ExtraModule {
+		namespace: plan.protocol_ns.clone(),
+		tokens: error_enum_tokens(&plan.protocol_errors, &proto_names, &[]),
+		file: None,
+	});
+
+	// 2. Per-service modules and per-method error items.
+	for (s, rs) in services.into_iter().zip(&plan.services) {
+		let service_ns: Vec<Ident> = s
+			.namespace
+			.iter()
+			.cloned()
+			.chain([s.name.clone()])
+			.collect();
+		let (svc_tokens, method_extras) =
+			service(s, rs, &service_ns, &plan.protocol_ns, &plan.protocol_errors, ctx)
+				.with_context(|| format!("service {}", s.full_name))?;
+		out.push(ExtraModule {
+			namespace: service_ns,
+			tokens: svc_tokens,
+			file: None,
+		});
+		out.extend(method_extras);
+	}
+	Ok(out)
 }
 
-fn method(m: &Method, name: String, names: &RustNames, ctx: &DefinitionRustCtx) -> Result<Gen> {
+fn error_enum_tokens(
+	errors: &[ResolvedError],
+	names: &RustNames,
+	parents: &[(rust::Tokens, &[ResolvedError])],
+) -> rust::Tokens {
+	let variant_defs: Vec<rust::Tokens> = errors
+		.iter()
+		.map(|e| {
+			let var = e.variant.as_str();
+			let ty = names.ty(e.type_id);
+			quote!($var($ty),)
+		})
+		.collect();
+
+	let display_arms: Vec<rust::Tokens> = errors
+		.iter()
+		.map(|e| {
+			let var = e.variant.as_str();
+			quote!(Self::$var(__e) => ::core::fmt::Display::fmt(__e, f),)
+		})
+		.collect();
+
+	let source_arms: Vec<rust::Tokens> = errors
+		.iter()
+		.map(|e| {
+			let var = e.variant.as_str();
+			quote!(Self::$var(__e) => ::core::error::Error::source(__e),)
+		})
+		.collect();
+
+	let from_variants: Vec<rust::Tokens> = errors
+		.iter()
+		.map(|e| {
+			let var = e.variant.as_str();
+			let ty = names.ty(e.type_id);
+			quote! {
+				impl ::core::convert::From<$(&ty)> for Error {
+					fn from(__e: $ty) -> Self {
+						Self::$var(__e)
+					}
+				}
+			}
+		})
+		.collect();
+
+	let from_parents: Vec<rust::Tokens> = parents
+		.iter()
+		.map(|(parent_ty, parent_errors)| {
+			let arms: Vec<rust::Tokens> = parent_errors
+				.iter()
+				.map(|e| {
+					let var = e.variant.as_str();
+					quote!($parent_ty::$var(__e) => Self::$var(__e),)
+				})
+				.collect();
+			quote! {
+				impl ::core::convert::From<$parent_ty> for Error {
+					fn from(__e: $parent_ty) -> Self {
+						match __e {
+							$(for a in arms join ($['\r']) => $a)
+							$parent_ty::Rpc(__e) => Self::Rpc(__e),
+						}
+					}
+				}
+			}
+		})
+		.collect();
+
+	let into_wire_arms: Vec<rust::Tokens> = errors
+		.iter()
+		.map(|e| {
+			let var = e.variant.as_str();
+			let ty = names.ty(e.type_id);
+			let ser = names.serialize(e.type_id);
+			quote! {
+				Self::$var(__e) => ::bifrostlink::__private::HandlerError::thrown(
+					$(&ty)::ERROR_ID,
+					$ty::ERROR_NAME,
+					&__e,
+					|__v, __output| $ser(__v, __output),
+				),
+			}
+		})
+		.collect();
+
+	let from_thrown_body = if errors.is_empty() {
+		quote! {
+			Self::Rpc(::bifrostlink::RpcError::UnknownError {
+				id,
+				name,
+				message,
+				body,
+			})
+		}
+	} else {
+		let arms: Vec<rust::Tokens> = errors
+			.iter()
+			.map(|e| {
+				let var = e.variant.as_str();
+				let ty = names.ty(e.type_id);
+				let de = names.deserialize(e.type_id);
+				quote! {
+					$ty::ERROR_ID => match ::bifrostlink::__private::decode_error(body.as_ref(), |__input| $de(__input)) {
+						::core::result::Result::Ok(__e) => Self::$var(__e),
+						::core::result::Result::Err(()) => {
+							Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })
+						}
+					},
+				}
+			})
+			.collect();
+		quote! {
+			match id {
+				$(for a in arms join ($['\r']) => $a)
+				_ => Self::Rpc(::bifrostlink::RpcError::UnknownError {
+					id,
+					name,
+					message,
+					body,
+				}),
+			}
+		}
+	};
+
+	let mut blocks = vec![
+		quote! {
+			#[derive(Debug)]
+			pub enum Error {
+				$(for v in variant_defs join ($['\r']) => $v)
+				Rpc(::bifrostlink::RpcError),
+			}
+		},
+		quote! {
+			impl ::core::fmt::Display for Error {
+				fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+					match self {
+						$(for a in display_arms join ($['\r']) => $a)
+						Self::Rpc(__e) => ::core::fmt::Display::fmt(__e, f),
+					}
+				}
+			}
+		},
+		quote! {
+			impl ::core::error::Error for Error {
+				fn source(&self) -> ::core::option::Option<&(dyn ::core::error::Error + 'static)> {
+					match self {
+						$(for a in source_arms join ($['\r']) => $a)
+						Self::Rpc(__e) => ::core::error::Error::source(__e),
+					}
+				}
+			}
+		},
+	];
+	blocks.extend(from_variants);
+	blocks.push(quote! {
+		impl ::core::convert::From<::bifrostlink::RpcError> for Error {
+			fn from(__e: ::bifrostlink::RpcError) -> Self {
+				Self::Rpc(__e)
+			}
+		}
+	});
+	blocks.extend(from_parents);
+	blocks.push(quote! {
+		impl Error {
+			#[doc(hidden)]
+			pub fn __into_wire(self) -> ::bifrostlink::__private::HandlerError {
+				match self {
+					$(for a in into_wire_arms join ($['\r']) => $a)
+					Self::Rpc(__e) => ::bifrostlink::__private::HandlerError::Rpc(__e),
+				}
+			}
+
+			#[doc(hidden)]
+			pub fn __from_thrown(
+				id: u32,
+				name: ::std::string::String,
+				message: ::std::string::String,
+				body: ::bifrostlink::__private::Bytes,
+			) -> Self {
+				$from_thrown_body
+			}
+		}
+	});
+	layout::paragraphs(blocks)
+}
+
+fn method(
+	m: &Method,
+	name: String,
+	service_ns: &[Ident],
+	names: &RustNames,
+	ctx: &DefinitionRustCtx,
+) -> Result<Gen> {
 	let types = ctx.types();
 	let request = ctx.type_id(&m.request)?;
 	let def = &types[request];
@@ -87,6 +285,7 @@ fn method(m: &Method, name: String, names: &RustNames, ctx: &DefinitionRustCtx) 
 	};
 	let fields = container::view(native)
 		.ok_or_else(|| anyhow!("request of {} must be a protodef container", m.name))?;
+	let is_stream = matches!(m.kind, MethodKind::Request { stream: true, .. });
 	let params = fields
 		.iter()
 		.filter(|f| f.load_from.is_none())
@@ -97,6 +296,13 @@ fn method(m: &Method, name: String, names: &RustNames, ctx: &DefinitionRustCtx) 
 				"{}: a request field can't be named `from`",
 				m.name
 			);
+			if is_stream {
+				ensure!(
+					field != "sink",
+					"{}: a streaming request field can't be named `sink`",
+					m.name
+				);
+			}
 			Ok(Param {
 				name: field,
 				ty: names.ty(f.ty.target),
@@ -121,6 +327,17 @@ fn method(m: &Method, name: String, names: &RustNames, ctx: &DefinitionRustCtx) 
 			})
 		})
 		.transpose()?;
+	let error_ty = match m.kind {
+		MethodKind::Request { .. } => {
+			let method_ns: Vec<Ident> = service_ns
+				.iter()
+				.cloned()
+				.chain([m.name.clone()])
+				.collect();
+			Some(ctx.item_in(service_ns, &method_ns, "Error")?)
+		}
+		MethodKind::Notification { .. } => None,
+	};
 	Ok(Gen {
 		constant: name.trim_start_matches("r#").to_uppercase(),
 		name,
@@ -130,11 +347,19 @@ fn method(m: &Method, name: String, names: &RustNames, ctx: &DefinitionRustCtx) 
 		deserialize: names.deserialize(request),
 		params,
 		response,
+		error_ty,
 	})
 }
 
-fn service(s: &ServiceData, namespace: &[Ident], ctx: &DefinitionRustCtx) -> Result<rust::Tokens> {
-	let names = ctx.names_in(namespace)?;
+fn service(
+	s: &ServiceData,
+	rs: &ResolvedService,
+	service_ns: &[Ident],
+	protocol_ns: &[Ident],
+	protocol_errors: &[ResolvedError],
+	ctx: &DefinitionRustCtx,
+) -> Result<(rust::Tokens, Vec<ExtraModule>)> {
+	let names = ctx.names_in(service_ns)?;
 	let scope = Scope::new(
 		Case::Snake,
 		s.methods.iter().map(|m| m.name.as_str()),
@@ -145,10 +370,37 @@ fn service(s: &ServiceData, namespace: &[Ident], ctx: &DefinitionRustCtx) -> Res
 		.methods
 		.iter()
 		.map(|m| {
-			method(m, scope.get(m.name.as_str()), &names, ctx)
+			method(m, scope.get(m.name.as_str()), service_ns, &names, ctx)
 				.with_context(|| format!("method {}", m.name))
 		})
 		.collect::<Result<Vec<_>>>()?;
+
+	// Service-level Error enum or type alias to protocol::Error.
+	let proto_error_ty = ctx.item_in(service_ns, protocol_ns, "Error")?;
+	let service_error = if rs.own_enum {
+		error_enum_tokens(&rs.errors, &names, &[(proto_error_ty, protocol_errors)])
+	} else {
+		quote!(pub type Error = $proto_error_ty;)
+	};
+
+	// Per-method Error enum or type alias inside each request's module.
+	let mut method_extras = Vec::new();
+	for (m, rm) in s.methods.iter().zip(&rs.methods) {
+		if !matches!(m.kind, MethodKind::Request { .. }) {
+			continue;
+		}
+		let method_ns: Vec<Ident> = service_ns
+			.iter()
+			.cloned()
+			.chain([m.name.clone()])
+			.collect();
+		let tokens = method_error_tokens(rm, rs, &method_ns, protocol_ns, protocol_errors, ctx)?;
+		method_extras.push(ExtraModule {
+			namespace: method_ns,
+			tokens,
+			file: None,
+		});
+	}
 
 	let constants = s
 		.methods
@@ -159,9 +411,11 @@ fn service(s: &ServiceData, namespace: &[Ident], ctx: &DefinitionRustCtx) -> Res
 	let registrations = methods.iter().map(registration);
 	let calls = methods.iter().map(call);
 
-	Ok(quote! {
+	let tokens = quote! {
 		pub const SERVICE_NAME: &str = $(quoted(s.full_name.as_str()));
 		pub const SERVICE_ID: u32 = $(format!("{:#010x}", s.id()));
+
+		$service_error
 
 		pub mod method {
 			$(for c in constants join ($['\r']) => $c)
@@ -203,9 +457,36 @@ fn service(s: &ServiceData, namespace: &[Ident], ctx: &DefinitionRustCtx) -> Res
 				Self { remote }
 			}
 
+			pub fn with_stream_window(self, window: u32) -> Self {
+				Self {
+					remote: self.remote.with_stream_window(window),
+				}
+			}
+
 			$(for c in calls join ($['\n']) => $c)
 		}
-	})
+	};
+	Ok((tokens, method_extras))
+}
+
+fn method_error_tokens(
+	rm: &ResolvedMethod,
+	rs: &ResolvedService,
+	method_ns: &[Ident],
+	protocol_ns: &[Ident],
+	protocol_errors: &[ResolvedError],
+	ctx: &DefinitionRustCtx,
+) -> Result<rust::Tokens> {
+	if !rm.own_enum {
+		return Ok(quote!(pub type Error = super::Error;));
+	}
+	let m_names = ctx.names_in(method_ns)?;
+	let mut parents: Vec<(rust::Tokens, &[ResolvedError])> = vec![(quote!(super::Error), &rs.errors)];
+	if rs.own_enum {
+		let proto_ty = ctx.item_in(method_ns, protocol_ns, "Error")?;
+		parents.push((proto_ty, protocol_errors));
+	}
+	Ok(error_enum_tokens(&rm.errors, &m_names, &parents))
 }
 
 fn params(g: &Gen, receiver: Vec<rust::Tokens>) -> Vec<rust::Tokens> {
@@ -267,14 +548,25 @@ fn closure_call(
 }
 
 fn signature(g: &Gen) -> rust::Tokens {
-	let output = match g.kind {
-		MethodKind::Request { .. } => {
-			quote!(::core::result::Result<$(response_ty(g)), C::Error>)
+	let (output, extra_param) = match g.kind {
+		MethodKind::Request { stream: false, .. } => {
+			let err = g.error_ty.as_ref().expect("request has error_ty");
+			(quote!(::core::result::Result<$(response_ty(g)), $err>), None)
 		}
-		MethodKind::Notification { .. } => quote!(()),
+		MethodKind::Request { stream: true, .. } => {
+			let err = g.error_ty.as_ref().expect("request has error_ty");
+			(
+				quote!(::core::result::Result<(), $err>),
+				Some(quote!(sink: ::bifrostlink::ResponseSink<$(response_ty(g))>)),
+			)
+		}
+		MethodKind::Notification { .. } => (quote!(()), None),
 	};
 	let head = quote!(fn $(&g.name));
-	let params = params(g, vec![quote!(&self), quote!(from: C::Address)]);
+	let mut params = params(g, vec![quote!(&self), quote!(from: C::Address)]);
+	if let Some(sink) = extra_param {
+		params.push(sink);
+	}
 	let future = quote!(impl ::core::future::Future<Output = $(&output)> + Send);
 	let tail = quote!($[' ']-> $(&future););
 	let inline = match (
@@ -324,41 +616,102 @@ fn registration(g: &Gen) -> rust::Tokens {
 			record
 		}
 	};
-	let args = std::iter::once(quote!(__from))
-		.chain(
-			g.params
-				.iter()
-				.zip(&locals)
-				.map(|(p, l)| quote!($(if p.boxed => *)$l)),
-		)
-		.collect();
-	let invoke = layout::call(quote!(__this.$(&g.name)), args);
 	let constant = &g.constant;
 	let deserialize = &g.deserialize;
 	let decode = quote!(__call.decode($deserialize));
-	let (register, flag, body) = match g.kind {
-		MethodKind::Request { cancel } => {
-			let encode = match &g.response {
-				Some(r) => closure_call(
-					quote!(__call.encode),
-					vec![],
-					quote!(__output),
-					quote!($(&r.serialize)(&__response, __output)),
-					6,
-				),
-				None => quote!(__call.encode(|_| ::core::result::Result::Ok(()))),
-			};
-			(
-				"__register_request",
-				cancel,
-				quote! {
+	let register = match g.kind {
+		MethodKind::Request {
+			cancel,
+			stream: false,
+		} => {
+			let args = std::iter::once(quote!(__from))
+				.chain(
+					g.params
+						.iter()
+						.zip(&locals)
+						.map(|(p, l)| quote!($(if p.boxed => *)$l)),
+				)
+				.collect();
+			let invoke = layout::call(quote!(__this.$(&g.name)), args);
+			let err = g.error_ty.as_ref().expect("request has error_ty");
+			let map_err = quote!(.map_err($err::__into_wire));
+			let body = match &g.response {
+				Some(r) => {
+					let encode = closure_call(
+						quote!(__call.encode),
+						vec![],
+						quote!(__output),
+						quote!($(&r.serialize)(&__response, __output)),
+						6,
+					);
+					quote! {
+						let $(pattern(false, &decode)) = $decode?;
+						let __response = $invoke.await$map_err?;
+						$encode
+					}
+				}
+				None => quote! {
 					let $(pattern(false, &decode)) = $decode?;
-					let __response = $invoke.await?;
-					$encode
+					$invoke.await$map_err?;
+					__call.encode(|_| ::core::result::Result::Ok(()))
 				},
+			};
+			let handler = quote! {
+				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						$body
+					}
+				}
+			};
+			layout::call(
+				quote!(rpc.__register_request),
+				vec![
+					quote!(SERVICE_ID),
+					quote!(method::$constant),
+					quote!($(cancel.to_string())),
+					handler,
+				],
+			)
+		}
+		MethodKind::Request { stream: true, .. } => {
+			let args = std::iter::once(quote!(__from))
+				.chain(
+					g.params
+						.iter()
+						.zip(&locals)
+						.map(|(p, l)| quote!($(if p.boxed => *)$l)),
+				)
+				.chain(std::iter::once(quote!(__sink)))
+				.collect();
+			let invoke = layout::call(quote!(__this.$(&g.name)), args);
+			let err = g.error_ty.as_ref().expect("request has error_ty");
+			let resp = g.response.as_ref().expect("stream request has item type");
+			let handler = quote! {
+				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>, __sink: ::bifrostlink::__private::RawSink<C>| {
+					let __this = __this.clone();
+					async move {
+						let $(pattern(false, &decode)) = $decode?;
+						let __sink = ::bifrostlink::__private::into_response_sink(__sink, |__v, __output| $(&resp.serialize)(__v, __output));
+						$invoke.await.map_err($err::__into_wire)
+					}
+				}
+			};
+			layout::call(
+				quote!(rpc.__register_stream),
+				vec![quote!(SERVICE_ID), quote!(method::$constant), handler],
 			)
 		}
 		MethodKind::Notification { blocking } => {
+			let args = std::iter::once(quote!(__from))
+				.chain(
+					g.params
+						.iter()
+						.zip(&locals)
+						.map(|(p, l)| quote!($(if p.boxed => *)$l)),
+				)
+				.collect();
+			let invoke = layout::call(quote!(__this.$(&g.name)), args);
 			let pattern = pattern(true, &decode);
 			let head = quote!(let $(&pattern) = $(&decode) else $("{"));
 			let mut bind = if layout::width(&head).is_some_and(|w| fits(6, w)) {
@@ -369,33 +722,26 @@ fn registration(g: &Gen) -> rust::Tokens {
 			bind.space();
 			bind.append(layout::block(vec![quote!(return;)]));
 			bind.append(";");
-			(
-				"__register_notification",
-				blocking,
-				quote! {
-					$bind
-					$invoke.await
-				},
+			let handler = quote! {
+				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						$bind
+						$invoke.await
+					}
+				}
+			};
+			layout::call(
+				quote!(rpc.__register_notification),
+				vec![
+					quote!(SERVICE_ID),
+					quote!(method::$constant),
+					quote!($(blocking.to_string())),
+					handler,
+				],
 			)
 		}
 	};
-	let handler = quote! {
-		move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
-			let __this = __this.clone();
-			async move {
-				$body
-			}
-		}
-	};
-	let register = layout::call(
-		quote!(rpc.$register),
-		vec![
-			quote!(SERVICE_ID),
-			quote!(method::$constant),
-			quote!($(flag.to_string())),
-			handler,
-		],
-	);
 	quote! {
 		{
 			let __this = __this.clone();
@@ -424,7 +770,8 @@ fn call(g: &Gen) -> rust::Tokens {
 	let encode = quote!($serialize(&__request, __output));
 	let params = params(g, vec![quote!(&self)]);
 	match g.kind {
-		MethodKind::Request { .. } => {
+		MethodKind::Request { stream: false, .. } => {
+			let err = g.error_ty.as_ref().expect("request has error_ty");
 			let decode = match &g.response {
 				Some(r) => closure_arg(&quote!(__input), quote!($(&r.deserialize)(__input)), 4),
 				None => quote!(|_| ::core::result::Result::Ok(())),
@@ -436,18 +783,45 @@ fn call(g: &Gen) -> rust::Tokens {
 					quote!(method::$constant),
 					closure_arg(&quote!(__output), encode, 4),
 					decode,
+					quote!($err::__from_thrown),
 				],
 			);
 			let sig = layout::signature(
 				quote!(pub async fn $name),
 				params,
-				quote!($[' ']-> ::core::result::Result<$(response_ty(g)), C::Error>),
+				quote!($[' ']-> ::core::result::Result<$(response_ty(g)), $err>),
 				1,
 			);
 			quote! {
 				$sig {
 					$request
 					$(layout::chain(quote!(self.remote), vec![send, quote!(.await)], quote!()))
+				}
+			}
+		}
+		MethodKind::Request { stream: true, .. } => {
+			let err = g.error_ty.as_ref().expect("request has error_ty");
+			let resp = g.response.as_ref().expect("stream request has item type");
+			let send = layout::call(
+				quote!(.__request_stream),
+				vec![
+					quote!(SERVICE_ID),
+					quote!(method::$constant),
+					closure_arg(&quote!(__output), encode, 4),
+					closure_arg(&quote!(__input), quote!($(&resp.deserialize)(__input)), 4),
+					quote!($err::__from_thrown),
+				],
+			);
+			let sig = layout::signature(
+				quote!(pub fn $name),
+				params,
+				quote!($[' ']-> ::bifrostlink::OutputStream<$(&resp.ty), $err>),
+				1,
+			);
+			quote! {
+				$sig {
+					$request
+					$(layout::chain(quote!(self.remote), vec![send], quote!()))
 				}
 			}
 		}
@@ -462,7 +836,7 @@ fn call(g: &Gen) -> rust::Tokens {
 			let sig = layout::signature(
 				quote!(pub fn $name),
 				params,
-				quote!($[' ']-> ::core::result::Result<(), C::Error>),
+				quote!($[' ']-> ::core::result::Result<(), ::bifrostlink::RpcError>),
 				1,
 			);
 			quote! {

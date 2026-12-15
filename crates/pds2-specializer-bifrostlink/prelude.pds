@@ -8,6 +8,11 @@ def_native(resource) {
 @specializer pipe
 def_native(pipe);
 
+@specializer iterator
+def_native(iterator) {
+	type(Value);
+};
+
 @specializer result
 def_native(bifrostlink_result) {
 	type(Ok);

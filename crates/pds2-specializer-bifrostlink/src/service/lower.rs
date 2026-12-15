@@ -5,8 +5,9 @@ use pds2_core::ast::{Attributes, Block, Ident, Item, ItemArgs, Path, Statement, 
 use pds2_core::definition::{LowerCtx, Lowered};
 
 use super::{Method, MethodKind, ServiceData};
+use crate::error::{ThrowsEntry, parse_throws_args};
 
-const LOWERED: &[&str] = &["Request", "Response"];
+const LOWERED: &[&str] = &["Request", "Response", "Error"];
 
 fn item(head: &str, arg: &str, block: Block) -> Item {
 	Item::simple_builder(head)
@@ -51,6 +52,36 @@ fn check_shadowing(value: &Value) -> Result<()> {
 	}
 }
 
+/// Detects top-level `=> iterator => T` (or `=> iterator(Value: T)`) on a request's response chain.
+/// Returns `(is_stream, item_chain)`.
+fn split_response_iterator(mut chain: Vec<Value>) -> Result<(bool, Vec<Value>)> {
+	let Some(Value::Item(head)) = chain.first() else {
+		return Ok((false, chain));
+	};
+	let is_iter = head.name.item.as_str() == "iterator"
+		&& (head.name.path.is_empty()
+			|| head.name.path.last().map(Ident::as_str) == Some("bifrostlink"));
+	if !is_iter {
+		return Ok((false, chain));
+	}
+	let Value::Item(iter_item) = chain.remove(0) else {
+		unreachable!()
+	};
+	ensure!(
+		iter_item.block.statements.is_empty(),
+		"`iterator` takes no block"
+	);
+	if !chain.is_empty() {
+		iter_item.args.verify_unused()?;
+		return Ok((true, chain));
+	}
+	if let Some(val) = iter_item.args.named::<Option<Value>>("Value")? {
+		iter_item.args.verify_unused()?;
+		return Ok((true, vec![val]));
+	}
+	bail!("`iterator` response needs an item type (`=> iterator => T`)")
+}
+
 pub fn lower(
 	attributes: Attributes,
 	service: Item,
@@ -75,31 +106,59 @@ pub fn lower(
 		.collect();
 	let mut methods = Vec::new();
 	let mut lowered = Vec::new();
+	let mut service_throws: Vec<ThrowsEntry> = Vec::new();
 	let mut seen = BTreeSet::new();
 	let mut ids: BTreeMap<u64, Ident> = BTreeMap::new();
 	for statement in statements {
 		let (attrs, method_item, chain) = statement
 			.pop_item()
-			.context("expected `request` or `notification`")?;
+			.context("expected `request`, `notification`, or `throws`")?;
 		let kind_name = method_item
 			.head_name()
-			.ok_or_else(|| anyhow!("expected `request` or `notification`"))?
+			.ok_or_else(|| anyhow!("expected `request`, `notification`, or `throws`"))?
 			.to_owned();
+		if kind_name == "throws" {
+			ensure!(attrs.is_empty(), "`throws` takes no attributes");
+			ensure!(chain.is_empty(), "`throws` takes no `=> type`");
+			ensure!(
+				method_item.block.statements.is_empty(),
+				"`throws` takes no block"
+			);
+			service_throws.extend(parse_throws_args(method_item.args)?);
+			continue;
+		}
 		let Item { args, block, .. } = method_item;
 		let method: Ident = args.arg(0, "method name")?;
 		let label = format!("{kind_name} {method}");
-		let kind = match kind_name.as_str() {
-			"request" => MethodKind::Request {
-				cancel: args.named::<Option<bool>>("cancel")?.unwrap_or(false),
-			},
+		let (kind, response_chain) = match kind_name.as_str() {
+			"request" => {
+				let (stream, resp_chain) = split_response_iterator(chain)
+					.with_context(|| format!("in the response of `{label}`"))?;
+				let cancel_arg = args.named::<Option<bool>>("cancel")?;
+				if stream {
+					ensure!(
+						cancel_arg != Some(false),
+						"`{label}`: streaming response requests are always cancellable"
+					);
+				}
+				let cancel = if stream {
+					true
+				} else {
+					cancel_arg.unwrap_or(false)
+				};
+				(MethodKind::Request { cancel, stream }, resp_chain)
+			}
 			"notification" => {
 				ensure!(chain.is_empty(), "notification {method} has no response");
-				MethodKind::Notification {
-					blocking: args.named::<Option<bool>>("blocking")?.unwrap_or(false),
-				}
+				(
+					MethodKind::Notification {
+						blocking: args.named::<Option<bool>>("blocking")?.unwrap_or(false),
+					},
+					vec![],
+				)
 			}
 			other => bail!(
-				"unknown statement `{other}` in a service, expected `request` or `notification`"
+				"unknown statement `{other}` in a service, expected `request`, `notification`, or `throws`"
 			),
 		};
 		let id: Option<i128> = args.named("id")?;
@@ -118,14 +177,36 @@ pub fn lower(
 		if let Some(other) = ids.insert(id, method.clone()) {
 			bail!("method id {id} is used by both {other} and {method}");
 		}
-		for statement in &block.statements {
-			for v in &statement.items {
-				check_shadowing(v).with_context(|| format!("in `{label}`"))?;
+
+		// Extract any `throws(...)` statements from the method block; keep fields in `field_block`.
+		let mut method_throws: Vec<ThrowsEntry> = Vec::new();
+		let mut field_statements = Vec::new();
+		for stmt in block.statements {
+			if stmt.head().and_then(Item::head_name) == Some("throws") {
+				ensure!(
+					matches!(kind, MethodKind::Request { .. }),
+					"`{label}`: notifications cannot declare `throws(...)`"
+				);
+				let (t_attrs, t_item, t_chain) = stmt.pop_item()?;
+				ensure!(t_attrs.is_empty(), "`throws` takes no attributes");
+				ensure!(t_chain.is_empty(), "`throws` takes no `=> type`");
+				ensure!(t_item.block.statements.is_empty(), "`throws` takes no block");
+				method_throws.extend(parse_throws_args(t_item.args)?);
+			} else {
+				for v in &stmt.items {
+					check_shadowing(v).with_context(|| format!("in `{label}`"))?;
+				}
+				field_statements.push(stmt);
 			}
 		}
-		for v in &chain {
+		for v in &response_chain {
 			check_shadowing(v).with_context(|| format!("in the response of `{label}`"))?;
 		}
+		let field_block = Block {
+			attributes: block.attributes,
+			statements: field_statements,
+			root: block.root,
+		};
 
 		let method_ns: Vec<Ident> = service_ns.iter().cloned().chain([method.clone()]).collect();
 		let path = |item: &str| Path {
@@ -135,14 +216,14 @@ pub fn lower(
 		};
 		let mut defs = vec![Statement::simple(vec![
 			Value::Item(item("def", "Request", Block::default())),
-			Value::Item(Item::simple_builder("container").block(block).build()),
+			Value::Item(Item::simple_builder("container").block(field_block).build()),
 		])];
-		let response = if chain.is_empty() {
+		let response = if response_chain.is_empty() {
 			None
 		} else {
 			defs.push(Statement::simple(
 				std::iter::once(Value::Item(item("def", "Response", exported())))
-					.chain(chain)
+					.chain(response_chain)
 					.collect(),
 			));
 			Some(path("Response"))
@@ -153,6 +234,7 @@ pub fn lower(
 			kind,
 			request: path("Request"),
 			response,
+			throws: method_throws,
 		});
 		lowered.push(Statement {
 			attributes: attrs,
@@ -190,6 +272,7 @@ pub fn lower(
 			name,
 			namespace: ctx.namespace.to_vec(),
 			full_name,
+			throws: service_throws,
 			methods,
 		}),
 		paths: Vec::new(),
