@@ -36,7 +36,7 @@ impl ServiceData {
 #[derive(Debug)]
 pub struct Method {
 	pub name: Ident,
-	pub id: u64,
+	pub id: u32,
 	pub kind: MethodKind,
 	pub request: Path,
 	pub response: Option<Path>,
@@ -146,23 +146,6 @@ pub(crate) fn resolve_plan(
 				"error {} cannot contain `iterator`",
 				data.full_name
 			);
-		}
-	}
-
-	// Reject nested `iterator` inside any response type.
-	for s in services {
-		for m in &s.methods {
-			if let Some(resp) = &m.response {
-				let tid = *type_by_path
-					.get(resp)
-					.ok_or_else(|| anyhow!("no generated type {resp:?}"))?;
-				ensure!(
-					!contains_iterator(types, tid),
-					"service {} method {}: nested `iterator` is not allowed in responses; `iterator` must be top-level (`=> iterator => T`)",
-					s.full_name,
-					m.name
-				);
-			}
 		}
 	}
 

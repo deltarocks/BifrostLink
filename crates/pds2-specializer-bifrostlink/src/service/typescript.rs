@@ -97,7 +97,7 @@ impl<'a> Located<'a> {
 struct Gen {
 	name: String,
 	kind: MethodKind,
-	id: u64,
+	id: u32,
 	request: js::Import,
 	empty: bool,
 	response: Option<js::Import>,
@@ -364,7 +364,7 @@ fn service(
 
 	let constants = methods
 		.iter()
-		.map(|g| quote!($(&g.name): $(format!("{}n", g.id)),));
+		.map(|g| quote!($(&g.name): $(g.id.to_string()),));
 	let signatures = methods.iter().map(signature);
 	let registrations = methods.iter().map(|g| registration(g, call));
 	let calls = methods

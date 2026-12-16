@@ -127,8 +127,8 @@ fn generates_server_and_client() {
 	for expected in [
 		"pub const SERVICE_NAME: &str = \"remowt::Pty\";".to_owned(),
 		format!("pub const SERVICE_ID: u32 = {:#010x};", service_id("remowt::Pty")),
-		"pub const OPEN_SHELL: u64 = 1;".to_owned(),
-		"pub const EXITED: u64 = 3;".to_owned(),
+		"pub const OPEN_SHELL: u32 = 1;".to_owned(),
+		"pub const EXITED: u32 = 3;".to_owned(),
 		"pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static".to_owned(),
 		"fn open_shell(&self, from: C::Address, tunnel:".to_owned(),
 		"rpc.__register_service(SERVICE_ID, SERVICE_NAME);".to_owned(),
@@ -155,8 +155,8 @@ fn generates_typescript_server_and_client() {
 		"import type { Call, Remote, Rpc } from \"../../../pds.ts\";".to_owned(),
 		"export const SERVICE_NAME = \"remowt::Pty\";".to_owned(),
 		format!("export const SERVICE_ID = {:#010x};", service_id("remowt::Pty")),
-		"open_shell: 1n,".to_owned(),
-		"exited: 3n,".to_owned(),
+		"open_shell: 1,".to_owned(),
+		"exited: 3,".to_owned(),
 		"open_shell(from: A, request: pds$remowt$Pty$open_shell$Request.Ty, signal: AbortSignal,): | Promise<pds$remowt$Pty$open_shell$Response.Ty> | pds$remowt$Pty$open_shell$Response.Ty;".to_owned(),
 		"exited(from: A, request: pds$remowt$Pty$exited$Request.Ty,): Promise<void> | void;".to_owned(),
 		"rpc.registerRequest(SERVICE_ID, method.open_shell, true,".to_owned(),
@@ -543,25 +543,17 @@ fn rejects_invalid_throws_and_iterators() {
 	);
 	assert!(e.contains("streaming response requests are always cancellable"), "{e}");
 
-	// Nested iterator in response
-	let e = format!(
-		"{:#}",
-		compile(&format!(
-			"{ERR_NATIVES} def(Bad) => container {{ field(xs) => iterator => u8; }}; service(S) {{ request(a, id: 1) {{}} => Bad; }};"
-		))
-		.unwrap_err()
-	);
-	assert!(e.contains("nested `iterator` is not allowed in responses"), "{e}");
-
-	// Iterator of iterator in response
-	let e = format!(
-		"{:#}",
-		compile(&format!(
-			"{ERR_NATIVES} service(S) {{ request(a, id: 1) {{}} => iterator => iterator => u8; }};"
-		))
-		.unwrap_err()
-	);
-	assert!(e.contains("nested `iterator` is not allowed in responses"), "{e}");
+	// Nested iterator in unary response and inside streaming response items is allowed (pipe-backed).
+	let nested = compile(&format!(
+		"{ERR_NATIVES} def(Nested) => container {{ field(xs) => iterator => u8; }}; service(S) {{ request(a, id: 1) {{}} => Nested; request(b, id: 2) {{}} => iterator => iterator => u8; }};"
+	))
+	.unwrap();
+	let nested_rs = squash(&nested[&PathBuf::from("nested.rs")]);
+	assert!(nested_rs.contains(&squash("pub xs: ::bifrostlink::InputStream<")), "{nested_rs}");
+	let s_rs = squash(&nested[&PathBuf::from("s/mod.rs")]);
+	assert!(s_rs.contains(&squash("sink: ::bifrostlink::ResponseSink<self::b::Response>")), "{s_rs}");
+	let b_resp = squash(&nested[&PathBuf::from("s/b/mod.rs")]);
+	assert!(b_resp.contains(&squash("pub use super::super::u8_iterator as response;")), "{b_resp}");
 
 	// Iterator inside error(...)
 	let e = format!(

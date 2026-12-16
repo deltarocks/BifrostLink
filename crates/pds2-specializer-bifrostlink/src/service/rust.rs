@@ -406,7 +406,7 @@ fn service(
 		.methods
 		.iter()
 		.zip(&methods)
-		.map(|(m, g)| quote!(pub const $(&g.constant): u64 = $(m.id.to_string());));
+		.map(|(m, g)| quote!(pub const $(&g.constant): u32 = $(m.id.to_string());));
 	let signatures = methods.iter().map(signature);
 	let registrations = methods.iter().map(registration);
 	let calls = methods.iter().map(call);

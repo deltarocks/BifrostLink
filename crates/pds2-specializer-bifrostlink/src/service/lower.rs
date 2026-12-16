@@ -108,7 +108,7 @@ pub fn lower(
 	let mut lowered = Vec::new();
 	let mut service_throws: Vec<ThrowsEntry> = Vec::new();
 	let mut seen = BTreeSet::new();
-	let mut ids: BTreeMap<u64, Ident> = BTreeMap::new();
+	let mut ids: BTreeMap<u32, Ident> = BTreeMap::new();
 	for statement in statements {
 		let (attrs, method_item, chain) = statement
 			.pop_item()
@@ -163,7 +163,7 @@ pub fn lower(
 		};
 		let id: Option<i128> = args.named("id")?;
 		let id = id.ok_or_else(|| anyhow!("`{label}` needs an explicit `id: <number>`"))?;
-		let id = u64::try_from(id).map_err(|_| anyhow!("`{label}`: id {id} is not a u64"))?;
+		let id = u32::try_from(id).map_err(|_| anyhow!("`{label}`: id {id} is not a u32"))?;
 		args.verify_unused()
 			.with_context(|| format!("in `{label}`"))?;
 		ensure!(
