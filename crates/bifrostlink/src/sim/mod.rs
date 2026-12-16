@@ -10,8 +10,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::link::TableState;
-use crate::testing::generated::test::pinger;
 use crate::testing::TestConfig;
+use crate::testing::generated::test::pinger;
 use crate::{Config as _, Port, Rpc, Rtt};
 
 mod scenarios;

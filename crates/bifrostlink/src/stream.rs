@@ -568,13 +568,25 @@ mod tests {
 		errors::Server::register_endpoints(ErrorsServer, &b);
 		let client = errors::Client::new(a.remote(2));
 
-		assert_eq!(timeout(WAIT, client.ok_or_service_err(0)).await.unwrap().unwrap(), 42);
+		assert_eq!(
+			timeout(WAIT, client.ok_or_service_err(0))
+				.await
+				.unwrap()
+				.unwrap(),
+			42
+		);
 
-		let err = timeout(WAIT, client.ok_or_service_err(1)).await.unwrap().unwrap_err();
+		let err = timeout(WAIT, client.ok_or_service_err(1))
+			.await
+			.unwrap()
+			.unwrap_err();
 		assert!(matches!(err, errors::Error::Denied(Denied {})), "{err:?}");
 		assert_eq!(err.to_string(), "access denied");
 
-		let err = timeout(WAIT, client.ok_or_service_err(2)).await.unwrap().unwrap_err();
+		let err = timeout(WAIT, client.ok_or_service_err(2))
+			.await
+			.unwrap()
+			.unwrap_err();
 		assert!(
 			matches!(&err, errors::Error::IoFailed(IoFailed { message }) if message == "disk full"),
 			"{err:?}"
@@ -582,7 +594,10 @@ mod tests {
 		assert_eq!(err.to_string(), "io failed: disk full");
 
 		// Panic on server yields RpcError::Internal instead of hanging
-		let err = timeout(WAIT, client.ok_or_service_err(9)).await.unwrap().unwrap_err();
+		let err = timeout(WAIT, client.ok_or_service_err(9))
+			.await
+			.unwrap()
+			.unwrap_err();
 		assert!(
 			matches!(&err, errors::Error::Rpc(RpcError::Internal(m)) if m.contains("panicked")),
 			"{err:?}"
@@ -590,7 +605,10 @@ mod tests {
 
 		// Method-level throws(NotFound) plus inherited protocol & service errors
 		let err = timeout(WAIT, client.lookup(0)).await.unwrap().unwrap_err();
-		assert!(matches!(&err, errors::lookup::Error::NotFound(NotFound { key: 0 })), "{err:?}");
+		assert!(
+			matches!(&err, errors::lookup::Error::NotFound(NotFound { key: 0 })),
+			"{err:?}"
+		);
 		assert_eq!(err.to_string(), "not found: 0");
 
 		let err = timeout(WAIT, client.lookup(1)).await.unwrap().unwrap_err();
@@ -708,24 +726,66 @@ mod tests {
 
 		// Mid-stream typed error after 3 items
 		let mut stream = client.range(10, Some(3));
-		assert_eq!(timeout(WAIT, stream.next()).await.unwrap().unwrap().unwrap(), 0);
-		assert_eq!(timeout(WAIT, stream.next()).await.unwrap().unwrap().unwrap(), 1);
-		assert_eq!(timeout(WAIT, stream.next()).await.unwrap().unwrap().unwrap(), 2);
-		let err = timeout(WAIT, stream.next()).await.unwrap().unwrap().unwrap_err();
-		assert!(matches!(err, streamer::range::Error::NotFound(NotFound { key: 3 })), "{err:?}");
+		assert_eq!(
+			timeout(WAIT, stream.next())
+				.await
+				.unwrap()
+				.unwrap()
+				.unwrap(),
+			0
+		);
+		assert_eq!(
+			timeout(WAIT, stream.next())
+				.await
+				.unwrap()
+				.unwrap()
+				.unwrap(),
+			1
+		);
+		assert_eq!(
+			timeout(WAIT, stream.next())
+				.await
+				.unwrap()
+				.unwrap()
+				.unwrap(),
+			2
+		);
+		let err = timeout(WAIT, stream.next())
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap_err();
+		assert!(
+			matches!(err, streamer::range::Error::NotFound(NotFound { key: 3 })),
+			"{err:?}"
+		);
 		assert!(timeout(WAIT, stream.next()).await.unwrap().is_none());
 
 		// Early drop cancels remote server
 		let small = client.clone().with_stream_window(2);
 		let mut stream = small.range(10_000, None);
-		assert_eq!(timeout(WAIT, stream.next()).await.unwrap().unwrap().unwrap(), 0);
+		assert_eq!(
+			timeout(WAIT, stream.next())
+				.await
+				.unwrap()
+				.unwrap()
+				.unwrap(),
+			0
+		);
 		drop(stream);
 		// Server either saw sink.send Err(StreamClosed) or task was aborted; let's verify another call still works
 		let _ = timeout(Duration::from_millis(200), cancel_rx).await;
 
 		// Disconnect mid-stream yields RpcError::Disconnected
 		let mut stream = small.range(10_000, None);
-		assert_eq!(timeout(WAIT, stream.next()).await.unwrap().unwrap().unwrap(), 0);
+		assert_eq!(
+			timeout(WAIT, stream.next())
+				.await
+				.unwrap()
+				.unwrap()
+				.unwrap(),
+			0
+		);
 		a.remove_direct(2);
 		let mut saw_disconnected = false;
 		while let Some(item) = timeout(WAIT, stream.next()).await.unwrap() {
@@ -774,8 +834,17 @@ mod tests {
 
 		// 4. Early server rejection without reading InputStream
 		let (_tx, rx) = InputStream::channel(4);
-		let err = timeout(WAIT, client.reject_early(rx)).await.unwrap().unwrap_err();
-		assert!(matches!(err, streamer::reject_early::Error::NotFound(NotFound { key: 404 })), "{err:?}");
+		let err = timeout(WAIT, client.reject_early(rx))
+			.await
+			.unwrap()
+			.unwrap_err();
+		assert!(
+			matches!(
+				err,
+				streamer::reject_early::Error::NotFound(NotFound { key: 404 })
+			),
+			"{err:?}"
+		);
 
 		// 5. Bidirectional streaming (lockstep send -> receive)
 		let (tx, rx) = InputStream::channel(4);
@@ -797,7 +866,11 @@ mod tests {
 		streamer::Server::register_endpoints(StreamerServer::default(), &b);
 		link(&a, &hub);
 		link(&hub, &b);
-		timeout(WAIT, a.wait_for_connection_to(3)).await.unwrap().ok().unwrap();
+		timeout(WAIT, a.wait_for_connection_to(3))
+			.await
+			.unwrap()
+			.ok()
+			.unwrap();
 
 		let client = streamer::Client::new(a.remote(3)).with_stream_window(4);
 		let mut stream = client.range(50, None);

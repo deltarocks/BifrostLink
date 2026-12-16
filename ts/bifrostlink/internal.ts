@@ -173,7 +173,10 @@ export function failureToRpcError(failure: RpcFailure.Ty): RpcError {
 		case 'cancelled':
 			return new RpcError('cancelled', 'request cancelled');
 		case 'internal':
-			return new RpcError('internal', `remote internal error: ${failure.value}`);
+			return new RpcError(
+				'internal',
+				`remote internal error: ${failure.value}`,
+			);
 		case 'not_streaming':
 			return new RpcError('not_streaming', 'method is not streaming');
 		case 'protocol':

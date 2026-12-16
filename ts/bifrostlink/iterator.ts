@@ -1,18 +1,10 @@
-import {
-	type Input,
-	Output,
-	PdsError,
-} from '@deltarocks/pds-bytes-runtime';
-import { writeVarint } from '@deltarocks/pds-bytes-runtime/protobuf';
+import { type Input, Output, PdsError } from '@deltarocks/pds-bytes-runtime';
 import { StreamError } from './error.ts';
+import * as IteratorFrame from './generated/IteratorFrame.ts';
 import { decodeBody } from './internal.ts';
 import * as pipes from './pipe/mod.ts';
 import { encodePipePair, pushPump } from './resource.ts';
 import { AsyncQueue, ByteReader } from './stream.ts';
-
-const TAG_ITEM = 0x00;
-const TAG_END = 0x01;
-const TAG_ABORT = 0x02;
 
 const MAX_ITEM_BYTES = 64 * 1024 * 1024;
 const MAX_ABORT_BYTES = 64 * 1024;
@@ -70,55 +62,22 @@ export class Channel<T> implements AsyncIterable<T> {
 	}
 }
 
-function buildFrame(tag: number, payload: Uint8Array): Uint8Array {
-	const header = new Output();
-	header.write(new Uint8Array([tag]));
-	writeVarint(header, BigInt(payload.length));
-	const head = header.into_inner();
-	const out = new Uint8Array(head.length + payload.length);
-	out.set(head, 0);
-	out.set(payload, head.length);
-	return out;
+function encodeFrame(frame: IteratorFrame.Ty): Uint8Array {
+	const out = new Output();
+	IteratorFrame.serialize(frame, out);
+	return out.into_inner();
 }
 
-async function readVarintAsync(reader: ByteReader): Promise<number> {
-	let out = 0n;
-	for (let i = 0; i < 10; i++) {
-		const byte = await reader.byte();
-		if (byte === null) {
-			throw new StreamError('truncated', 'stream truncated inside varint');
-		}
-		out |= BigInt(byte & 0x7f) << BigInt(7 * i);
-		if ((byte & 0x80) === 0) {
-			if (out > BigInt(Number.MAX_SAFE_INTEGER)) {
-				throw new StreamError('protocol', 'varint exceeds safe integer');
-			}
-			return Number(out);
-		}
+function truncateUtf8(s: string, maxBytes: number): string {
+	const encoded = textEncoder.encode(s);
+	if (encoded.length <= maxBytes) {
+		return s;
 	}
-	throw new StreamError('protocol', 'varint overflow in stream frame');
-}
-
-async function readExactOrTruncated(
-	reader: ByteReader,
-	len: number,
-	what: string,
-): Promise<Uint8Array> {
-	if (len === 0) {
-		return new Uint8Array(0);
+	let end = maxBytes;
+	while (end > 0 && (encoded[end] & 0xc0) === 0x80) {
+		end--;
 	}
-	try {
-		return await reader.exact(len);
-	} catch (e) {
-		if (e instanceof Error && e.message === 'unexpected end of stream') {
-			throw new StreamError('truncated', `stream truncated in ${what}`);
-		}
-		throw new StreamError(
-			'io',
-			e instanceof Error ? e.message : String(e),
-			e,
-		);
-	}
+	return textDecoder.decode(encoded.subarray(0, end));
 }
 
 async function pumpInputStream<T>(
@@ -146,18 +105,20 @@ async function pumpInputStream<T>(
 			}
 			const out = new Output();
 			encode(item, out);
-			await writer.write(buildFrame(TAG_ITEM, out.into_inner()));
+			await writer.write(
+				encodeFrame({ kind: 'item', value: out.into_inner() }),
+			);
 		}
 		if (!signal.aborted) {
-			await writer.write(new Uint8Array([TAG_END]));
+			await writer.write(encodeFrame({ kind: 'end' }));
 			await writer.close();
 		}
 	} catch (e) {
 		if (!signal.aborted) {
 			const msg = e instanceof Error ? e.message : String(e);
-			const encoded = textEncoder.encode(msg).subarray(0, MAX_ABORT_BYTES);
+			const clipped = truncateUtf8(msg, MAX_ABORT_BYTES);
 			try {
-				await writer.write(buildFrame(TAG_ABORT, encoded));
+				await writer.write(encodeFrame({ kind: 'abort', value: clipped }));
 				await writer.close();
 			} catch {
 				// peer already closed
@@ -200,7 +161,10 @@ export function deserialize<T>(
 	return {
 		[Symbol.asyncIterator](): AsyncIterator<T> {
 			if (started) {
-				throw new StreamError('protocol', 'InputStream can only be iterated once');
+				throw new StreamError(
+					'protocol',
+					'InputStream can only be iterated once',
+				);
 			}
 			started = true;
 			let reader: ByteReader | null = null;
@@ -238,80 +202,75 @@ export function deserialize<T>(
 							);
 						}
 					}
-					let tag: number | null;
+					let frame: IteratorFrame.Ty | null;
 					try {
-						tag = await reader.byte();
+						frame = await reader.readPds(
+							IteratorFrame.deserialize,
+							MAX_ITEM_BYTES,
+						);
 					} catch (e) {
 						await cleanup();
+						if (
+							e instanceof Error && e.message === 'unexpected end of stream'
+						) {
+							throw new StreamError(
+								'truncated',
+								'stream truncated before end-of-stream',
+							);
+						}
+						if (e instanceof PdsError) {
+							throw new StreamError('protocol', e.message, e);
+						}
 						throw new StreamError(
 							'io',
 							e instanceof Error ? e.message : String(e),
 							e,
 						);
 					}
-					if (tag === null) {
+					if (frame === null) {
 						await cleanup();
 						throw new StreamError(
 							'truncated',
 							'stream truncated before end-of-stream',
 						);
 					}
-					if (tag === TAG_END) {
-						await cleanup();
-						return { value: undefined, done: true };
-					}
-					if (tag === TAG_ABORT) {
-						try {
-							const len = await readVarintAsync(reader);
-							if (len > MAX_ABORT_BYTES) {
-								throw new StreamError('protocol', 'abort reason exceeds limit');
-							}
-							const reasonBytes = await readExactOrTruncated(
-								reader,
-								len,
-								'abort reason',
-							);
-							const reason = textDecoder.decode(reasonBytes);
-							throw new StreamError('aborted', reason);
-						} finally {
+					switch (frame.kind) {
+						case 'end':
 							await cleanup();
-						}
-					}
-					if (tag === TAG_ITEM) {
-						try {
-							const len = await readVarintAsync(reader);
-							if (len > MAX_ITEM_BYTES) {
+							return { value: undefined, done: true };
+						case 'abort': {
+							await cleanup();
+							if (textEncoder.encode(frame.value).length > MAX_ABORT_BYTES) {
 								throw new StreamError(
 									'protocol',
-									`stream item length ${len} exceeds maximum ${MAX_ITEM_BYTES}`,
+									'abort reason exceeds limit',
 								);
 							}
-							const payload = await readExactOrTruncated(
-								reader,
-								len,
-								'item payload',
-							);
-							let item: T;
+							throw new StreamError('aborted', frame.value);
+						}
+						case 'item': {
+							if (frame.value.length > MAX_ITEM_BYTES) {
+								await cleanup();
+								throw new StreamError(
+									'protocol',
+									`stream item length ${frame.value.length} exceeds maximum ${MAX_ITEM_BYTES}`,
+								);
+							}
 							try {
-								item = decodeBody(payload, decode);
+								return {
+									value: decodeBody(frame.value, decode),
+									done: false,
+								};
 							} catch (e) {
+								await cleanup();
 								throw new StreamError(
 									'decode',
 									e instanceof Error ? e.message : String(e),
 									e,
 								);
 							}
-							return { value: item, done: false };
-						} catch (e) {
-							await cleanup();
-							throw e;
 						}
 					}
-					await cleanup();
-					throw new StreamError(
-						'protocol',
-						`unknown stream frame tag 0x${tag.toString(16).padStart(2, '0')}`,
-					);
 				},
 				async return(): Promise<IteratorResult<T, void>> {
 					await cleanup();

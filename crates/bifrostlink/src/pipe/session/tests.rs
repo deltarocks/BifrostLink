@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use rand::rngs::StdRng;
-use rand::{RngExt as _, Rng as _, SeedableRng as _};
+use rand::{Rng as _, RngExt as _, SeedableRng as _};
 
 use super::{CarrierId, Events, Frame, Read, Session, SessionConfig, Write};
 

@@ -14,7 +14,7 @@ use tracing::{debug, warn};
 use super::frame;
 use super::session::{CarrierId, Frame, Read, Session, SessionConfig, Write};
 use super::{PipeCarrier, PipeStream};
-use crate::generated::{PipeCarrierHello, pipe_carrier_hello};
+use crate::generated::{PipeCarrierHello, pipe_carrier_hello, view};
 use crate::internal;
 use crate::outbox::{Addressing, Lane, flow_of};
 use crate::resource::ResourceId;
@@ -25,7 +25,7 @@ pub(crate) const INBAND: CarrierId = 0;
 pub(crate) const INBAND_RANK: u8 = 128;
 const LINGER: Duration = Duration::from_secs(2);
 const OPEN_RETRY: Duration = Duration::from_secs(5);
-const MAX_FRAME_BYTES: u64 = 4 << 20;
+const MAX_FRAME_BYTES: usize = 4 << 20;
 const STREAM_QUEUE: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -162,6 +162,7 @@ impl Shared {
 		rank: u8,
 		usable: bool,
 		stream: PipeStream,
+		mut read_buf: BytesMut,
 	) {
 		let (mut reader, mut writer) = tokio::io::split(stream);
 		let (tx, mut rx) = mpsc::channel::<Frame>(STREAM_QUEUE);
@@ -203,7 +204,7 @@ impl Shared {
 			let shared = Arc::downgrade(self);
 			async move {
 				loop {
-					let bytes = match read_frame(&mut reader).await {
+					let bytes = match read_frame(&mut reader, &mut read_buf).await {
 						Ok(Some(bytes)) => bytes,
 						Ok(None) => break,
 						Err(e) => {
@@ -457,7 +458,7 @@ fn spawn_open<C: Config>(
 				let usable = rpc
 					.upgrade()
 					.is_some_and(|rpc| rpc.read().expect("read").pipe_carrier_usable(name, &peer));
-				shared.attach(name, rank, usable, stream);
+				shared.attach(name, rank, usable, stream, BytesMut::new());
 			}
 			Err(e) => {
 				debug!("pipe carrier {name} to {peer:?} could not open: {e}");
@@ -483,8 +484,11 @@ async fn write_hello(stream: &mut PipeStream, id: ResourceId) -> io::Result<()> 
 	write_frame(stream, &output.into_inner()).await
 }
 
-pub(crate) async fn read_hello(stream: &mut PipeStream) -> io::Result<PipeCarrierHello> {
-	let bytes = read_frame(stream).await?.ok_or_else(|| {
+pub(crate) async fn read_hello(
+	stream: &mut PipeStream,
+	buf: &mut BytesMut,
+) -> io::Result<PipeCarrierHello> {
+	let bytes = read_frame(stream, buf).await?.ok_or_else(|| {
 		io::Error::new(
 			io::ErrorKind::UnexpectedEof,
 			"carrier closed before its hello",
@@ -494,55 +498,92 @@ pub(crate) async fn read_hello(stream: &mut PipeStream) -> io::Result<PipeCarrie
 }
 
 async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
-	let mut len = bytes.len() as u64;
-	let mut prefix = [0u8; 10];
-	let mut n = 0;
-	loop {
-		let byte = (len & 0x7f) as u8;
-		len >>= 7;
-		if len == 0 {
-			prefix[n] = byte;
-			n += 1;
-			break;
-		}
-		prefix[n] = byte | 0x80;
-		n += 1;
-	}
-	writer.write_all(&prefix[..n]).await?;
-	writer.write_all(bytes).await?;
+	let mut output = pds::Output::new();
+	view::carrier_frame::serialize(&bytes, &mut output).map_err(io::Error::other)?;
+	writer.write_all(&output.into_inner()).await?;
 	writer.flush().await
 }
 
-async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Bytes>> {
-	let mut len = 0u64;
-	let mut shift = 0;
+async fn read_frame<R: AsyncRead + Unpin>(
+	reader: &mut R,
+	buf: &mut BytesMut,
+) -> io::Result<Option<Bytes>> {
 	loop {
-		let mut byte = [0u8];
-		if reader.read(&mut byte).await? == 0 {
-			if shift == 0 {
+		if !buf.is_empty() {
+			let mut input = pds::Input::new(buf);
+			match view::carrier_frame::deserialize(&mut input) {
+				Ok(payload) => {
+					let payload_len = payload.len();
+					if payload_len > MAX_FRAME_BYTES {
+						return Err(io::Error::new(
+							io::ErrorKind::InvalidData,
+							"frame too large",
+						));
+					}
+					let consumed = input.offset();
+					let payload_start = consumed - payload_len;
+					let frame = buf.split_to(consumed).freeze();
+					return Ok(Some(frame.slice(payload_start..consumed)));
+				}
+				Err(pds::Error::NotEnoughData) => {
+					let needed = input.needed();
+					if needed.saturating_sub(input.offset()) > MAX_FRAME_BYTES {
+						return Err(io::Error::new(
+							io::ErrorKind::InvalidData,
+							"frame too large",
+						));
+					}
+					let extra = needed.saturating_sub(buf.len()).clamp(4096, 64 * 1024);
+					buf.reserve(extra);
+				}
+				Err(e) => {
+					return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+				}
+			}
+		} else {
+			buf.reserve(4096);
+		}
+		if reader.read_buf(buf).await? == 0 {
+			if buf.is_empty() {
 				return Ok(None);
 			}
 			return Err(io::ErrorKind::UnexpectedEof.into());
 		}
-		len |= u64::from(byte[0] & 0x7f) << shift;
-		if byte[0] & 0x80 == 0 {
-			break;
-		}
-		shift += 7;
-		if shift > 63 {
-			return Err(io::Error::new(
-				io::ErrorKind::InvalidData,
-				"frame length overflow",
-			));
-		}
 	}
-	if len > MAX_FRAME_BYTES {
-		return Err(io::Error::new(
-			io::ErrorKind::InvalidData,
-			"frame too large",
-		));
+}
+
+#[cfg(test)]
+mod tests {
+	use std::io::Cursor;
+
+	use super::*;
+
+	#[tokio::test]
+	async fn carrier_frame_round_trip_coalesced_and_oversized() {
+		let mut wire = Vec::new();
+		write_frame(&mut wire, b"hello").await.unwrap();
+		write_frame(&mut wire, b"world!").await.unwrap();
+
+		// Both frames coalesced in a single buffer: read_frame preserves tail bytes.
+		let mut cursor = Cursor::new(wire);
+		let mut buf = BytesMut::new();
+		assert_eq!(
+			read_frame(&mut cursor, &mut buf).await.unwrap(),
+			Some(Bytes::from_static(b"hello"))
+		);
+		assert!(!buf.is_empty());
+		assert_eq!(
+			read_frame(&mut cursor, &mut buf).await.unwrap(),
+			Some(Bytes::from_static(b"world!"))
+		);
+		assert_eq!(read_frame(&mut cursor, &mut buf).await.unwrap(), None);
+
+		// Oversized length prefix is rejected immediately without allocating payload.
+		let mut oversized = pds::Output::new();
+		pds::protobuf::write_varint(&mut oversized, (MAX_FRAME_BYTES + 1) as u64);
+		let mut cursor = Cursor::new(oversized.into_inner());
+		let mut buf = BytesMut::new();
+		let err = read_frame(&mut cursor, &mut buf).await.unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 	}
-	let mut buf = BytesMut::zeroed(len as usize);
-	reader.read_exact(&mut buf).await?;
-	Ok(Some(buf.freeze()))
 }

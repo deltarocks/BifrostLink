@@ -179,7 +179,10 @@ Deno.test('output streams, credit backpressure, mid-stream errors, and cancellat
 	const stream = small.range({ count: 20n, fail_at: null });
 	await sleep(50);
 	// Generator yields item 5 and blocks awaiting credit before sending item 5 -> produced <= 5
-	assert(produced <= 5, `expected backpressure pause, got produced=${produced}`);
+	assert(
+		produced <= 5,
+		`expected backpressure pause, got produced=${produced}`,
+	);
 	const gotSmall: bigint[] = [];
 	for await (const v of stream) {
 		gotSmall.push(v);

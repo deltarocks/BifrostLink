@@ -1,3 +1,8 @@
+import { Input, Output, PdsError } from '@deltarocks/pds-bytes-runtime';
+import * as CarrierFrame from './generated/CarrierFrame.ts';
+
+const EMPTY = new Uint8Array(0);
+
 export type Duplex = {
 	readable: ReadableStream<Uint8Array>;
 	writable: WritableStream<Uint8Array>;
@@ -136,6 +141,89 @@ export class ByteReader {
 		return out;
 	}
 
+	async readPds<T>(
+		deserialize: (input: Input) => T,
+		maxBytes: number,
+	): Promise<T | null> {
+		while (true) {
+			if (this.#chunk.length === 0) {
+				const { value, done } = await this.#reader.read();
+				if (done) {
+					return null;
+				}
+				if (value.length === 0) {
+					continue;
+				}
+				this.#chunk = value;
+			}
+			const firstInput = new Input(this.#chunk);
+			try {
+				const decoded = deserialize(firstInput);
+				this.#chunk = this.#chunk.subarray(firstInput.offset);
+				return decoded;
+			} catch (e) {
+				if (!(e instanceof PdsError) || e.kind !== 'NotEnoughData') {
+					throw e;
+				}
+				const needed = inputNeeded(firstInput);
+				if (
+					needed - firstInput.offset > maxBytes ||
+					this.#chunk.length >= maxBytes + 16
+				) {
+					throw new PdsError('InvalidValue', 'frame too large');
+				}
+				// Frame straddles chunk boundaries: accumulate into a fresh growable
+				// buffer so previously yielded subarrays are never mutated.
+				let len = this.#chunk.length;
+				const initialCap = Math.min(
+					Math.max(needed, len * 2, 4096),
+					Math.max(len, 256 * 1024),
+				);
+				let buf = new Uint8Array(initialCap);
+				buf.set(this.#chunk, 0);
+				this.#chunk = EMPTY;
+				while (true) {
+					const { value, done } = await this.#reader.read();
+					if (done) {
+						throw new Error('unexpected end of stream');
+					}
+					if (value.length === 0) {
+						continue;
+					}
+					if (len + value.length > buf.length) {
+						const next = new Uint8Array(
+							Math.max(buf.length * 2, len + value.length),
+						);
+						next.set(buf.subarray(0, len), 0);
+						buf = next;
+					}
+					buf.set(value, len);
+					len += value.length;
+					const input = new Input(buf.subarray(0, len));
+					try {
+						const decoded = deserialize(input);
+						this.#chunk = buf.subarray(input.offset, len);
+						return decoded;
+					} catch (inner) {
+						if (
+							!(inner instanceof PdsError) ||
+							inner.kind !== 'NotEnoughData'
+						) {
+							throw inner;
+						}
+						const innerNeeded = inputNeeded(input);
+						if (
+							innerNeeded - input.offset > maxBytes ||
+							len >= maxBytes + 16
+						) {
+							throw new PdsError('InvalidValue', 'frame too large');
+						}
+					}
+				}
+			}
+		}
+	}
+
 	cancel(reason?: unknown): Promise<void> {
 		return this.#reader.cancel(reason);
 	}
@@ -145,48 +233,38 @@ export class ByteReader {
 	}
 }
 
+function inputNeeded(input: Input): number {
+	return 'needed' in input ? (input as Input & { needed: number }).needed : 0;
+}
+
 export const MAX_FRAME_BYTES = 4 << 20;
 
 export function frameBytes(bytes: Uint8Array): Uint8Array {
-	const prefix: number[] = [];
-	let len = bytes.length;
-	while (len >= 0x80) {
-		prefix.push((len & 0x7f) | 0x80);
-		len = Math.floor(len / 128);
-	}
-	prefix.push(len);
-	const out = new Uint8Array(prefix.length + bytes.length);
-	out.set(prefix);
-	out.set(bytes, prefix.length);
-	return out;
+	const out = new Output();
+	CarrierFrame.serialize(bytes, out);
+	return out.into_inner();
 }
 
 export async function readFrame(
 	reader: ByteReader,
 ): Promise<Uint8Array | null> {
-	let len = 0;
-	let scale = 1;
-	let first = true;
-	while (true) {
-		const byte = await reader.byte();
-		if (byte === null) {
-			if (first) {
-				return null;
-			}
-			throw new Error('unexpected end of stream');
-		}
-		first = false;
-		len += (byte & 0x7f) * scale;
-		if ((byte & 0x80) === 0) {
-			break;
-		}
-		scale *= 128;
-		if (scale > 2 ** 63) {
+	let frame: Uint8Array | null;
+	try {
+		frame = await reader.readPds(
+			CarrierFrame.deserialize,
+			MAX_FRAME_BYTES,
+		);
+	} catch (e) {
+		if (e instanceof PdsError && e.kind === 'TooLargeInteger') {
 			throw new Error('frame length overflow');
 		}
+		if (e instanceof PdsError && e.message.includes('frame too large')) {
+			throw new Error('frame too large');
+		}
+		throw e;
 	}
-	if (len > MAX_FRAME_BYTES) {
+	if (frame !== null && frame.length > MAX_FRAME_BYTES) {
 		throw new Error('frame too large');
 	}
-	return await reader.exact(len);
+	return frame;
 }

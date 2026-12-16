@@ -48,7 +48,10 @@ export class RpcError extends Error {
 	readonly body?: Uint8Array;
 
 	constructor(code: RpcErrorCode, message: string, details?: RpcErrorDetails) {
-		super(message, details?.cause !== undefined ? { cause: details.cause } : undefined);
+		super(
+			message,
+			details?.cause !== undefined ? { cause: details.cause } : undefined,
+		);
 		this.code = code;
 		this.errorId = details?.errorId;
 		this.errorName = details?.errorName;

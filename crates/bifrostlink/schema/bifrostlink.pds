@@ -136,6 +136,20 @@ def(PipeCarrierHello) {
 	field(from_offerer) => bool;
 };
 
+def(CarrierFrame) {
+	export;
+} => buffer(Count: varint);
+
+def(IteratorFrame) {
+	export;
+} => union(Tag: u8) {
+	variant(item, match: 0) => buffer(Count: varint);
+
+	variant(end, match: 1);
+
+	variant(abort, match: 2) => pstring(Count: varint);
+};
+
 namespace(bifrostlink) {
 	service(Internal) {
 		notification(add_forwarded, id: 0) {

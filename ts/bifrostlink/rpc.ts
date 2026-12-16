@@ -150,7 +150,6 @@ export type RpcOptions<A> = {
 	): boolean;
 };
 
-const EMPTY_ENCODERS: ReadonlyMap<number, ErrorEncoder> = new Map();
 const EMPTY_DECODERS: ReadonlyMap<number, ErrorDecoder> = new Map();
 
 type Endpoint<A> =
@@ -315,7 +314,9 @@ function decodeThrownError(
 	if (decoder === undefined) {
 		return new RpcError(
 			'unknown_error',
-			`unknown remote error ${thrown.name} (${hex(thrown.id)}): ${thrown.message}`,
+			`unknown remote error ${thrown.name} (${
+				hex(thrown.id)
+			}): ${thrown.message}`,
 			{
 				errorId: thrown.id,
 				errorName: thrown.name,
@@ -329,7 +330,9 @@ function decodeThrownError(
 	} catch (e) {
 		return new RpcError(
 			'malformed_error',
-			`malformed remote error ${thrown.name} (${hex(thrown.id)}): ${thrown.message}`,
+			`malformed remote error ${thrown.name} (${
+				hex(thrown.id)
+			}): ${thrown.message}`,
 			{
 				errorId: thrown.id,
 				errorName: thrown.name,
@@ -2223,7 +2226,9 @@ export class Rpc<A> {
 				if (entry !== undefined) {
 					this.#running.delete(runKey);
 					entry.credits?.close();
-					entry.controller.abort(new RpcError('cancelled', 'request cancelled'));
+					entry.controller.abort(
+						new RpcError('cancelled', 'request cancelled'),
+					);
 				}
 				return;
 			}

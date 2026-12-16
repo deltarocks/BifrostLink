@@ -65,11 +65,7 @@ pub(crate) fn response<A: AddressT>(
 	}
 }
 
-pub(crate) fn response_ok<A: AddressT>(
-	rid: &RequestId,
-	to: &A,
-	body: &[u8],
-) -> OutgoingMessage<A> {
+pub(crate) fn response_ok<A: AddressT>(rid: &RequestId, to: &A, body: &[u8]) -> OutgoingMessage<A> {
 	response(rid, to, &ResponseStatus::Ok(body))
 }
 

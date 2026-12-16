@@ -3,23 +3,22 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use bytes::{Buf, BytesMut};
 use futures::Stream;
 use futures::stream::{self, StreamExt};
-use pds_bytes_runtime::protobuf::write_varint;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::error::{StreamClosed, StreamError, TrySendError};
+use crate::generated::view;
 use crate::pipe::{self, Pipe};
 use crate::{decode_body, pds, resource};
 
-const TAG_ITEM: u8 = 0x00;
-const TAG_END: u8 = 0x01;
-const TAG_ABORT: u8 = 0x02;
-
 const MAX_ITEM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ABORT_BYTES: usize = 64 * 1024;
+const INITIAL_READ_CAP: usize = 8 * 1024;
+const MAX_RETAINED_CAP: usize = 256 * 1024;
 const PIPE_HINT: &str = "bifrostlink:iterator";
 
 type DecodeFn<T> = Arc<dyn Fn(&mut pds::Input<'_>) -> pds::Result<T> + Send + Sync>;
@@ -32,10 +31,7 @@ enum ChannelItem<T> {
 enum InputStreamState<T> {
 	LocalStream(Pin<Box<dyn Stream<Item = T> + Send>>),
 	LocalChannel(mpsc::Receiver<ChannelItem<T>>),
-	RemoteUnconnected {
-		pipe: Pipe,
-		decode: DecodeFn<T>,
-	},
+	RemoteUnconnected { pipe: Pipe, decode: DecodeFn<T> },
 	RemoteStream(Pin<Box<dyn Stream<Item = Result<T, StreamError>> + Send>>),
 	Done,
 }
@@ -181,11 +177,13 @@ impl<T> StreamSender<T> {
 
 	/// Try to send an item without awaiting.
 	pub fn try_send(&self, item: T) -> Result<(), TrySendError<T>> {
-		self.tx.try_send(ChannelItem::Item(item)).map_err(|e| match e {
-			mpsc::error::TrySendError::Full(ChannelItem::Item(v)) => TrySendError::Full(v),
-			mpsc::error::TrySendError::Closed(ChannelItem::Item(v)) => TrySendError::Closed(v),
-			_ => unreachable!(),
-		})
+		self.tx
+			.try_send(ChannelItem::Item(item))
+			.map_err(|e| match e {
+				mpsc::error::TrySendError::Full(ChannelItem::Item(v)) => TrySendError::Full(v),
+				mpsc::error::TrySendError::Closed(ChannelItem::Item(v)) => TrySendError::Closed(v),
+				_ => unreachable!(),
+			})
 	}
 
 	/// Abort the stream with a human-readable reason, notifying the receiver.
@@ -199,40 +197,43 @@ impl<T> StreamSender<T> {
 	}
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+	if s.len() <= max_bytes {
+		return s;
+	}
+	let mut end = max_bytes;
+	while !s.is_char_boundary(end) {
+		end -= 1;
+	}
+	&s[..end]
+}
+
 async fn write_frame<W: AsyncWrite + Unpin>(
 	writer: &mut W,
-	tag: u8,
-	payload: &[u8],
+	frame: &view::IteratorFrame<'_>,
 ) -> std::io::Result<()> {
-	let mut header = pds::Output::new();
-	header.write(&[tag]);
-	write_varint(&mut header, payload.len() as u64);
-	writer.write_all(&header.into_inner()).await?;
-	if !payload.is_empty() {
-		writer.write_all(payload).await?;
-	}
+	let mut out = pds::Output::new();
+	view::iterator_frame::serialize(frame, &mut out).map_err(std::io::Error::other)?;
+	writer.write_all(&out.into_inner()).await?;
 	writer.flush().await
 }
 
 async fn write_end<W: AsyncWrite + Unpin>(writer: &mut W) -> std::io::Result<()> {
-	writer.write_all(&[TAG_END]).await?;
-	writer.flush().await?;
+	write_frame(writer, &view::IteratorFrame::End).await?;
 	writer.shutdown().await
 }
 
 async fn write_abort<W: AsyncWrite + Unpin>(writer: &mut W, reason: &str) -> std::io::Result<()> {
-	let bytes = reason.as_bytes();
-	let clipped = if bytes.len() > MAX_ABORT_BYTES {
-		&bytes[..MAX_ABORT_BYTES]
-	} else {
-		bytes
-	};
-	write_frame(writer, TAG_ABORT, clipped).await?;
+	let clipped = truncate_utf8(reason, MAX_ABORT_BYTES);
+	write_frame(writer, &view::IteratorFrame::Abort(clipped)).await?;
 	writer.shutdown().await
 }
 
-async fn pump_stream<T, E>(local: Pipe, mut stream: Pin<Box<dyn Stream<Item = T> + Send>>, encode: E)
-where
+async fn pump_stream<T, E>(
+	local: Pipe,
+	mut stream: Pin<Box<dyn Stream<Item = T> + Send>>,
+	encode: E,
+) where
 	T: Send + 'static,
 	E: Fn(&T, &mut pds::Output) -> pds::Result<()> + Send + Sync + 'static,
 {
@@ -249,7 +250,8 @@ where
 			let _ = write_abort(&mut io, &format!("encode error: {e}")).await;
 			return;
 		}
-		if let Err(e) = write_frame(&mut io, TAG_ITEM, &output.into_inner()).await {
+		let payload = output.into_inner();
+		if let Err(e) = write_frame(&mut io, &view::IteratorFrame::Item(&payload)).await {
 			debug!("input stream write stopped: {e}");
 			return;
 		}
@@ -277,7 +279,8 @@ where
 					let _ = write_abort(&mut io, &format!("encode error: {e}")).await;
 					return;
 				}
-				if let Err(e) = write_frame(&mut io, TAG_ITEM, &output.into_inner()).await {
+				let payload = output.into_inner();
+				if let Err(e) = write_frame(&mut io, &view::IteratorFrame::Item(&payload)).await {
 					debug!("input stream channel write stopped: {e}");
 					return;
 				}
@@ -291,28 +294,9 @@ where
 	let _ = write_end(&mut io).await;
 }
 
-async fn read_varint_async<R: AsyncRead + Unpin>(reader: &mut R) -> Result<u64, StreamError> {
-	let mut out = 0u64;
-	for i in 0..10 {
-		let mut b = [0u8; 1];
-		match reader.read_exact(&mut b).await {
-			Ok(_) => {}
-			Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-				return Err(StreamError::Truncated);
-			}
-			Err(e) => return Err(StreamError::Io(e)),
-		}
-		out |= u64::from(b[0] & 0x7f) << (7 * i);
-		if b[0] & 0x80 == 0 {
-			return Ok(out);
-		}
-	}
-	Err(StreamError::Protocol("varint overflow in stream frame".into()))
-}
-
 enum RecvState<T> {
 	Init(Pipe, DecodeFn<T>),
-	Reading(BufReader<pipe::PipeStream>, DecodeFn<T>),
+	Reading(pipe::PipeStream, BytesMut, DecodeFn<T>),
 	Done,
 }
 
@@ -321,94 +305,81 @@ fn remote_stream<T: Send + 'static>(
 	decode: DecodeFn<T>,
 ) -> impl Stream<Item = Result<T, StreamError>> + Send {
 	stream::unfold(RecvState::Init(pipe, decode), |state| async move {
-		let (mut reader, decode) = match state {
+		let (mut io, mut buf, decode) = match state {
 			RecvState::Init(pipe, decode) => match pipe.connect().await {
-				Ok(io) => (BufReader::new(io), decode),
+				Ok(io) => (io, BytesMut::with_capacity(INITIAL_READ_CAP), decode),
 				Err(e) => return Some((Err(StreamError::Io(e)), RecvState::Done)),
 			},
-			RecvState::Reading(reader, decode) => (reader, decode),
+			RecvState::Reading(io, buf, decode) => (io, buf, decode),
 			RecvState::Done => return None,
 		};
 
-		let mut tag = [0u8; 1];
-		match reader.read_exact(&mut tag).await {
-			Ok(_) => {}
-			Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-				return Some((Err(StreamError::Truncated), RecvState::Done));
-			}
-			Err(e) => return Some((Err(StreamError::Io(e)), RecvState::Done)),
-		}
-
-		match tag[0] {
-			TAG_END => None,
-			TAG_ABORT => {
-				let len = match read_varint_async(&mut reader).await {
-					Ok(v) => v,
-					Err(e) => return Some((Err(e), RecvState::Done)),
-				};
-				let Ok(len) = usize::try_from(len) else {
-					return Some((
-						Err(StreamError::Protocol("abort reason too large".into())),
-						RecvState::Done,
-					));
-				};
-				if len > MAX_ABORT_BYTES {
-					return Some((
-						Err(StreamError::Protocol("abort reason exceeds limit".into())),
-						RecvState::Done,
-					));
-				}
-				let mut buf = vec![0u8; len];
-				if let Err(e) = reader.read_exact(&mut buf).await {
-					let err = if e.kind() == std::io::ErrorKind::UnexpectedEof {
-						StreamError::Truncated
-					} else {
-						StreamError::Io(e)
+		loop {
+			let mut input = pds::Input::new(&buf);
+			match view::iterator_frame::deserialize(&mut input) {
+				Ok(frame) => {
+					let consumed = input.offset();
+					let outcome = match frame {
+						view::IteratorFrame::End => None,
+						view::IteratorFrame::Abort(reason) => {
+							if reason.len() > MAX_ABORT_BYTES {
+								Some(Err(StreamError::Protocol(
+									"abort reason exceeds limit".into(),
+								)))
+							} else {
+								Some(Err(StreamError::Aborted(reason.to_owned())))
+							}
+						}
+						view::IteratorFrame::Item(payload) => {
+							if payload.len() > MAX_ITEM_BYTES {
+								Some(Err(StreamError::Protocol(format!(
+									"stream item length {} exceeds maximum {MAX_ITEM_BYTES}",
+									payload.len()
+								))))
+							} else {
+								match decode_body(payload, |input| decode(input)) {
+									Ok(item) => Some(Ok(item)),
+									Err(e) => Some(Err(StreamError::Decode(e))),
+								}
+							}
+						}
 					};
-					return Some((Err(err), RecvState::Done));
-				}
-				let reason = String::from_utf8_lossy(&buf).into_owned();
-				Some((Err(StreamError::Aborted(reason)), RecvState::Done))
-			}
-			TAG_ITEM => {
-				let len = match read_varint_async(&mut reader).await {
-					Ok(v) => v,
-					Err(e) => return Some((Err(e), RecvState::Done)),
-				};
-				let Ok(len) = usize::try_from(len) else {
-					return Some((
-						Err(StreamError::Protocol("item length overflow".into())),
-						RecvState::Done,
-					));
-				};
-				if len > MAX_ITEM_BYTES {
-					return Some((
-						Err(StreamError::Protocol(format!(
-							"stream item length {len} exceeds maximum {MAX_ITEM_BYTES}"
-						))),
-						RecvState::Done,
-					));
-				}
-				let mut buf = vec![0u8; len];
-				if let Err(e) = reader.read_exact(&mut buf).await {
-					let err = if e.kind() == std::io::ErrorKind::UnexpectedEof {
-						StreamError::Truncated
-					} else {
-						StreamError::Io(e)
+					buf.advance(consumed);
+					if buf.is_empty() && buf.capacity() > MAX_RETAINED_CAP {
+						buf = BytesMut::with_capacity(INITIAL_READ_CAP);
+					}
+					return match outcome {
+						None => None,
+						Some(Ok(item)) => Some((Ok(item), RecvState::Reading(io, buf, decode))),
+						Some(Err(e)) => Some((Err(e), RecvState::Done)),
 					};
-					return Some((Err(err), RecvState::Done));
 				}
-				match decode_body(&buf, |input| decode(input)) {
-					Ok(item) => Some((Ok(item), RecvState::Reading(reader, decode))),
-					Err(e) => Some((Err(StreamError::Decode(e)), RecvState::Done)),
+				Err(pds::Error::NotEnoughData) => {
+					let needed = input.needed();
+					let payload_needed = needed.saturating_sub(input.offset());
+					if payload_needed > MAX_ITEM_BYTES {
+						return Some((
+							Err(StreamError::Protocol(format!(
+								"stream item length {payload_needed} exceeds maximum {MAX_ITEM_BYTES}"
+							))),
+							RecvState::Done,
+						));
+					}
+					let extra = needed.saturating_sub(buf.len()).clamp(4096, 64 * 1024);
+					buf.reserve(extra);
+					match io.read_buf(&mut buf).await {
+						Ok(0) => return Some((Err(StreamError::Truncated), RecvState::Done)),
+						Ok(_) => {}
+						Err(e) => return Some((Err(StreamError::Io(e)), RecvState::Done)),
+					}
+				}
+				Err(e) => {
+					return Some((
+						Err(StreamError::Protocol(format!("invalid stream frame: {e}"))),
+						RecvState::Done,
+					));
 				}
 			}
-			other => Some((
-				Err(StreamError::Protocol(format!(
-					"unknown stream frame tag {other:#04x}"
-				))),
-				RecvState::Done,
-			)),
 		}
 	})
 }
@@ -455,7 +426,9 @@ pub mod wire {
 				}
 				Ok(())
 			}
-			InputStreamState::RemoteUnconnected { pipe, .. } => pipe::wire::serialize(&pipe, output),
+			InputStreamState::RemoteUnconnected { pipe, .. } => {
+				pipe::wire::serialize(&pipe, output)
+			}
 			InputStreamState::RemoteStream(_) | InputStreamState::Done => {
 				warn!("InputStream cannot be serialized after polling has started");
 				Err(pds::Error::InvalidValue)
@@ -479,5 +452,57 @@ pub mod wire {
 	pub fn size_of<T>(_stream: &InputStream<T>) -> usize {
 		// Nominal upper-bound/placeholder size; pipes are dynamically ticketed on serialize.
 		0
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn iterator_frame_round_trip_and_oversized_shortfall() {
+		let mut out = pds::Output::new();
+		view::iterator_frame::serialize(&view::IteratorFrame::Item(b"hello"), &mut out).unwrap();
+		view::iterator_frame::serialize(&view::IteratorFrame::Abort("boom"), &mut out).unwrap();
+		view::iterator_frame::serialize(&view::IteratorFrame::End, &mut out).unwrap();
+		let wire = out.into_inner();
+
+		let mut input = pds::Input::new(&wire);
+		assert_eq!(
+			view::iterator_frame::deserialize(&mut input).unwrap(),
+			view::IteratorFrame::Item(b"hello")
+		);
+		assert_eq!(
+			view::iterator_frame::deserialize(&mut input).unwrap(),
+			view::IteratorFrame::Abort("boom")
+		);
+		assert_eq!(
+			view::iterator_frame::deserialize(&mut input).unwrap(),
+			view::IteratorFrame::End
+		);
+		assert_eq!(input.remaining(), 0);
+
+		// Oversized length prefix (MAX_ITEM_BYTES + 1) reports exact needed shortfall immediately.
+		let mut oversized = pds::Output::new();
+		oversized.write(&[0x00]); // item tag
+		pds::protobuf::write_varint(&mut oversized, (MAX_ITEM_BYTES + 1) as u64);
+		let bytes = oversized.into_inner();
+		let mut input = pds::Input::new(&bytes);
+		assert!(matches!(
+			view::iterator_frame::deserialize(&mut input),
+			Err(pds::Error::NotEnoughData)
+		));
+		assert_eq!(
+			input.needed().saturating_sub(input.offset()),
+			MAX_ITEM_BYTES + 1
+		);
+	}
+
+	#[test]
+	fn truncate_utf8_respects_char_boundaries() {
+		let s = "ab🦀cd";
+		assert_eq!(truncate_utf8(s, 3), "ab");
+		assert_eq!(truncate_utf8(s, 5), "ab");
+		assert_eq!(truncate_utf8(s, 6), "ab🦀");
 	}
 }

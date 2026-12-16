@@ -2139,10 +2139,9 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 								Some(packet::response_ok(&rid, &sender, &encoded.body)),
 								encoded.parked,
 							),
-							Ok(Err(e)) => (
-								Some(handler_error_packet(&rid, &sender, false, e)),
-								vec![],
-							),
+							Ok(Err(e)) => {
+								(Some(handler_error_packet(&rid, &sender, false, e)), vec![])
+							}
 							Err(join_err) if join_err.is_cancelled() => (None, vec![]),
 							Err(join_err) => {
 								warn!("request handler panicked: {join_err}");
@@ -2172,10 +2171,12 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 					});
 				}
 				(Some(Endpoint::Request { .. }), Some(rid), Some(_)) => {
-					inner
-						.write()
-						.expect("write")
-						.respond_failure(rid, sender, true, RpcFailure::NotStreaming);
+					inner.write().expect("write").respond_failure(
+						rid,
+						sender,
+						true,
+						RpcFailure::NotStreaming,
+					);
 				}
 				(Some(Endpoint::Stream { .. }), Some(rid), Some(0)) => {
 					inner.write().expect("write").respond_failure(
@@ -2212,7 +2213,9 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 						credits.close();
 						{
 							let mut inner = inner.write().expect("write");
-							inner.running_requests.remove(&(sender.clone(), rid.clone()));
+							inner
+								.running_requests
+								.remove(&(sender.clone(), rid.clone()));
 						}
 						let lane = packet::stream_lane(&me, &sender, &rid);
 						let terminal = match result {
@@ -2420,10 +2423,7 @@ impl<C: Config> Remote<C> {
 		let cancel_tx = tx;
 		let guard = StreamCancelGuard::new(
 			Box::new(move || {
-				let _ = cancel_tx.send(RootEvent::CancelRequest {
-					to: cancel_to,
-					rid,
-				});
+				let _ = cancel_tx.send(RootEvent::CancelRequest { to: cancel_to, rid });
 			}),
 			pumps,
 		);
@@ -2783,10 +2783,11 @@ impl<C: Config> Rpc<C> {
 	{
 		let handler: StreamFn<C> =
 			Arc::new(move |from, call, sink| Box::pin(handler(from, call, sink)));
-		self.inner
-			.write()
-			.expect("write")
-			.register_endpoint(service, method, Endpoint::Stream { handler });
+		self.inner.write().expect("write").register_endpoint(
+			service,
+			method,
+			Endpoint::Stream { handler },
+		);
 	}
 
 	#[doc(hidden)]
@@ -2860,7 +2861,8 @@ impl<C: Config> Rpc<C> {
 	) {
 		let rpc = Arc::downgrade(&self.inner);
 		tokio::spawn(async move {
-			let hello = match driver::read_hello(&mut stream).await {
+			let mut read_buf = bytes::BytesMut::new();
+			let hello = match driver::read_hello(&mut stream, &mut read_buf).await {
 				Ok(hello) => hello,
 				Err(e) => {
 					debug!("pipe carrier {name} from {peer:?} sent no hello: {e}");
@@ -2896,7 +2898,7 @@ impl<C: Config> Rpc<C> {
 					})
 			};
 			match found {
-				Some((shared, rank, usable)) => shared.attach(name, rank, usable, stream),
+				Some((shared, rank, usable)) => shared.attach(name, rank, usable, stream, read_buf),
 				None => debug!("pipe carrier {name} for unknown session {key:?}"),
 			}
 		});
@@ -3362,7 +3364,12 @@ mod tests {
 		let refused = timeout(WAIT, client(&a, SEALED).ping(1))
 			.await
 			.expect("refusal reported");
-		assert!(refused.expect_err("refused").to_string().contains("refused"));
+		assert!(
+			refused
+				.expect_err("refused")
+				.to_string()
+				.contains("refused")
+		);
 		let through = timeout(WAIT, client(&a, 3).ping(1))
 			.await
 			.expect("answered");
