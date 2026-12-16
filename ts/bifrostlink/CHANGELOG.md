@@ -2,6 +2,17 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.4] 2026-12-16
+
+### Added features
+
+- Stream and typed errors
+- Nested streams
+
+### Other changes
+
+- perf: Reduce overhead of buffer serialization
+
 ## [v0.3.3] 2026-12-09
 
 ### Added features

@@ -2,6 +2,17 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.4.5] 2026-12-16
+
+### Added features
+
+- Stream and typed errors
+- Nested streams
+
+### Dependencies
+
+- Updated `bifrostlink` to 0.6.5
+
 ## [v0.4.4] 2026-12-09
 
 ### Dependencies
