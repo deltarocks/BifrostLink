@@ -98,7 +98,7 @@ Deno.test('typed errors across protocol, service, method, and unknown errors', a
 			within(
 				a.remote(2).request(
 					test.Errors.SERVICE_ID,
-					999n,
+					999,
 					() => {},
 					() => 0n,
 				),
@@ -158,6 +158,25 @@ Deno.test('output streams, credit backpressure, mid-stream errors, and cancellat
 		},
 		reject_early() {
 			throw new test.NotFound.Error({ key: 404n });
+		},
+		labeled_stream(_from, { label, count }) {
+			return {
+				label,
+				values: (async function* () {
+					for (let i = 0n; i < count; i++) yield i;
+				})(),
+			};
+		},
+		async *stream_of_streams(_from, { groups, per_group }) {
+			for (let g = 0n; g < groups; g++) {
+				const start = g * per_group;
+				yield {
+					label: `group-${g}`,
+					values: (async function* () {
+						for (let i = 0n; i < per_group; i++) yield start + i;
+					})(),
+				};
+			}
 		},
 	}, b);
 	link(a, b);
@@ -259,6 +278,25 @@ Deno.test('input streams and bidirectional streaming in TypeScript', async () =>
 		reject_early() {
 			throw new test.NotFound.Error({ key: 404n });
 		},
+		labeled_stream(_from, { label, count }) {
+			return {
+				label,
+				values: (async function* () {
+					for (let i = 0n; i < count; i++) yield i;
+				})(),
+			};
+		},
+		async *stream_of_streams(_from, { groups, per_group }) {
+			for (let g = 0n; g < groups; g++) {
+				const start = g * per_group;
+				yield {
+					label: `group-${g}`,
+					values: (async function* () {
+						for (let i = 0n; i < per_group; i++) yield start + i;
+					})(),
+				};
+			}
+		},
 	}, b);
 	link(a, b);
 
@@ -296,6 +334,34 @@ Deno.test('input streams and bidirectional streaming in TypeScript', async () =>
 	bidiIn.close();
 	const end = await within(bidiOut.next());
 	assertEquals(end.done, true);
+
+	// 4. Nested iterator inside unary response struct
+	const labeled = await within(
+		client.labeled_stream({ label: 'ts-nested', count: 8n }),
+	);
+	assertEquals(labeled.label, 'ts-nested');
+	const nestedVals: bigint[] = [];
+	for await (const v of labeled.values) {
+		nestedVals.push(v);
+	}
+	assertEquals(nestedVals, [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n]);
+
+	// 5. Nested iterator inside items of a top-level streaming response
+	const outerGroups: Array<[string, bigint[]]> = [];
+	for await (
+		const item of client.stream_of_streams({ groups: 3n, per_group: 3n })
+	) {
+		const vals: bigint[] = [];
+		for await (const v of item.values) {
+			vals.push(v);
+		}
+		outerGroups.push([item.label, vals]);
+	}
+	assertEquals(outerGroups, [
+		['group-0', [0n, 1n, 2n]],
+		['group-1', [3n, 4n, 5n]],
+		['group-2', [6n, 7n, 8n]],
+	]);
 
 	closeAll(a, b);
 });

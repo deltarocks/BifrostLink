@@ -30,9 +30,9 @@ fn envelope(value: &Header<'_>) -> Bytes {
 pub(crate) fn request<A: AddressT>(
 	receiver: &A,
 	service: u32,
-	method: u64,
+	method: u32,
 	rid: Option<&RequestId>,
-	stream_credits: Option<u64>,
+	stream_credits: Option<u32>,
 	body: &[u8],
 ) -> OutgoingMessage<A> {
 	OutgoingMessage {

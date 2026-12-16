@@ -33,7 +33,7 @@ pub enum RootEvent<Address> {
 	GrantStreamCredit {
 		to: Address,
 		rid: RequestId,
-		credits: u64,
+		credits: u32,
 	},
 
 	Forget(Address),

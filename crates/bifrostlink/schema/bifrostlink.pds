@@ -1,25 +1,22 @@
-import("specializer:bytes", u8, u16, u32, bool, void);
+import("specializer:bytes", u8, u16, u32, bool, void, varu32, varu64);
 import("specializer:protodef", container, union, array, option, pstring, buffer);
 
 @view borrow
 def_native(addressIndex);
-
-@scalar u64 @encoding bytes::varint64
-def_native(varint);
 
 @scalar bytes @encoding bytes::raw
 def_native(restBuffer);
 
 def(Address) {
 	export;
-} => buffer(Count: varint);
+} => buffer(Count: varu32);
 
 def(ThrownError) {
 	export;
 } => container {
 	field(id) => u32;
-	field(name) => pstring(Count: varint);
-	field(message) => pstring(Count: varint);
+	field(name) => pstring(Count: varu32);
+	field(message) => pstring(Count: varu32);
 	field(body) => restBuffer;
 };
 
@@ -30,15 +27,15 @@ def(RpcFailure) {
 
 	variant(unknown_method, match: 1);
 
-	variant(bad_request, match: 2) => pstring(Count: varint);
+	variant(bad_request, match: 2) => pstring(Count: varu32);
 
 	variant(cancelled, match: 3);
 
-	variant(internal, match: 4) => pstring(Count: varint);
+	variant(internal, match: 4) => pstring(Count: varu32);
 
 	variant(not_streaming, match: 5);
 
-	variant(protocol, match: 6) => pstring(Count: varint);
+	variant(protocol, match: 6) => pstring(Count: varu32);
 };
 
 def(ResponseStatus) {
@@ -66,14 +63,14 @@ def(Header) {
 		field(sender) => addressIndex;
 		field(receiver) => addressIndex;
 		field(service) => u32;
-		field(method) => varint;
-		field(rid) => option => varint;
-		field(stream_credits) => option => varint;
+		field(method) => varu32;
+		field(rid) => option => varu64;
+		field(stream_credits) => option => varu32;
 		field(body) => restBuffer;
 	};
 
 	variant(response, match: 1) => container {
-		field(rid) => varint;
+		field(rid) => varu64;
 		field(from) => addressIndex;
 		field(to) => addressIndex;
 		field(status) => ResponseStatus;
@@ -83,22 +80,22 @@ def(Header) {
 def(PipeCandidate) {
 	export;
 } => container {
-	field(provider) => pstring(Count: varint);
-	field(ticket) => buffer(Count: varint);
+	field(provider) => pstring(Count: varu32);
+	field(ticket) => buffer(Count: varu32);
 };
 
 def(PipeHandle) {
 	export;
 } => container {
-	field(id) => varint;
-	field(hint) => pstring(Count: varint);
-	field(candidates) => array(Count: varint) => PipeCandidate;
+	field(id) => varu64;
+	field(hint) => pstring(Count: varu32);
+	field(candidates) => array(Count: varu32) => PipeCandidate;
 };
 
 def(PipeData) {
 	export;
 } => container {
-	field(offset) => varint;
+	field(offset) => varu64;
 	field(fin) => bool;
 	field(data) => restBuffer;
 };
@@ -106,11 +103,11 @@ def(PipeData) {
 def(PipeAck) {
 	export;
 } => container {
-	field(offset) => varint;
-	field(limit) => varint;
+	field(offset) => varu64;
+	field(limit) => varu64;
 	field(fin) => bool;
-	field(probe) => option => varint;
-	field(delay) => varint;
+	field(probe) => option => varu64;
+	field(delay) => varu32;
 };
 
 def(PipeFrame) {
@@ -118,36 +115,36 @@ def(PipeFrame) {
 } => union(Tag: u8) {
 	variant(data, match: 0) => PipeData;
 
-	variant(probe, match: 1) => varint;
+	variant(probe, match: 1) => varu64;
 
 	variant(ack, match: 2) => PipeAck;
 
 	variant(stop, match: 3);
 
-	variant(reset, match: 4) => pstring(Count: varint);
+	variant(reset, match: 4) => pstring(Count: varu32);
 
-	variant(blocked, match: 5) => varint;
+	variant(blocked, match: 5) => varu64;
 };
 
 def(PipeCarrierHello) {
 	export;
 } => container {
-	field(id) => varint;
+	field(id) => varu64;
 	field(from_offerer) => bool;
 };
 
 def(CarrierFrame) {
 	export;
-} => buffer(Count: varint);
+} => buffer(Count: varu32);
 
 def(IteratorFrame) {
 	export;
 } => union(Tag: u8) {
-	variant(item, match: 0) => buffer(Count: varint);
+	variant(item, match: 0) => buffer(Count: varu32);
 
 	variant(end, match: 1);
 
-	variant(abort, match: 2) => pstring(Count: varint);
+	variant(abort, match: 2) => pstring(Count: varu32);
 };
 
 namespace(bifrostlink) {
@@ -155,14 +152,14 @@ namespace(bifrostlink) {
 		notification(add_forwarded, id: 0) {
 			field(index) => u16;
 			field(to) => Address;
-			field(rtt) => varint;
-			field(path) => array(Count: varint) => Address;
+			field(rtt) => varu32;
+			field(path) => array(Count: varu32) => Address;
 		};
 
 		notification(update_forwarded, id: 1) {
 			field(index) => u16;
-			field(rtt) => varint;
-			field(path) => array(Count: varint) => Address;
+			field(rtt) => varu32;
+			field(path) => array(Count: varu32) => Address;
 		};
 
 		request(remove_forwarded, id: 2) {
@@ -170,69 +167,69 @@ namespace(bifrostlink) {
 		} => void;
 
 		notification(cancel_request, id: 3) {
-			field(rid) => varint;
+			field(rid) => varu64;
 		};
 
 		notification(resource_dropped, id: 4) {
-			field(id) => varint;
+			field(id) => varu64;
 		};
 
 		notification(pipe_connected, id: 5) {
-			field(id) => varint;
-			field(provider) => pstring(Count: varint);
+			field(id) => varu64;
+			field(provider) => pstring(Count: varu32);
 		};
 
 		notification(pipe_failed, id: 6) {
-			field(id) => varint;
-			field(error) => pstring(Count: varint);
+			field(id) => varu64;
+			field(error) => pstring(Count: varu32);
 		};
 
 		notification(pipe_frame, id: 7) {
-			field(id) => varint;
+			field(id) => varu64;
 			field(from_offerer) => bool;
 			field(frame) => PipeFrame;
 		};
 
 		notification(datagram, id: 8) {
-			field(channel) => varint;
+			field(channel) => varu64;
 			field(payload) => restBuffer;
 		};
 
 		notification(pipe_join, id: 9) {
-			field(token) => buffer(Count: varint);
+			field(token) => buffer(Count: varu32);
 			field(offerer) => bool;
 		};
 
 		notification(pipe_joined, id: 10) {
-			field(token) => buffer(Count: varint);
+			field(token) => buffer(Count: varu32);
 			field(offerer) => bool;
 			field(peer) => Address;
 			field(handle) => option => PipeHandle;
 		};
 
 		notification(pipe_join_failed, id: 11) {
-			field(token) => buffer(Count: varint);
+			field(token) => buffer(Count: varu32);
 			field(offerer) => bool;
-			field(error) => pstring(Count: varint);
+			field(error) => pstring(Count: varu32);
 		};
 
 		notification(pipe_offer, id: 12) {
-			field(token) => buffer(Count: varint);
+			field(token) => buffer(Count: varu32);
 			field(handle) => PipeHandle;
 		};
 
 		notification(pipe_leave, id: 13) {
-			field(token) => buffer(Count: varint);
+			field(token) => buffer(Count: varu32);
 			field(offerer) => bool;
 		};
 
 		notification(pipe_release, id: 14) {
-			field(id) => varint;
+			field(id) => varu64;
 		};
 
 		notification(stream_credit, id: 15) {
-			field(rid) => varint;
-			field(credits) => varint;
+			field(rid) => varu64;
+			field(credits) => varu32;
 		};
 	};
 };

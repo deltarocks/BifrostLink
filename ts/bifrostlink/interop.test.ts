@@ -307,4 +307,31 @@ Deno.test('input, output, and bidirectional iterators cross the language boundar
 	}
 	bidiIn.close();
 	assertEquals((await within(bidiOut.next())).done, true);
+
+	// 7. Nested iterator in unary response from Rust -> TS
+	const labeled = await within(
+		client.labeled_stream({ label: 'from-rust', count: 6n }),
+	);
+	assertEquals(labeled.label, 'from-rust');
+	const nestedVals: bigint[] = [];
+	for await (const v of labeled.values) {
+		nestedVals.push(v);
+	}
+	assertEquals(nestedVals, [0n, 1n, 2n, 3n, 4n, 5n]);
+
+	// 8. Nested iterator inside streaming response items from Rust -> TS
+	const groups: Array<[string, bigint[]]> = [];
+	for await (
+		const item of client.stream_of_streams({ groups: 2n, per_group: 4n })
+	) {
+		const vals: bigint[] = [];
+		for await (const v of item.values) {
+			vals.push(v);
+		}
+		groups.push([item.label, vals]);
+	}
+	assertEquals(groups, [
+		['group-0', [0n, 1n, 2n, 3n]],
+		['group-1', [4n, 5n, 6n, 7n]],
+	]);
 });

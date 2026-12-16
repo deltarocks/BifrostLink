@@ -56,7 +56,7 @@ const UNSTAMPED = { index: 0, at: 0 };
 
 export function request(
 	service: number,
-	method: bigint,
+	method: number,
 	rid: number | null,
 	body: Uint8Array,
 	streamCredits: number | null = null,
@@ -69,7 +69,7 @@ export function request(
 			service,
 			method,
 			rid: rid === null ? null : BigInt(rid),
-			stream_credits: streamCredits === null ? null : BigInt(streamCredits),
+			stream_credits: streamCredits,
 			body,
 		},
 	}, Header.serialize);
@@ -185,7 +185,7 @@ export function failureToRpcError(failure: RpcFailure.Ty): RpcError {
 }
 
 function message<T>(
-	m: bigint,
+	m: number,
 	value: T,
 	serialize: (v: T, o: Output) => void,
 ): Uint8Array {
@@ -201,7 +201,7 @@ export function addForwarded(
 	return message(method.add_forwarded, {
 		index,
 		to,
-		rtt: BigInt(rtt),
+		rtt,
 		path,
 	}, add_forwarded.serialize);
 }
@@ -213,7 +213,7 @@ export function updateForwarded(
 ): Uint8Array {
 	return message(method.update_forwarded, {
 		index,
-		rtt: BigInt(rtt),
+		rtt,
 		path,
 	}, update_forwarded.serialize);
 }
@@ -243,7 +243,7 @@ export function streamCredit(
 ): Uint8Array {
 	return message(
 		method.stream_credit,
-		{ rid: BigInt(rid), credits: BigInt(credits) },
+		{ rid: BigInt(rid), credits },
 		stream_credit.serialize,
 	);
 }
@@ -342,11 +342,11 @@ export function rendezvous(value: Message): Uint8Array {
 	}
 }
 
-export function isDatagram(service: number, m: bigint): boolean {
+export function isDatagram(service: number, m: number): boolean {
 	return service === ID && m === method.datagram;
 }
 
-export function isRoute(m: bigint): boolean {
+export function isRoute(m: number): boolean {
 	return m === method.add_forwarded || m === method.update_forwarded ||
 		m === method.remove_forwarded;
 }
@@ -357,7 +357,7 @@ export function datagramFlow(sender: Key, receiver: Key): Flow {
 
 export function forwardLane(
 	service: number,
-	m: bigint,
+	m: number,
 	sender: Key,
 	receiver: Key,
 	body: Uint8Array,
@@ -395,7 +395,7 @@ export type Incoming =
 	}
 	| { kind: 'remove_forwarded'; index: number }
 	| { kind: 'cancel_request'; rid: bigint }
-	| { kind: 'stream_credit'; rid: bigint; credits: bigint }
+	| { kind: 'stream_credit'; rid: bigint; credits: number }
 	| { kind: 'resource_dropped'; id: ResourceId }
 	| { kind: 'pipe_connected'; id: ResourceId; provider: string }
 	| { kind: 'pipe_failed'; id: ResourceId; error: string }
@@ -403,13 +403,7 @@ export type Incoming =
 	| { kind: 'datagram'; channel: bigint; payload: Uint8Array }
 	| { kind: 'rendezvous'; message: Message };
 
-const U32_MAX = 0xffffffff;
-
-function rtt(value: bigint): number {
-	return value > BigInt(U32_MAX) ? U32_MAX : Number(value);
-}
-
-export function decode(m: bigint, body: Uint8Array): Incoming {
+export function decode(m: number, body: Uint8Array): Incoming {
 	switch (m) {
 		case method.add_forwarded: {
 			const r = decodeBody(body, add_forwarded.deserialize);
@@ -417,7 +411,7 @@ export function decode(m: bigint, body: Uint8Array): Incoming {
 				kind: 'add_forwarded',
 				index: r.index,
 				to: r.to,
-				rtt: rtt(r.rtt),
+				rtt: r.rtt,
 				path: r.path,
 			};
 		}
@@ -426,7 +420,7 @@ export function decode(m: bigint, body: Uint8Array): Incoming {
 			return {
 				kind: 'update_forwarded',
 				index: r.index,
-				rtt: rtt(r.rtt),
+				rtt: r.rtt,
 				path: r.path,
 			};
 		}

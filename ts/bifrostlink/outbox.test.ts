@@ -41,7 +41,7 @@ Deno.test('control lane takes turns with bulk flows', async () => {
 });
 
 function addressed(): Uint8Array {
-	return internal.request(0xdeadbeef, 0n, null, new Uint8Array([1]));
+	return internal.request(0xdeadbeef, 0, null, new Uint8Array([1]));
 }
 
 function indexesOf(message: Uint8Array): [number, number] {

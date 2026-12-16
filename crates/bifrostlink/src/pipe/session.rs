@@ -20,7 +20,7 @@ pub(crate) enum Frame {
 		limit: u64,
 		fin: bool,
 		probe: Option<u64>,
-		delay: u64,
+		delay: u32,
 	},
 	Stop,
 	Reset {
@@ -567,7 +567,14 @@ impl Session {
 				fin,
 				probe,
 				delay,
-			} => self.on_ack(offset, limit, fin, probe, Duration::from_micros(delay), now),
+			} => self.on_ack(
+				offset,
+				limit,
+				fin,
+				probe,
+				Duration::from_micros(u64::from(delay)),
+				now,
+			),
 			Frame::Stop => self.on_stop(),
 			Frame::Blocked { limit } => self.on_blocked(limit, now),
 			Frame::Reset { error } => {
@@ -737,9 +744,9 @@ impl Session {
 			limit,
 			fin,
 			probe: self.probe_answer.take(),
-			delay: self
-				.last_arrival
-				.map_or(0, |arrival| (now - arrival).as_micros() as u64),
+			delay: self.last_arrival.map_or(0, |arrival| {
+				(now - arrival).as_micros().min(u128::from(u32::MAX)) as u32
+			}),
 		};
 		self.ack_needed = false;
 		self.ack_deadline = None;

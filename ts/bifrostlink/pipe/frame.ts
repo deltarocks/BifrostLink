@@ -23,7 +23,7 @@ export function toWire(frame: Frame): PipeFrame.Ty {
 					limit: BigInt(frame.limit),
 					fin: frame.fin,
 					probe: frame.probe === null ? null : BigInt(frame.probe),
-					delay: BigInt(frame.delay),
+					delay: frame.delay,
 				},
 			};
 		case 'stop':
@@ -53,7 +53,7 @@ export function fromWire(frame: PipeFrame.Ty): Frame {
 				limit: Number(frame.value.limit),
 				fin: frame.value.fin,
 				probe: frame.value.probe === null ? null : Number(frame.value.probe),
-				delay: Number(frame.value.delay),
+				delay: frame.value.delay,
 			};
 		case 'stop':
 			return { kind: 'stop' };

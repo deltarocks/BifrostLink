@@ -1,9 +1,6 @@
-import("specializer:bytes", u8, bool);
+import("specializer:bytes", u8, bool, varu32, varu64);
 import("specializer:protodef", container, union, array, option, pstring);
 import("specializer:bifrostlink", resource, pipe, iterator);
-
-@scalar u64 @encoding bytes::varint64
-def_native(varint);
 
 namespace(test) {
 	@display("access denied")
@@ -11,46 +8,46 @@ namespace(test) {
 
 	@display("io failed: {message}")
 	error(IoFailed) {
-		field(message) => pstring(Count: varint);
+		field(message) => pstring(Count: varu32);
 	};
 
 	@display("not found: {key}")
 	error(NotFound) {
-		field(key) => varint;
+		field(key) => varu64;
 	};
 
 	error(FutureError) {
-		field(detail) => pstring(Count: varint);
+		field(detail) => pstring(Count: varu32);
 	};
 
 	throws(Denied);
 
 	service(Pinger) {
 		request(ping, id: 1, cancel: true) {
-			field(value) => varint;
-		} => varint;
+			field(value) => varu64;
+		} => varu64;
 
 		notification(seen, id: 2, blocking: true) {
-			field(value) => varint;
+			field(value) => varu64;
 		};
 	};
 
 	service(Giver) {
 		notification(give, id: 1) {
-			field(res) => resource => varint;
+			field(res) => resource => varu64;
 		};
 
 		notification(give_many, id: 2) {
-			field(res) => array(Count: varint) => resource => varint;
+			field(res) => array(Count: varu32) => resource => varu64;
 		};
 	};
 
 	service(Taker) {
 		request(take, id: 1) {
-			field(res) => resource => varint;
-		} => varint;
+			field(res) => resource => varu64;
+		} => varu64;
 
-		request(ask, id: 2) {} => resource => varint;
+		request(ask, id: 2) {} => resource => varu64;
 	};
 
 	def(Stdio) {
@@ -66,30 +63,30 @@ namespace(test) {
 
 		request(echo, id: 1) {
 			field(io) => pipe;
-		} => varint;
+		} => varu64;
 
 		request(ignore, id: 2) {
 			field(io) => pipe;
-		} => varint;
+		} => varu64;
 
 		request(hold, id: 3) {
 			field(io) => pipe;
-		} => varint;
+		} => varu64;
 
 		request(spawn, id: 4) {
 			field(stdin) => Stdio;
-		} => varint;
+		} => varu64;
 
 		request(offer, id: 5) {} => pipe;
 
 		request(drain, id: 6) {
 			field(io) => pipe;
-		} => varint;
+		} => varu64;
 
 		request(send, id: 7) {
 			field(io) => pipe;
-			field(len) => varint;
-		} => varint;
+			field(len) => varu64;
+		} => varu64;
 	};
 
 	service(Errors) {
@@ -97,38 +94,55 @@ namespace(test) {
 
 		request(ok_or_service_err, id: 1) {
 			field(mode) => u8;
-		} => varint;
+		} => varu64;
 
 		request(lookup, id: 2) {
-			field(key) => varint;
+			field(key) => varu64;
 			throws(NotFound);
-		} => varint;
+		} => varu64;
 
 		request(unknown_err, id: 3) {
 			throws(FutureError);
-		} => varint;
+		} => varu64;
+	};
+
+	def(LabeledStream) {
+		export;
+	} => container {
+		field(label) => pstring(Count: varu32);
+		field(values) => iterator => varu64;
 	};
 
 	service(Streamer) {
 		throws(IoFailed);
 
 		request(range, id: 1) {
-			field(count) => varint;
-			field(fail_at) => option => varint;
+			field(count) => varu64;
+			field(fail_at) => option => varu64;
 			throws(NotFound);
-		} => iterator => varint;
+		} => iterator => varu64;
 
 		request(sum, id: 2) {
-			field(values) => iterator => varint;
-		} => varint;
+			field(values) => iterator => varu64;
+		} => varu64;
 
 		request(echo_stream, id: 3) {
-			field(values) => iterator => varint;
-		} => iterator => varint;
+			field(values) => iterator => varu64;
+		} => iterator => varu64;
 
 		request(reject_early, id: 4) {
-			field(values) => iterator => varint;
+			field(values) => iterator => varu64;
 			throws(NotFound);
-		} => varint;
+		} => varu64;
+
+		request(labeled_stream, id: 5) {
+			field(label) => pstring(Count: varu32);
+			field(count) => varu64;
+		} => LabeledStream;
+
+		request(stream_of_streams, id: 6) {
+			field(groups) => varu64;
+			field(per_group) => varu64;
+		} => iterator => LabeledStream;
 	};
 };

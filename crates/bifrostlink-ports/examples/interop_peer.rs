@@ -255,6 +255,36 @@ impl streamer::Server<Link> for Arc<Peer> {
 	) -> Result<u64, streamer::reject_early::Error> {
 		Err(NotFound { key: 404 }.into())
 	}
+	async fn labeled_stream(
+		&self,
+		_from: Address,
+		label: String,
+		count: u64,
+	) -> Result<generated::test::LabeledStream, streamer::labeled_stream::Error> {
+		Ok(generated::test::LabeledStream {
+			label,
+			values: InputStream::from_iter(0..count),
+		})
+	}
+	async fn stream_of_streams(
+		&self,
+		_from: Address,
+		groups: u64,
+		per_group: u64,
+		sink: ResponseSink<generated::test::LabeledStream>,
+	) -> Result<(), streamer::stream_of_streams::Error> {
+		for g in 0..groups {
+			let start = g * per_group;
+			let item = generated::test::LabeledStream {
+				label: format!("group-{g}"),
+				values: InputStream::from_iter(start..start + per_group),
+			};
+			if sink.send(item).await.is_err() {
+				return Ok(());
+			}
+		}
+		Ok(())
+	}
 }
 
 fn address(arg: Option<String>) -> Address {

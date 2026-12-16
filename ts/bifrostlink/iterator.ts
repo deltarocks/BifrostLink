@@ -139,7 +139,7 @@ export function serialize<T>(
 	if (pair === null) {
 		throw new PdsError(
 			'InvalidValue',
-			'an InputStream can only be serialized inside a bifrostlink request',
+			'an InputStream can only be serialized inside a bifrostlink message',
 		);
 	}
 	const [local, remote] = pair;

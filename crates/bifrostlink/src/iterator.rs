@@ -404,7 +404,7 @@ pub mod wire {
 		match state {
 			InputStreamState::LocalStream(s) => {
 				let Some((local, remote)) = resource::make_pipe_pair(PIPE_HINT) else {
-					warn!("InputStream can only be serialized inside a bifrostlink request");
+					warn!("InputStream can only be serialized inside a bifrostlink message");
 					return Err(pds::Error::InvalidValue);
 				};
 				pipe::wire::serialize(&remote, output)?;
@@ -416,7 +416,7 @@ pub mod wire {
 			}
 			InputStreamState::LocalChannel(rx) => {
 				let Some((local, remote)) = resource::make_pipe_pair(PIPE_HINT) else {
-					warn!("InputStream can only be serialized inside a bifrostlink request");
+					warn!("InputStream can only be serialized inside a bifrostlink message");
 					return Err(pds::Error::InvalidValue);
 				};
 				pipe::wire::serialize(&remote, output)?;

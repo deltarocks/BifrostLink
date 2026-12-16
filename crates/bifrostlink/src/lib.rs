@@ -71,7 +71,7 @@ pub const INTERNAL_SERVICE_ID: u32 = internal::ID;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Transit {
-	Request { service: u32, method: u64 },
+	Request { service: u32, method: u32 },
 	Response,
 }
 

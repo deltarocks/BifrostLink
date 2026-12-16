@@ -132,7 +132,7 @@ function local(to: Key): Addressing {
 }
 
 export type Transit =
-	| { kind: 'request'; service: number; method: bigint }
+	| { kind: 'request'; service: number; method: number }
 	| { kind: 'response' };
 
 export type RpcOptions<A> = {
@@ -519,7 +519,11 @@ export class Call<A> {
 	}
 
 	encode(serialize: (output: Output) => void): Encoded {
-		return encodeWith(this.#fromBytes, serialize, null);
+		return encodeWith(
+			this.#fromBytes,
+			serialize,
+			(hint) => this.#rpc.pipePair(hint),
+		);
 	}
 }
 
@@ -544,7 +548,7 @@ export class Remote<A> {
 
 	request<T>(
 		service: number,
-		method: bigint,
+		method: number,
 		serialize: (output: Output) => void,
 		deserialize: (input: Input) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
@@ -563,7 +567,7 @@ export class Remote<A> {
 
 	requestStream<T>(
 		service: number,
-		method: bigint,
+		method: number,
 		serialize: (output: Output) => void,
 		deserialize: (input: Input) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
@@ -583,7 +587,7 @@ export class Remote<A> {
 
 	notify(
 		service: number,
-		method: bigint,
+		method: number,
 		serialize: (output: Output) => void,
 	): void {
 		this.rpc.__notify(this.address, service, method, serialize);
@@ -636,6 +640,7 @@ export class Rpc<A> {
 	#options: RpcOptions<A>;
 	#processing = false;
 	#closed = false;
+	#closeAbort = new AbortController();
 	#reachability = new Set<(address: A, reachable: boolean) => void>();
 	readonly #host: SessionHost;
 
@@ -934,7 +939,7 @@ export class Rpc<A> {
 		this.#services.set(id, name);
 	}
 
-	#registerEndpoint(service: number, method: bigint, endpoint: Endpoint<A>) {
+	#registerEndpoint(service: number, method: number, endpoint: Endpoint<A>) {
 		const key = `${service}:${method}`;
 		if (this.#endpoints.has(key)) {
 			throw new Error(
@@ -946,7 +951,7 @@ export class Rpc<A> {
 
 	registerRequest(
 		service: number,
-		method: bigint,
+		method: number,
 		cancellable: boolean,
 		errorEncoders: ReadonlyMap<number, ErrorEncoder>,
 		handler: RequestHandler<A>,
@@ -961,7 +966,7 @@ export class Rpc<A> {
 
 	registerStream<T>(
 		service: number,
-		method: bigint,
+		method: number,
 		errorEncoders: ReadonlyMap<number, ErrorEncoder>,
 		handler: StreamHandler<A, T>,
 		encodeItem: (item: T, output: Output) => void,
@@ -976,7 +981,7 @@ export class Rpc<A> {
 
 	registerNotification(
 		service: number,
-		method: bigint,
+		method: number,
 		blocking: boolean,
 		handler: NotificationHandler<A>,
 	): void {
@@ -1064,6 +1069,7 @@ export class Rpc<A> {
 			return;
 		}
 		this.#closed = true;
+		this.#closeAbort.abort(new RpcError('disconnected', 'rpc is closed'));
 		const incoming = this.#incoming;
 		this.#incoming = [];
 		for (const [, , done] of incoming) {
@@ -1152,7 +1158,7 @@ export class Rpc<A> {
 	__request<T>(
 		to: A,
 		service: number,
-		method: bigint,
+		method: number,
 		serialize: (output: Output) => void,
 		deserialize: (input: Input) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
@@ -1218,7 +1224,7 @@ export class Rpc<A> {
 	__requestStream<T>(
 		to: A,
 		service: number,
-		method: bigint,
+		method: number,
 		serialize: (output: Output) => void,
 		deserialize: (input: Input) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
@@ -1320,7 +1326,7 @@ export class Rpc<A> {
 	__notify(
 		to: A,
 		service: number,
-		method: bigint,
+		method: number,
 		serialize: (output: Output) => void,
 	): void {
 		if (this.#closed) {
@@ -1335,7 +1341,7 @@ export class Rpc<A> {
 		);
 		const message = internal.request(service, method, null, encoded.body, null);
 		this.#registerResources(toKey, encoded.parked);
-		this.#startPumps(encoded.pumps, new AbortController().signal);
+		this.#startPumps(encoded.pumps, this.#closeAbort.signal);
 		this.#deliver(toKey, message, { resources: encoded.parked });
 	}
 
@@ -2236,7 +2242,7 @@ export class Rpc<A> {
 				const runKey = `${incoming.rid}:${source}`;
 				const entry = this.#running.get(runKey);
 				if (entry?.credits !== undefined) {
-					entry.credits.grant(Number(incoming.credits));
+					entry.credits.grant(incoming.credits);
 				}
 				return;
 			}
@@ -2537,7 +2543,7 @@ export class Rpc<A> {
 				});
 				return;
 			}
-			if (streamCredits === 0n) {
+			if (streamCredits === 0) {
 				this.#respondFailure(rid, senderKey, true, {
 					kind: 'protocol',
 					value: 'initial stream_credits must be > 0',
@@ -2549,7 +2555,7 @@ export class Rpc<A> {
 				sender,
 				senderKey,
 				rid,
-				Number(streamCredits),
+				streamCredits,
 				call,
 			);
 			return;
@@ -2631,6 +2637,7 @@ export class Rpc<A> {
 			}
 			if (!failed && encoded !== null) {
 				this.#registerResources(senderKey, encoded.parked);
+				this.#startPumps(encoded.pumps, this.#closeAbort.signal);
 				this.#deliver(senderKey, internal.responseOk(rid, encoded.body));
 			} else {
 				this.#deliver(
@@ -2682,6 +2689,7 @@ export class Rpc<A> {
 						endpoint.encodeItem(step.value, output)
 					);
 					this.#registerResources(senderKey, encoded.parked);
+					this.#startPumps(encoded.pumps, this.#closeAbort.signal);
 					this.#deliver(
 						senderKey,
 						internal.responseItem(rid, encoded.body),

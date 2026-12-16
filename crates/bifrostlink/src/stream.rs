@@ -20,7 +20,7 @@ use crate::{Config, decode_body, pds};
 pub const DEFAULT_STREAM_WINDOW: u32 = 32;
 
 struct CreditState {
-	credits: u64,
+	credits: u32,
 	closed: bool,
 }
 
@@ -30,7 +30,7 @@ pub(crate) struct StreamCredits {
 }
 
 impl StreamCredits {
-	pub(crate) fn new(initial: u64) -> Self {
+	pub(crate) fn new(initial: u32) -> Self {
 		Self {
 			state: Mutex::new(CreditState {
 				credits: initial,
@@ -40,7 +40,7 @@ impl StreamCredits {
 		}
 	}
 
-	pub(crate) fn grant(&self, credits: u64) {
+	pub(crate) fn grant(&self, credits: u32) {
 		if credits == 0 {
 			return;
 		}
@@ -264,7 +264,7 @@ struct ActiveStream<T, E> {
 	pipes: Arc<dyn PipeHost>,
 	window: u32,
 	consumed: u32,
-	grant: Box<dyn Fn(u64) + Send + Sync>,
+	grant: Box<dyn Fn(u32) + Send + Sync>,
 	guard: StreamCancelGuard,
 }
 
@@ -296,7 +296,7 @@ impl<T, E> OutputStream<T, E> {
 		make_drop: MakeDropFn,
 		pipes: Arc<dyn PipeHost>,
 		window: u32,
-		grant: Box<dyn Fn(u64) + Send + Sync>,
+		grant: Box<dyn Fn(u32) + Send + Sync>,
 		guard: StreamCancelGuard,
 	) -> Self {
 		Self {
@@ -401,7 +401,7 @@ impl<T, E: From<RpcError>> Stream for OutputStream<T, E> {
 							if active.consumed >= threshold {
 								let n = active.consumed;
 								active.consumed = 0;
-								(active.grant)(u64::from(n));
+								(active.grant)(n);
 							}
 							Poll::Ready(Some(Ok(item)))
 						}
@@ -559,6 +559,38 @@ mod tests {
 			_values: InputStream<u64>,
 		) -> Result<u64, streamer::reject_early::Error> {
 			Err(NotFound { key: 404 }.into())
+		}
+
+		async fn labeled_stream(
+			&self,
+			_from: u32,
+			label: String,
+			count: u64,
+		) -> Result<test::LabeledStream, streamer::labeled_stream::Error> {
+			Ok(test::LabeledStream {
+				label,
+				values: InputStream::from_iter(0..count),
+			})
+		}
+
+		async fn stream_of_streams(
+			&self,
+			_from: u32,
+			groups: u64,
+			per_group: u64,
+			sink: ResponseSink<test::LabeledStream>,
+		) -> Result<(), streamer::stream_of_streams::Error> {
+			for g in 0..groups {
+				let start = g * per_group;
+				let item = test::LabeledStream {
+					label: format!("group-{g}"),
+					values: InputStream::from_iter(start..start + per_group),
+				};
+				if sink.send(item).await.is_err() {
+					return Ok(());
+				}
+			}
+			Ok(())
 		}
 	}
 
@@ -891,5 +923,44 @@ mod tests {
 			rx.next().await.unwrap().unwrap_err(),
 			StreamError::Aborted(ref s) if s == "stopped"
 		));
+	}
+
+	#[tokio::test]
+	async fn nested_response_iterators_work_in_unary_and_streaming_responses() {
+		let (a, b) = linked();
+		streamer::Server::register_endpoints(StreamerServer::default(), &b);
+		let client = streamer::Client::new(a.remote(2));
+
+		// 1. Nested iterator inside a unary response struct
+		let mut labeled = timeout(WAIT, client.labeled_stream("hello".into(), 10))
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(labeled.label, "hello");
+		let mut got = Vec::new();
+		while let Some(v) = timeout(WAIT, labeled.values.next()).await.unwrap() {
+			got.push(v.unwrap());
+		}
+		assert_eq!(got, (0..10u64).collect::<Vec<_>>());
+
+		// 2. Nested iterator inside items of a top-level streaming response
+		let mut outer = client.stream_of_streams(3, 4);
+		let mut groups = Vec::new();
+		while let Some(item) = timeout(WAIT, outer.next()).await.unwrap() {
+			let mut item = item.unwrap();
+			let mut vals = Vec::new();
+			while let Some(v) = timeout(WAIT, item.values.next()).await.unwrap() {
+				vals.push(v.unwrap());
+			}
+			groups.push((item.label, vals));
+		}
+		assert_eq!(
+			groups,
+			vec![
+				("group-0".to_owned(), vec![0, 1, 2, 3]),
+				("group-1".to_owned(), vec![4, 5, 6, 7]),
+				("group-2".to_owned(), vec![8, 9, 10, 11]),
+			]
+		);
 	}
 }

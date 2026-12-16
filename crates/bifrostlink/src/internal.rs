@@ -21,7 +21,7 @@ pub(crate) use crate::generated::bifrostlink::internal::{SERVICE_ID as ID, SERVI
 
 fn message<A: AddressT, T>(
 	to: &A,
-	method: u64,
+	method: u32,
 	value: &T,
 	serialize: fn(&T, &mut pds::Output) -> pds::Result<()>,
 ) -> OutgoingMessage<A> {
@@ -40,7 +40,7 @@ pub(crate) fn add_forwarded<A: AddressT>(
 	let value = add_forwarded::Request {
 		index,
 		to: encode_address(to),
-		rtt: rtt.0.into(),
+		rtt: rtt.0,
 		path: path.iter().map(encode_address).collect(),
 	};
 	message(
@@ -59,7 +59,7 @@ pub(crate) fn update_forwarded<A: AddressT>(
 ) -> OutgoingMessage<A> {
 	let value = update_forwarded::Request {
 		index,
-		rtt: rtt.0.into(),
+		rtt: rtt.0,
 		path: path.iter().map(encode_address).collect(),
 	};
 	message(
@@ -102,7 +102,7 @@ pub(crate) fn cancel_request<A: AddressT>(to: &A, rid: &RequestId) -> OutgoingMe
 pub(crate) fn stream_credit<A: AddressT>(
 	to: &A,
 	rid: &RequestId,
-	credits: u64,
+	credits: u32,
 ) -> OutgoingMessage<A> {
 	let value = stream_credit::Request {
 		rid: rid.0,
@@ -257,14 +257,14 @@ pub(crate) fn rendezvous<A: AddressT>(to: &A, value: &Message<A>) -> OutgoingMes
 	}
 }
 
-pub(crate) fn is_route(method: u64) -> bool {
+pub(crate) fn is_route(method: u32) -> bool {
 	matches!(
 		method,
 		method::ADD_FORWARDED | method::UPDATE_FORWARDED | method::REMOVE_FORWARDED
 	)
 }
 
-pub(crate) fn is_datagram(service: u32, method: u64) -> bool {
+pub(crate) fn is_datagram(service: u32, method: u32) -> bool {
 	service == SERVICE_ID && method == method::DATAGRAM
 }
 
@@ -274,7 +274,7 @@ pub(crate) fn datagram_flow(sender: &impl Hash, receiver: &impl Hash) -> Flow {
 
 pub(crate) fn forward_lane(
 	service: u32,
-	method: u64,
+	method: u32,
 	sender: &impl Hash,
 	receiver: &impl Hash,
 	body: &[u8],
@@ -316,7 +316,7 @@ pub(crate) enum Incoming<A> {
 	},
 	StreamCredit {
 		rid: RequestId,
-		credits: u64,
+		credits: u32,
 	},
 	ResourceDropped {
 		id: ResourceId,
@@ -341,15 +341,15 @@ pub(crate) enum Incoming<A> {
 	Rendezvous(Message<A>),
 }
 
-fn rtt(value: u64) -> Rtt {
-	Rtt(u32::try_from(value).unwrap_or(u32::MAX))
+fn rtt(value: u32) -> Rtt {
+	Rtt(value)
 }
 
 fn path<A: AddressT>(path: &[Vec<u8>]) -> pds::Result<Vec<A>> {
 	path.iter().map(|a| decode_address(a)).collect()
 }
 
-pub(crate) fn decode<A: AddressT>(method: u64, body: &Bytes) -> pds::Result<Incoming<A>> {
+pub(crate) fn decode<A: AddressT>(method: u32, body: &Bytes) -> pds::Result<Incoming<A>> {
 	Ok(match method {
 		method::ADD_FORWARDED => {
 			let r = decode_body(body, add_forwarded::request::deserialize)?;

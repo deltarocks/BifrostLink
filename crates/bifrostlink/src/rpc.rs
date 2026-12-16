@@ -103,7 +103,7 @@ pub(crate) struct RpcInner<C: Config> {
 	tx: Sender<RootEvent<C::Address>>,
 	connections: Vec<Connection<C::Address>>,
 	services: HashMap<u32, &'static str>,
-	endpoints: HashMap<(u32, u64), Endpoint<C>>,
+	endpoints: HashMap<(u32, u32), Endpoint<C>>,
 	// TODO: Should requester to be a second map key here?
 	running_requests: HashMap<(C::Address, RequestId), RunningRequest>,
 
@@ -418,7 +418,7 @@ enum PendingResponse<C: Config> {
 	},
 	Stream {
 		target: C::Address,
-		credits_left: u64,
+		credits_left: u32,
 		events: Sender<StreamEvent>,
 	},
 }
@@ -470,11 +470,16 @@ fn encode_with_rpc<C: Config>(
 	}
 }
 
-fn encode_response(
+fn encode_response<C: Config>(
+	rpc: &Weak<RwLock<RpcInner<C>>>,
 	destination: Vec<u8>,
 	serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
 ) -> Result<Encoded, HandlerError> {
-	let (body, parked, pumps) = resource::with_encode(destination, None, || {
+	let pipe_pair = rpc.upgrade().map(|inner| {
+		let rpc = Rpc { inner };
+		Box::new(move |hint: &str| rpc.pipe_pair(hint)) as resource::PipePairFn
+	});
+	let (body, parked, pumps) = resource::with_encode(destination, pipe_pair, || {
 		let mut output = pds::Output::new();
 		serialize(&mut output).map(|()| output.into_inner())
 	});
@@ -515,7 +520,7 @@ impl<C: Config> RawSinkImpl<C> {
 		&self,
 		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
 	) -> Result<(), StreamClosed> {
-		let encoded = match encode_response(encode_address(&self.peer), serialize) {
+		let encoded = match encode_response(&self.rpc, encode_address(&self.peer), serialize) {
 			Ok(encoded) => encoded,
 			Err(e) => {
 				warn!("failed to encode stream item for {:?}: {e:?}", self.peer);
@@ -527,6 +532,7 @@ impl<C: Config> RawSinkImpl<C> {
 			for (_, cleanup) in encoded.parked {
 				cleanup();
 			}
+			drop(encoded.pumps);
 			return Err(StreamClosed);
 		};
 		if !encoded.parked.is_empty() {
@@ -541,7 +547,9 @@ impl<C: Config> RawSinkImpl<C> {
 		let lane = packet::stream_lane(&self.me, &self.peer, &self.rid);
 		self.tx
 			.send(RootEvent::OutgoingOnLane { out, lane })
-			.map_err(|_| StreamClosed)
+			.map_err(|_| StreamClosed)?;
+		let _ = spawn_pumps(encoded.pumps);
+		Ok(())
 	}
 }
 
@@ -598,7 +606,7 @@ impl<C: Config> Call<C> {
 		&self,
 		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
 	) -> Result<Encoded, HandlerError> {
-		encode_response(encode_address(&self.from), serialize)
+		encode_response(&self.rpc, encode_address(&self.from), serialize)
 	}
 }
 
@@ -655,7 +663,7 @@ impl<C: Config> RpcInner<C> {
 			}
 		}
 	}
-	fn register_endpoint(&mut self, service: u32, method: u64, endpoint: Endpoint<C>) {
+	fn register_endpoint(&mut self, service: u32, method: u32, endpoint: Endpoint<C>) {
 		match self.endpoints.entry((service, method)) {
 			Entry::Occupied(_) => {
 				panic!("endpoint {service:#010x}/{method} is already registered")
@@ -775,7 +783,7 @@ impl<C: Config> RpcInner<C> {
 		let out = internal::cancel_request(&to, &rid);
 		self.deliver(out.to, out.message);
 	}
-	fn grant_stream_credit(&mut self, to: C::Address, rid: RequestId, credits: u64) {
+	fn grant_stream_credit(&mut self, to: C::Address, rid: RequestId, credits: u32) {
 		if credits == 0 {
 			return;
 		}
@@ -858,7 +866,7 @@ impl<C: Config> RpcInner<C> {
 		}
 		held.push_back(message);
 	}
-	fn notify(&mut self, to: C::Address, service: u32, method: u64, encoded: Encoded) {
+	fn notify(&mut self, to: C::Address, service: u32, method: u32, encoded: Encoded) {
 		let message = packet::request(&to, service, method, None, None, &encoded.body);
 		let resources = encoded.parked.iter().map(|(id, _)| *id).collect();
 		self.handle_register_resources(RegisterResources {
@@ -994,7 +1002,7 @@ impl<C: Config> RpcInner<C> {
 		&mut self,
 		to: C::Address,
 		service: u32,
-		method: u64,
+		method: u32,
 		encoded: Encoded,
 	) -> (oneshot::Receiver<UnaryOutcome>, CancelRequestGuard<C>) {
 		let id = self.next_request_id();
@@ -1037,7 +1045,7 @@ impl<C: Config> RpcInner<C> {
 		&mut self,
 		to: C::Address,
 		service: u32,
-		method: u64,
+		method: u32,
 		window: u32,
 		encoded: Encoded,
 	) -> (
@@ -1053,18 +1061,11 @@ impl<C: Config> RpcInner<C> {
 			id.clone(),
 			PendingResponse::Stream {
 				target: to.clone(),
-				credits_left: u64::from(window),
+				credits_left: window,
 				events: events_tx,
 			},
 		);
-		let message = packet::request(
-			&to,
-			service,
-			method,
-			Some(&id),
-			Some(u64::from(window)),
-			&encoded.body,
-		);
+		let message = packet::request(&to, service, method, Some(&id), Some(window), &encoded.body);
 		let resources = encoded.parked.iter().map(|(id, _)| *id).collect();
 		self.handle_register_resources(RegisterResources {
 			holder: to.clone(),
@@ -1386,7 +1387,7 @@ impl<C: Config> RpcInner<C> {
 		sender: &C::Address,
 		receiver: &C::Address,
 		service: u32,
-		method: u64,
+		method: u32,
 		body: &Bytes,
 	) -> bool {
 		if service != internal::ID {
@@ -1411,7 +1412,7 @@ impl<C: Config> RpcInner<C> {
 		sender: &C::Address,
 		receiver: &C::Address,
 		service: u32,
-		method: u64,
+		method: u32,
 		body: &Bytes,
 	) {
 		if service != internal::ID {
@@ -1514,7 +1515,7 @@ impl<C: Config> RpcInner<C> {
 			req.abort.abort();
 		}
 	}
-	fn received_stream_credit(&mut self, source: C::Address, rid: RequestId, credits: u64) {
+	fn received_stream_credit(&mut self, source: C::Address, rid: RequestId, credits: u32) {
 		if let Some(req) = self.running_requests.get(&(source, rid))
 			&& let Some(c) = &req.credits
 		{
@@ -2134,15 +2135,18 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 					}
 					tokio::task::spawn(async move {
 						let result = handler_task.await;
-						let (response, parked) = match result {
+						let (response, parked, pumps) = match result {
 							Ok(Ok(encoded)) => (
 								Some(packet::response_ok(&rid, &sender, &encoded.body)),
 								encoded.parked,
+								encoded.pumps,
 							),
-							Ok(Err(e)) => {
-								(Some(handler_error_packet(&rid, &sender, false, e)), vec![])
-							}
-							Err(join_err) if join_err.is_cancelled() => (None, vec![]),
+							Ok(Err(e)) => (
+								Some(handler_error_packet(&rid, &sender, false, e)),
+								vec![],
+								vec![],
+							),
+							Err(join_err) if join_err.is_cancelled() => (None, vec![], vec![]),
 							Err(join_err) => {
 								warn!("request handler panicked: {join_err}");
 								(
@@ -2151,6 +2155,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 										&sender,
 										&RpcFailure::Internal("handler panicked"),
 									)),
+									vec![],
 									vec![],
 								)
 							}
@@ -2163,10 +2168,12 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 								items: parked,
 							});
 						}
-						if let Some(response) = response
-							&& tx.send(response.into()).is_err()
-						{
-							warn!("failed to send response");
+						if let Some(response) = response {
+							if tx.send(response.into()).is_err() {
+								warn!("failed to send response");
+							} else {
+								let _ = spawn_pumps(pumps);
+							}
 						}
 					});
 				}
@@ -2333,7 +2340,7 @@ impl<C: Config> Remote<C> {
 	pub async fn __request<T, E: From<RpcError>>(
 		&self,
 		service: u32,
-		method: u64,
+		method: u32,
 		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
 		deserialize: impl FnOnce(&mut pds::Input<'_>) -> pds::Result<T>,
 		decode_err: impl FnOnce(u32, String, String, Bytes) -> E,
@@ -2370,7 +2377,7 @@ impl<C: Config> Remote<C> {
 	pub fn __request_stream<T, E>(
 		&self,
 		service: u32,
-		method: u64,
+		method: u32,
 		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
 		deserialize: impl Fn(&mut pds::Input<'_>) -> pds::Result<T> + Send + Sync + 'static,
 		decode_err: impl FnOnce(u32, String, String, Bytes) -> E + Send + 'static,
@@ -2412,7 +2419,7 @@ impl<C: Config> Remote<C> {
 		let grant_to = self.address.clone();
 		let grant_rid = rid.clone();
 		let grant_tx = tx.clone();
-		let grant = Box::new(move |credits: u64| {
+		let grant = Box::new(move |credits: u32| {
 			let _ = grant_tx.send(RootEvent::GrantStreamCredit {
 				to: grant_to.clone(),
 				rid: grant_rid.clone(),
@@ -2443,7 +2450,7 @@ impl<C: Config> Remote<C> {
 	pub fn __notify(
 		&self,
 		service: u32,
-		method: u64,
+		method: u32,
 		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
 	) -> Result<(), RpcError> {
 		let encoded = encode_with_rpc(&self.rpc, encode_address(&self.address), serialize)?;
@@ -2757,7 +2764,7 @@ impl<C: Config> Rpc<C> {
 	pub fn __register_request<F, Fut>(
 		&self,
 		service: u32,
-		method: u64,
+		method: u32,
 		cancellable: bool,
 		handler: F,
 	) where
@@ -2776,7 +2783,7 @@ impl<C: Config> Rpc<C> {
 	}
 
 	#[doc(hidden)]
-	pub fn __register_stream<F, Fut>(&self, service: u32, method: u64, handler: F)
+	pub fn __register_stream<F, Fut>(&self, service: u32, method: u32, handler: F)
 	where
 		F: Fn(C::Address, Call<C>, RawSink<C>) -> Fut + Send + Sync + 'static,
 		Fut: Future<Output = Result<(), HandlerError>> + Send + 'static,
@@ -2794,7 +2801,7 @@ impl<C: Config> Rpc<C> {
 	pub fn __register_notification<F, Fut>(
 		&self,
 		service: u32,
-		method: u64,
+		method: u32,
 		blocking: bool,
 		handler: F,
 	) where
