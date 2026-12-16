@@ -87,23 +87,37 @@ pub fn lower(
 	service: Item,
 	chain: Vec<Value>,
 	ctx: &LowerCtx,
+	is_interface: bool,
 ) -> Result<Lowered> {
+	let kind_label = if is_interface { "interface" } else { "service" };
 	let Item { args, block, .. } = service;
-	let name: Ident = args.arg(0, "service name")?;
+	let name: Ident = args.arg(0, &format!("{kind_label} name"))?;
 	args.verify_unused()?;
-	ensure!(chain.is_empty(), "service takes no `=> type`");
+	ensure!(chain.is_empty(), "{kind_label} takes no `=> type`");
 	let Block {
 		attributes: doc,
 		statements,
 		..
 	} = block;
 
-	let service_ns: Vec<Ident> = ctx
+	let rpc_ns_ident = if is_interface {
+		Ident::new(&format!("{name}__rpc"))
+	} else {
+		name.clone()
+	};
+	let rpc_ns: Vec<Ident> = ctx
+		.namespace
+		.iter()
+		.cloned()
+		.chain([rpc_ns_ident.clone()])
+		.collect();
+	let logical_ns: Vec<Ident> = ctx
 		.namespace
 		.iter()
 		.cloned()
 		.chain([name.clone()])
 		.collect();
+
 	let mut methods = Vec::new();
 	let mut lowered = Vec::new();
 	let mut service_throws: Vec<ThrowsEntry> = Vec::new();
@@ -158,7 +172,7 @@ pub fn lower(
 				)
 			}
 			other => bail!(
-				"unknown statement `{other}` in a service, expected `request`, `notification`, or `throws`"
+				"unknown statement `{other}` in a {kind_label}, expected `request`, `notification`, or `throws`"
 			),
 		};
 		let id: Option<i128> = args.named("id")?;
@@ -208,7 +222,7 @@ pub fn lower(
 			root: block.root,
 		};
 
-		let method_ns: Vec<Ident> = service_ns.iter().cloned().chain([method.clone()]).collect();
+		let method_ns: Vec<Ident> = rpc_ns.iter().cloned().chain([method.clone()]).collect();
 		let path = |item: &str| Path {
 			absolute: true,
 			path: method_ns.clone(),
@@ -248,15 +262,49 @@ pub fn lower(
 			))],
 		});
 	}
-	ensure!(!methods.is_empty(), "service {name} has no methods");
+	ensure!(!methods.is_empty(), "{kind_label} {name} has no methods");
 
-	let full_name = service_ns
+	let full_name = logical_ns
 		.iter()
 		.map(Ident::as_str)
 		.collect::<Vec<_>>()
 		.join("::");
-	Ok(Lowered {
-		statements: vec![Statement {
+
+	let mut statements = Vec::new();
+	let mut paths = Vec::new();
+	let cap_type = if is_interface {
+		let cap_path = Path {
+			absolute: true,
+			path: ctx.namespace.to_vec(),
+			item: name.clone(),
+		};
+		paths.push(cap_path.clone());
+		let mut native_attrs = attributes;
+		let spec_path = Path {
+			absolute: false,
+			path: vec![Ident::new("bifrostlink")],
+			item: Ident::new("cap"),
+		};
+		native_attrs.insert(
+			Ident::new("specializer"),
+			vec![Value::Item(Item::path_builder(spec_path).build())],
+		);
+		statements.push(Statement {
+			attributes: native_attrs,
+			items: vec![Value::Item(item("def_native", name.as_str(), Block::default()))],
+		});
+		statements.push(Statement::simple(vec![Value::Item(item(
+			"namespace",
+			rpc_ns_ident.as_str(),
+			Block {
+				attributes: doc,
+				statements: lowered,
+				root: false,
+			},
+		))]));
+		Some(cap_path)
+	} else {
+		statements.push(Statement {
 			attributes,
 			items: vec![Value::Item(item(
 				"namespace",
@@ -267,14 +315,22 @@ pub fn lower(
 					root: false,
 				},
 			))],
-		}],
+		});
+		None
+	};
+
+	Ok(Lowered {
+		statements,
 		data: Box::new(ServiceData {
 			name,
 			namespace: ctx.namespace.to_vec(),
 			full_name,
+			is_interface,
+			rpc_ns_ident,
+			cap_type,
 			throws: service_throws,
 			methods,
 		}),
-		paths: Vec::new(),
+		paths,
 	})
 }

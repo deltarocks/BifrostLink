@@ -15,9 +15,21 @@ use pds2_specializer_protodef::container;
 
 use crate::error::ResolvedError;
 
-use super::{Method, MethodKind, ResolvedService, ServiceData, resolve_plan};
+use super::{
+	Method, MethodKind, PipelineShape, ResolvedService, ServiceData, analyze_pipeline,
+	collect_all_services, resolve_plan,
+};
 
-const CLIENT_RESERVED: &[&str] = &["constructor", "remote", "withStreamWindow"];
+const SERVICE_CLIENT_RESERVED: &[&str] = &["constructor", "remote", "withStreamWindow"];
+const INTERFACE_CLIENT_RESERVED: &[&str] = &[
+	"constructor",
+	"local",
+	"asLocal",
+	"withStreamWindow",
+	"dispose",
+	"__fromHandle",
+	"__handle",
+];
 
 struct Located<'a> {
 	types: &'a TypeMap,
@@ -52,6 +64,12 @@ impl<'a> Located<'a> {
 			.0
 			.iter()
 			.find(|(_, def)| def.name.path.starts_with(ns))
+			.or_else(|| {
+				self.types
+					.0
+					.iter()
+					.find(|(_, def)| def.name.segments() == ns)
+			})
 			.map(|(id, _)| *id)
 			.ok_or_else(|| {
 				let path: Vec<&str> = ns.iter().map(Ident::as_str).collect();
@@ -101,6 +119,7 @@ struct Gen {
 	request: js::Import,
 	empty: bool,
 	response: Option<js::Import>,
+	pipeline: PipelineShape,
 	error_encoders: js::Tokens,
 	error_decoders: js::Tokens,
 }
@@ -110,25 +129,32 @@ pub fn generate(
 	all: &[DefinitionUse],
 	types: &TypeMap,
 	output: &mut GeneratorOutput,
+	is_interface: bool,
 ) -> Result<()> {
-	let services = uses
-		.iter()
-		.map(|u| u.data::<ServiceData>())
-		.collect::<Result<Vec<_>>>()?;
-	if services.is_empty() {
+	if uses.is_empty() {
 		return Ok(());
 	}
-	let plan = resolve_plan(&services, all, types)?;
+	let all_services = collect_all_services(all)?;
+	let plan = resolve_plan(&all_services, all, types)?;
 	let located = Located::new(types)?;
 
-	// 1. Emit protocol-level error.ts at plan.protocol_ns.
 	let proto_dir = located.ns_dir(&plan.protocol_ns)?;
-	emit_error_file(&proto_dir, &plan.protocol_errors, &located, output)?;
+	let has_services = all_services.iter().any(|s| !s.is_interface);
+	if !is_interface || !has_services {
+		emit_error_file(&proto_dir, &plan.protocol_errors, &located, output)?;
+	}
 
-	// 2. Emit each service and per-method error files.
-	for (s, rs) in services.into_iter().zip(&plan.services) {
-		service(s, rs, &proto_dir, &located, output)
-			.with_context(|| format!("service {}", s.full_name))?;
+	for (s, rs) in all_services.iter().zip(&plan.services) {
+		if s.is_interface != is_interface {
+			continue;
+		}
+		if s.is_interface {
+			interface(s, rs, &proto_dir, &located, output)
+				.with_context(|| format!("interface {}", s.full_name))?;
+		} else {
+			service(s, rs, &proto_dir, &located, output)
+				.with_context(|| format!("service {}", s.full_name))?;
+		}
 	}
 	Ok(())
 }
@@ -247,12 +273,18 @@ fn emit_error_file(
 fn method(
 	m: &Method,
 	own_enum: bool,
+	is_interface: bool,
 	method_dir: &[String],
 	here: &[String],
 	located: &Located,
 ) -> Result<Gen> {
+	let reserved = if is_interface {
+		INTERFACE_CLIENT_RESERVED
+	} else {
+		SERVICE_CLIENT_RESERVED
+	};
 	ensure!(
-		!CLIENT_RESERVED.contains(&m.name.as_str()),
+		!reserved.contains(&m.name.as_str()),
 		"the name `{}` is taken by the generated client",
 		m.name
 	);
@@ -268,19 +300,24 @@ fn method(
 	};
 	let fields = container::view(native)
 		.ok_or_else(|| anyhow!("request of {} must be a protodef container", m.name))?;
-	let response = m
-		.response
-		.as_ref()
-		.map(|path| -> Result<js::Import> {
+	let is_stream = matches!(m.kind, MethodKind::Request { stream: true, .. });
+	let (response, pipeline) = match m.response.as_ref() {
+		Some(path) => {
 			let id = located.type_id(path)?;
 			ensure!(
 				located.types[id].params.is_empty(),
 				"response of {} can't take arguments",
 				m.name
 			);
-			Ok(located.module(here, id))
-		})
-		.transpose()?;
+			let pipe = if is_stream {
+				PipelineShape::None
+			} else {
+				analyze_pipeline(located.types, id)
+			};
+			(Some(located.module(here, id)), pipe)
+		}
+		None => (None, PipelineShape::None),
+	};
 	let (error_encoders, error_decoders) = if own_enum {
 		let alias = format!("pds$err${}", m.name.as_str());
 		let imp = located.rel_file(here, method_dir, "error", alias);
@@ -295,9 +332,129 @@ fn method(
 		request: located.module(here, request),
 		empty: fields.iter().all(|f| f.load_from.is_some()),
 		response,
+		pipeline,
 		error_encoders,
 		error_decoders,
 	})
+}
+
+fn ts_pipeline_collect_leaves(
+	shape: &PipelineShape,
+	expr: js::Tokens,
+	path: &mut Vec<u32>,
+	out: &mut Vec<(Vec<u32>, js::Tokens)>,
+) {
+	match shape {
+		PipelineShape::None => {}
+		PipelineShape::Direct { .. } => {
+			out.push((path.clone(), expr));
+		}
+		PipelineShape::Struct { fields, .. } => {
+			for f in fields {
+				let fname = f.name.as_str();
+				path.push(f.index);
+				ts_pipeline_collect_leaves(&f.shape, quote!($(&expr).$fname), path, out);
+				path.pop();
+			}
+		}
+	}
+}
+
+fn ts_pipeline_type(
+	shape: &PipelineShape,
+	here: &[String],
+	self_type: Option<TypeId>,
+	located: &Located,
+) -> js::Tokens {
+	match shape {
+		PipelineShape::None => quote!(Record<never, never>),
+		PipelineShape::Direct { cap_type } => {
+			if self_type == Some(*cap_type) {
+				quote!(Pipeline)
+			} else {
+				let m = located.module(here, *cap_type).into_type();
+				quote!($m.Pipeline)
+			}
+		}
+		PipelineShape::Struct { fields, .. } => {
+			let entries: Vec<js::Tokens> = fields
+				.iter()
+				.map(|f| {
+					let fname = f.name.as_str();
+					let fty = match &f.shape {
+						PipelineShape::Direct { cap_type } => {
+							if self_type == Some(*cap_type) {
+								quote!(Client)
+							} else {
+								let m = located.module(here, *cap_type).into_type();
+								quote!($m.Client)
+							}
+						}
+						PipelineShape::Struct { .. } => {
+							ts_pipeline_type(&f.shape, here, self_type, located)
+						}
+						PipelineShape::None => unreachable!(),
+					};
+					quote!(readonly $fname: $fty;)
+				})
+				.collect();
+			quote!({ $(for e in entries join ( ) => $e) })
+		}
+	}
+}
+
+fn ts_pipeline_struct_value(
+	shape: &PipelineShape,
+	here: &[String],
+	self_type: Option<TypeId>,
+	located: &Located,
+	path: &mut Vec<u32>,
+) -> js::Tokens {
+	match shape {
+		PipelineShape::None => quote!({}),
+		PipelineShape::Direct { cap_type } => {
+			let elems: Vec<js::Tokens> = path.iter().map(|i| quote!($(i.to_string()))).collect();
+			let handle = quote!(__call.__capAt([$(for e in elems join (, ) => $e)]));
+			if self_type == Some(*cap_type) {
+				quote!(Client.__fromHandle($handle))
+			} else {
+				let m = located.module(here, *cap_type);
+				quote!($m.Client.__fromHandle($handle))
+			}
+		}
+		PipelineShape::Struct { fields, .. } => {
+			let entries: Vec<js::Tokens> = fields
+				.iter()
+				.map(|f| {
+					let fname = f.name.as_str();
+					path.push(f.index);
+					let val = ts_pipeline_struct_value(&f.shape, here, self_type, located, path);
+					path.pop();
+					quote!($fname: $val,)
+				})
+				.collect();
+			quote!({
+				$(for e in entries join ($['\r']) => $e)
+			})
+		}
+	}
+}
+
+fn ts_resolve_caps_fn(shape: &PipelineShape, resp_var: &str, cb_var: &str) -> js::Tokens {
+	let mut leaves = Vec::new();
+	ts_pipeline_collect_leaves(shape, quote!($resp_var), &mut Vec::new(), &mut leaves);
+	let stmts: Vec<js::Tokens> = leaves
+		.into_iter()
+		.map(|(path, expr)| {
+			let elems: Vec<js::Tokens> = path.iter().map(|i| quote!($(i.to_string()))).collect();
+			quote!($cb_var([$(for e in elems join (, ) => $e)], $expr.__handle());)
+		})
+		.collect();
+	quote! {
+		($resp_var, $cb_var) => {
+			$(for s in stmts join ($['\r']) => $s)
+		}
+	}
 }
 
 fn service(
@@ -336,7 +493,7 @@ fn service(
 			}
 		}
 		methods.push(
-			method(m, rm.own_enum, &method_dir, &here, located)
+			method(m, rm.own_enum, false, &method_dir, &here, located)
 				.with_context(|| format!("method {}", m.name))?,
 		);
 	}
@@ -345,14 +502,16 @@ fn service(
 	let runtime = |item: &str| js::import(format!("{up}pds.ts"), item).into_type();
 	let rpc = &runtime("Rpc");
 	let remote = &runtime("Remote");
-	let call = &runtime("Call");
+	let call_ty = &runtime("Call");
 	let output_stream = &runtime("OutputStream");
 	let stream_options = &runtime("StreamOptions");
+	let cap_promise = &runtime("CapPromise");
 
 	let error_section = if rs.own_enum {
 		error_defs_tokens(&here, &rs.errors, located)
 	} else {
-		let proto_err = located.rel_file(&here, proto_dir, "error", "pds$protocol$error".to_owned());
+		let proto_err =
+			located.rel_file(&here, proto_dir, "error", "pds$protocol$error".to_owned());
 		let proto_err_ty = proto_err.clone().into_type();
 		quote! {
 			export type Error = $proto_err_ty.Error;
@@ -365,11 +524,20 @@ fn service(
 	let constants = methods
 		.iter()
 		.map(|g| quote!($(&g.name): $(g.id.to_string()),));
-	let signatures = methods.iter().map(signature);
-	let registrations = methods.iter().map(|g| registration(g, call));
-	let calls = methods
-		.iter()
-		.map(|g| client_call(g, output_stream, stream_options));
+	let signatures = methods.iter().map(|g| signature(g, false));
+	let registrations = methods.iter().map(|g| registration(g, call_ty));
+	let calls = methods.iter().map(|g| {
+		client_call(
+			g,
+			false,
+			&here,
+			None,
+			located,
+			output_stream,
+			stream_options,
+			cap_promise,
+		)
+	});
 
 	let tokens: js::Tokens = quote! {
 		export const SERVICE_NAME = $(quoted(s.full_name.as_str()));
@@ -415,6 +583,349 @@ fn service(
 		index.push('\n');
 	}
 	index.push_str("export * from \"./service.ts\";\n");
+	Ok(())
+}
+
+fn interface(
+	s: &ServiceData,
+	rs: &ResolvedService,
+	proto_dir: &[String],
+	located: &Located,
+	output: &mut GeneratorOutput,
+) -> Result<()> {
+	let cap_path = s
+		.cap_type
+		.as_ref()
+		.ok_or_else(|| anyhow!("interface {} has no cap type", s.full_name))?;
+	let cap_id = located.type_id(cap_path)?;
+	let path_segs = located.modules.path(cap_id);
+	let (dir_mods, file_mod) = path_segs.split_at(path_segs.len() - 1);
+	let here: Vec<String> = dir_mods.iter().map(|m| m.stem.clone()).collect();
+	let file_name = format!("{}.ts", file_mod[0].stem);
+	let iface_file = dir_file(&here, &file_name);
+
+	let mut seen = BTreeSet::new();
+	let mut methods = Vec::with_capacity(s.methods.len());
+	for (m, rm) in s.methods.iter().zip(&rs.methods) {
+		ensure!(
+			seen.insert(m.name.as_str()),
+			"method {} is defined twice",
+			m.name
+		);
+		let method_dir = located.dir(located.type_id(&m.request)?);
+		if matches!(m.kind, MethodKind::Request { .. }) && rm.own_enum {
+			emit_error_file(&method_dir, &rm.errors, located, output)?;
+		}
+		methods.push(
+			method(m, rm.own_enum, true, &method_dir, &here, located)
+				.with_context(|| format!("method {}", m.name))?,
+		);
+	}
+
+	let up = "../".repeat(here.len() + 1);
+	let pds_path = format!("{up}pds.ts");
+	let runtime_ty = |item: &str| js::import(pds_path.clone(), item).into_type();
+	let runtime_val = |item: &str| js::import(pds_path.clone(), item);
+	let pinput = &runtime_ty("Input");
+	let poutput = &runtime_ty("Output");
+	let cap_rt = &runtime_val("cap");
+	let cap_handle = &runtime_val("CapHandle");
+	let cap_handle_ty = &runtime_ty("CapHandle");
+	let cap_promise = &runtime_ty("CapPromise");
+	let dyn_cap_server = &runtime_ty("DynCapServer");
+	let dyn_call = &runtime_ty("DynCall");
+	let cap_method_flags = &runtime_ty("CapMethodFlags");
+	let error_encoder = &runtime_ty("ErrorEncoder");
+	let encoded_ty = &runtime_ty("Encoded");
+	let output_stream = &runtime_ty("OutputStream");
+	let stream_options = &runtime_ty("StreamOptions");
+	let default_window = &runtime_val("DEFAULT_STREAM_WINDOW");
+	let rpc_error = &runtime_val("RpcError");
+
+	let error_section = if rs.own_enum {
+		error_defs_tokens(&here, &rs.errors, located)
+	} else {
+		let proto_err =
+			located.rel_file(&here, proto_dir, "error", "pds$protocol$error".to_owned());
+		let proto_err_ty = proto_err.clone().into_type();
+		quote! {
+			export type Error = $proto_err_ty.Error;
+			export const ERROR_DECODERS = $(&proto_err).ERROR_DECODERS;
+			export const ERROR_ENCODERS = $(&proto_err).ERROR_ENCODERS;
+			export const isError = $proto_err.isError;
+		}
+	};
+
+	let constants = methods
+		.iter()
+		.map(|g| quote!($(&g.name): $(g.id.to_string()),));
+	let signatures = methods.iter().map(|g| signature(g, true));
+	let pipeline_sigs = methods.iter().map(|g| {
+		pipeline_method_signature(g, &here, Some(cap_id), located, output_stream, stream_options, cap_promise)
+	});
+	let calls = methods.iter().map(|g| {
+		client_call(
+			g,
+			true,
+			&here,
+			Some(cap_id),
+			located,
+			output_stream,
+			stream_options,
+			cap_promise,
+		)
+	});
+
+	let attach_assigns: Vec<js::Tokens> = methods
+		.iter()
+		.map(|g| {
+			let name = &g.name;
+			match g.kind {
+				MethodKind::Request { stream: false, .. } => {
+					if g.empty {
+						quote!(__target.$name = (signal?: AbortSignal) => __client.$name(signal);)
+					} else {
+						quote!(__target.$name = (request: $(ty(&g.request)), signal?: AbortSignal) => __client.$name(request, signal);)
+					}
+				}
+				MethodKind::Request { stream: true, .. } => {
+					if g.empty {
+						quote!(__target.$name = (options?: $stream_options) => __client.$name(options);)
+					} else {
+						quote!(__target.$name = (request: $(ty(&g.request)), options?: $stream_options) => __client.$name(request, options);)
+					}
+				}
+				MethodKind::Notification { .. } => {
+					if g.empty {
+						quote!(__target.$name = () => __client.$name();)
+					} else {
+						quote!(__target.$name = (request: $(ty(&g.request))) => __client.$name(request);)
+					}
+				}
+			}
+		})
+		.collect();
+
+	let flag_cases: Vec<js::Tokens> = methods
+		.iter()
+		.map(|g| {
+			let name = &g.name;
+			let val = match g.kind {
+				MethodKind::Request {
+					cancel,
+					stream: false,
+				} => quote!({ kind: "request", cancel: $(cancel.to_string()) }),
+				MethodKind::Request { stream: true, .. } => quote!({ kind: "stream" }),
+				MethodKind::Notification { blocking } => {
+					quote!({ kind: "notification", blocking: $(blocking.to_string()) })
+				}
+			};
+			quote!(case method.$name: return $val;)
+		})
+		.collect();
+
+	let err_enc_cases: Vec<js::Tokens> = methods
+		.iter()
+		.filter(|g| matches!(g.kind, MethodKind::Request { .. }))
+		.map(|g| {
+			let name = &g.name;
+			quote!(case method.$name: return $(&g.error_encoders);)
+		})
+		.collect();
+
+	let req_cases: Vec<js::Tokens> = methods
+		.iter()
+		.filter(|g| matches!(g.kind, MethodKind::Request { stream: false, .. }))
+		.map(|g| {
+			let name = &g.name;
+			let req = &g.request;
+			let encode = match &g.response {
+				Some(r) if !g.pipeline.is_none() => {
+					let collect = ts_resolve_caps_fn(&g.pipeline, "response", "collect");
+					quote!(call.encodePromise((output) => $r.serialize(response, output), (collect) => ($collect)(response, collect)))
+				}
+				Some(r) => quote!(call.encode((output) => $r.serialize(response, output))),
+				None => quote!(call.encode(() => {})),
+			};
+			quote! {
+				case method.$name: {
+					const request = call.decode($req.deserialize);
+					const response = await server.$name(request, signal);
+					return $encode;
+				}
+			}
+		})
+		.collect();
+
+	let stream_cases: Vec<js::Tokens> = methods
+		.iter()
+		.filter(|g| matches!(g.kind, MethodKind::Request { stream: true, .. }))
+		.map(|g| {
+			let name = &g.name;
+			let req = &g.request;
+			let resp = g.response.as_ref().expect("stream request has item type");
+			quote! {
+				case method.$name: {
+					const request = call.decode($req.deserialize);
+					return {
+						items: server.$name(request, signal),
+						encodeItem: (item, output) => $resp.serialize(item as $(ty(resp)), output),
+						errorEncoders: $(&g.error_encoders),
+					};
+				}
+			}
+		})
+		.collect();
+
+	let notify_cases: Vec<js::Tokens> = methods
+		.iter()
+		.filter(|g| matches!(g.kind, MethodKind::Notification { .. }))
+		.map(|g| {
+			let name = &g.name;
+			let req = &g.request;
+			quote! {
+				case method.$name: {
+					const request = call.decode($req.deserialize);
+					await server.$name(request);
+					return;
+				}
+			}
+		})
+		.collect();
+
+	let tokens: js::Tokens = quote! {
+		export const INTERFACE_NAME = $(quoted(s.full_name.as_str()));
+		export const INTERFACE_ID = $(format!("{:#010x}", s.id()));
+
+		$error_section
+
+		export const method = {
+			$(for c in constants join ($['\r']) => $c)
+		} as const;
+
+		export interface Server {
+			$(for s in signatures join ($['\r']) => $s)
+		}
+
+		export interface Pipeline {
+			$(for s in pipeline_sigs join ($['\r']) => $s)
+		}
+
+		function createDynServer(server: Server): $dyn_cap_server {
+			return {
+				interfaceId: INTERFACE_ID,
+				interfaceName: INTERFACE_NAME,
+				methodFlags(id: number): $cap_method_flags | undefined {
+					switch (id) {
+						$(for c in flag_cases join ($['\r']) => $c)
+						default:
+							return undefined;
+					}
+				},
+				errorEncoders(id: number): ReadonlyMap<number, $error_encoder> {
+					switch (id) {
+						$(for c in err_enc_cases join ($['\r']) => $c)
+						default:
+							return ERROR_ENCODERS;
+					}
+				},
+				async dispatchRequest(id: number, call: $dyn_call, signal: AbortSignal): Promise<$encoded_ty> {
+					switch (id) {
+						$(for c in req_cases join ($['\r']) => $c)
+						default:
+							throw new $rpc_error("unknown_method", "unknown method");
+					}
+				},
+				dispatchStream(id: number, call: $dyn_call, signal: AbortSignal) {
+					switch (id) {
+						$(for c in stream_cases join ($['\r']) => $c)
+						default:
+							throw new $rpc_error("unknown_method", "unknown method");
+					}
+				},
+				async dispatchNotification(id: number, call: $dyn_call): Promise<void> {
+					switch (id) {
+						$(for c in notify_cases join ($['\r']) => $c)
+						default:
+							return;
+					}
+				},
+			};
+		}
+
+		export class Client implements Disposable {
+			private readonly handle: $cap_handle_ty;
+			private readonly streamWindow: number;
+
+			private constructor(handle: $cap_handle_ty, streamWindow: number = $default_window) {
+				this.handle = handle;
+				this.streamWindow = Math.max(1, streamWindow);
+			}
+
+			static local(server: Server): Client {
+				return new Client($cap_handle.local(createDynServer(server), server));
+			}
+
+			static __fromHandle(handle: $cap_handle_ty): Client {
+				return new Client(handle);
+			}
+
+			__handle(): $cap_handle_ty {
+				return this.handle;
+			}
+
+			asLocal<S = Server>(): S | undefined {
+				return this.handle.asLocal<S>();
+			}
+
+			withStreamWindow(window: number): Client {
+				return new Client(this.handle, window);
+			}
+
+			dispose(): void {
+				this.handle.dispose();
+			}
+
+			[Symbol.dispose](): void {
+				this.handle.dispose();
+			}
+
+			$(for c in calls join ($['\n']) => $c)
+		}
+
+		export function createClient(server: Server): Client {
+			return Client.local(server);
+		}
+
+		export function __attachPipeline<T>(
+			promise: $cap_promise<T>,
+			handle: $cap_handle_ty,
+		): $cap_promise<T> & Pipeline {
+			const __client = Client.__fromHandle(handle);
+			const __target = promise as $cap_promise<T> & Record<string, unknown>;
+			$(for a in attach_assigns join ($['\r']) => $a)
+			return promise as $cap_promise<T> & Pipeline;
+		}
+
+		export type Ty = Client;
+
+		export function serialize(_0: Ty, output: $poutput): void {
+			$cap_rt.serialize(_0.__handle(), output);
+		}
+
+		export function deserialize(input: $pinput): Ty {
+			return Client.__fromHandle($cap_rt.deserialize(input));
+		}
+
+		export function size_of(_0: Ty): number {
+			return $cap_rt.size_of(_0.__handle());
+		}
+	};
+
+	output.insert(
+		iface_file,
+		pds2_core::generator::render(&tokens).context("formatting the interface")?,
+	);
 	Ok(())
 }
 
@@ -540,19 +1051,21 @@ fn response_ty(g: &Gen) -> js::Tokens {
 	}
 }
 
-fn signature(g: &Gen) -> js::Tokens {
+fn signature(g: &Gen, is_interface: bool) -> js::Tokens {
 	let name = &g.name;
 	let request = ty(&g.request);
 	match g.kind {
 		MethodKind::Request { stream: false, .. } => {
 			let response = response_ty(g);
+			let mut params = Vec::new();
+			if !is_interface {
+				params.push(quote!(from: A));
+			}
+			params.push(quote!(request: $request));
+			params.push(quote!(signal: AbortSignal));
 			method_signature(
 				quote!($name),
-				vec![
-					quote!(from: A),
-					quote!(request: $request),
-					quote!(signal: AbortSignal),
-				],
+				params,
 				vec![quote!(Promise<$(&response)>), response],
 				";",
 				0,
@@ -560,25 +1073,78 @@ fn signature(g: &Gen) -> js::Tokens {
 		}
 		MethodKind::Request { stream: true, .. } => {
 			let response = response_ty(g);
+			let mut params = Vec::new();
+			if !is_interface {
+				params.push(quote!(from: A));
+			}
+			params.push(quote!(request: $request));
+			params.push(quote!(signal: AbortSignal));
 			method_signature(
 				quote!($name),
-				vec![
-					quote!(from: A),
-					quote!(request: $request),
-					quote!(signal: AbortSignal),
-				],
+				params,
 				vec![quote!(AsyncIterable<$response>)],
 				";",
 				0,
 			)
 		}
-		MethodKind::Notification { .. } => method_signature(
-			quote!($name),
-			vec![quote!(from: A), quote!(request: $request)],
-			vec![quote!(Promise<void>), quote!(void)],
-			";",
-			0,
-		),
+		MethodKind::Notification { .. } => {
+			let mut params = Vec::new();
+			if !is_interface {
+				params.push(quote!(from: A));
+			}
+			params.push(quote!(request: $request));
+			method_signature(
+				quote!($name),
+				params,
+				vec![quote!(Promise<void>), quote!(void)],
+				";",
+				0,
+			)
+		}
+	}
+}
+
+fn pipeline_method_signature(
+	g: &Gen,
+	here: &[String],
+	self_type: Option<TypeId>,
+	located: &Located,
+	output_stream: &js::Import,
+	stream_options: &js::Import,
+	cap_promise: &js::Import,
+) -> js::Tokens {
+	let name = &g.name;
+	let request = &g.request;
+	let mut params = if g.empty {
+		vec![]
+	} else {
+		vec![quote!(request: $(ty(request)))]
+	};
+	match g.kind {
+		MethodKind::Request { stream: false, .. } => {
+			params.push(quote!(signal?: AbortSignal));
+			let ret = if !g.pipeline.is_none() {
+				let pty = ts_pipeline_type(&g.pipeline, here, self_type, located);
+				quote!($cap_promise<$(response_ty(g))> & $pty)
+			} else {
+				quote!(Promise<$(response_ty(g))>)
+			};
+			method_signature(quote!($name), params, vec![ret], ";", 0)
+		}
+		MethodKind::Request { stream: true, .. } => {
+			let resp = g.response.as_ref().expect("stream request has item type");
+			params.push(quote!(options?: $stream_options));
+			method_signature(
+				quote!($name),
+				params,
+				vec![quote!($output_stream<$(ty(resp))>)],
+				";",
+				0,
+			)
+		}
+		MethodKind::Notification { .. } => {
+			method_signature(quote!($name), params, vec![quote!(void)], ";", 0)
+		}
 	}
 }
 
@@ -621,6 +1187,10 @@ fn registration(g: &Gen, call_ty: &js::Import) -> js::Tokens {
 				1,
 			);
 			let encode = match &g.response {
+				Some(r) if !g.pipeline.is_none() => {
+					let collect = ts_resolve_caps_fn(&g.pipeline, "response", "collect");
+					quote!(call.encodePromise((output) => $r.serialize(response, output), (collect) => ($collect)(response, collect)))
+				}
 				Some(r) => call(
 					indent,
 					7,
@@ -742,10 +1312,16 @@ fn registration(g: &Gen, call_ty: &js::Import) -> js::Tokens {
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 fn client_call(
 	g: &Gen,
+	is_interface: bool,
+	here: &[String],
+	self_type: Option<TypeId>,
+	located: &Located,
 	output_stream: &js::Import,
 	stream_options: &js::Import,
+	cap_promise: &js::Import,
 ) -> js::Tokens {
 	let name = &g.name;
 	let request = &g.request;
@@ -754,7 +1330,7 @@ fn client_call(
 	} else {
 		(vec![quote!(request: $(ty(request)))], quote!(request))
 	};
-	let encode = Arg::Arrow(quote!((output)), quote!($request.serialize($value, output)));
+	let encode = Arg::Arrow(quote!((output)), quote!($request.serialize($(&value), output)));
 	match g.kind {
 		MethodKind::Request { stream: false, .. } => {
 			let decode = match &g.response {
@@ -762,6 +1338,64 @@ fn client_call(
 				None => quote!(() => undefined),
 			};
 			params.push(quote!(signal?: AbortSignal));
+			if !g.pipeline.is_none() {
+				let pty = ts_pipeline_type(&g.pipeline, here, self_type, located);
+				let sig = method_signature(
+					quote!($name),
+					params,
+					vec![quote!($cap_promise<$(response_ty(g))> & $pty)],
+					"",
+					2,
+				);
+				let resolve_caps = ts_resolve_caps_fn(&g.pipeline, "__resp", "__resolve");
+				let req_call = if is_interface {
+					quote!(this.handle.requestPipelined(
+						method.$name,
+						(output) => $request.serialize($value, output),
+						$decode,
+						$(&g.error_decoders),
+						$resolve_caps,
+						signal,
+					))
+				} else {
+					quote!(this.remote.requestPipelined(
+						SERVICE_ID,
+						method.$name,
+						(output) => $request.serialize($value, output),
+						$decode,
+						$(&g.error_decoders),
+						$resolve_caps,
+						signal,
+					))
+				};
+				let attach = match &g.pipeline {
+					PipelineShape::Direct { cap_type } => {
+						if self_type == Some(*cap_type) {
+							quote!(return __attachPipeline(__call, __call.__capAt([]));)
+						} else {
+							let m = located.module(here, *cap_type);
+							quote!(return $m.__attachPipeline(__call, __call.__capAt([]));)
+						}
+					}
+					PipelineShape::Struct { .. } => {
+						let obj = ts_pipeline_struct_value(
+							&g.pipeline,
+							here,
+							self_type,
+							located,
+							&mut Vec::new(),
+						);
+						quote!(return Object.assign(__call, $obj);)
+					}
+					PipelineShape::None => unreachable!(),
+				};
+				return quote! {
+					$sig {
+						const __call = $req_call;
+						$attach
+					}
+				};
+			}
 			let sig = method_signature(
 				quote!($name),
 				params,
@@ -769,20 +1403,36 @@ fn client_call(
 				"",
 				2,
 			);
-			let send = call(
-				2,
-				7,
-				quote!(this.remote.request),
-				vec![
-					Arg::Plain(quote!(SERVICE_ID)),
-					Arg::Plain(quote!(method.$name)),
-					encode,
-					Arg::Plain(decode),
-					Arg::Plain(g.error_decoders.clone()),
-					Arg::Plain(quote!(signal)),
-				],
-				1,
-			);
+			let send = if is_interface {
+				call(
+					2,
+					7,
+					quote!(this.handle.request),
+					vec![
+						Arg::Plain(quote!(method.$name)),
+						encode,
+						Arg::Plain(decode),
+						Arg::Plain(g.error_decoders.clone()),
+						Arg::Plain(quote!(signal)),
+					],
+					1,
+				)
+			} else {
+				call(
+					2,
+					7,
+					quote!(this.remote.request),
+					vec![
+						Arg::Plain(quote!(SERVICE_ID)),
+						Arg::Plain(quote!(method.$name)),
+						encode,
+						Arg::Plain(decode),
+						Arg::Plain(g.error_decoders.clone()),
+						Arg::Plain(quote!(signal)),
+					],
+					1,
+				)
+			};
 			quote! {
 				$sig {
 					return $send;
@@ -799,20 +1449,37 @@ fn client_call(
 				"",
 				2,
 			);
-			let send = call(
-				2,
-				7,
-				quote!(this.remote.requestStream),
-				vec![
-					Arg::Plain(quote!(SERVICE_ID)),
-					Arg::Plain(quote!(method.$name)),
-					encode,
-					Arg::Plain(quote!($resp.deserialize)),
-					Arg::Plain(g.error_decoders.clone()),
-					Arg::Plain(quote!(options)),
-				],
-				1,
-			);
+			let send = if is_interface {
+				call(
+					2,
+					7,
+					quote!(this.handle.requestStream),
+					vec![
+						Arg::Plain(quote!(method.$name)),
+						Arg::Plain(quote!(this.streamWindow)),
+						encode,
+						Arg::Plain(quote!($resp.deserialize)),
+						Arg::Plain(g.error_decoders.clone()),
+						Arg::Plain(quote!(options)),
+					],
+					1,
+				)
+			} else {
+				call(
+					2,
+					7,
+					quote!(this.remote.requestStream),
+					vec![
+						Arg::Plain(quote!(SERVICE_ID)),
+						Arg::Plain(quote!(method.$name)),
+						encode,
+						Arg::Plain(quote!($resp.deserialize)),
+						Arg::Plain(g.error_decoders.clone()),
+						Arg::Plain(quote!(options)),
+					],
+					1,
+				)
+			};
 			quote! {
 				$sig {
 					return $send;
@@ -821,17 +1488,27 @@ fn client_call(
 		}
 		MethodKind::Notification { .. } => {
 			let sig = method_signature(quote!($name), params, vec![quote!(void)], "", 2);
-			let send = call(
-				2,
-				0,
-				quote!(this.remote.notify),
-				vec![
-					Arg::Plain(quote!(SERVICE_ID)),
-					Arg::Plain(quote!(method.$name)),
-					encode,
-				],
-				1,
-			);
+			let send = if is_interface {
+				call(
+					2,
+					0,
+					quote!(this.handle.notify),
+					vec![Arg::Plain(quote!(method.$name)), encode],
+					1,
+				)
+			} else {
+				call(
+					2,
+					0,
+					quote!(this.remote.notify),
+					vec![
+						Arg::Plain(quote!(SERVICE_ID)),
+						Arg::Plain(quote!(method.$name)),
+						encode,
+					],
+					1,
+				)
+			};
 			quote! {
 				$sig {
 					$send;

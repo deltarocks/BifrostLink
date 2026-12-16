@@ -8,6 +8,7 @@ use pds2_core::generator::rust::DefinitionRustCtx;
 use pds2_core::hir::TypeId;
 use pds2_core::mir::{self, TypeKind, TypeMap};
 use pds2_core::specializer::Registry;
+use pds2_specializer_protodef::container;
 use sha3::{Digest, Sha3_256};
 
 use crate::error::{ErrorCatalog, ResolvedError, ThrowsData, ThrowsEntry, merge_errors};
@@ -17,12 +18,16 @@ mod rust;
 mod typescript;
 
 pub struct Service;
+pub struct Interface;
 
 #[derive(Debug)]
 pub struct ServiceData {
 	pub name: Ident,
 	pub namespace: Vec<Ident>,
 	pub full_name: String,
+	pub is_interface: bool,
+	pub rpc_ns_ident: Ident,
+	pub cap_type: Option<Path>,
 	pub throws: Vec<ThrowsEntry>,
 	pub methods: Vec<Method>,
 }
@@ -49,6 +54,81 @@ pub enum MethodKind {
 	Notification { blocking: bool },
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum PipelineShape {
+	None,
+	Direct {
+		cap_type: TypeId,
+	},
+	Struct {
+		struct_type: TypeId,
+		fields: Vec<PipelineField>,
+	},
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PipelineField {
+	pub index: u32,
+	pub name: Ident,
+	pub shape: PipelineShape,
+}
+
+impl PipelineShape {
+	pub(crate) fn is_none(&self) -> bool {
+		matches!(self, PipelineShape::None)
+	}
+}
+
+pub(crate) fn is_cap_native(n: &mir::NativeType) -> bool {
+	n.specializer
+		.as_ref()
+		.is_some_and(|(s, _)| s.as_str() == "cap")
+		&& n.library
+			.as_ref()
+			.is_none_or(|l| l.as_str() == "bifrostlink")
+}
+
+pub(crate) fn analyze_pipeline(types: &TypeMap, id: TypeId) -> PipelineShape {
+	fn walk(types: &TypeMap, id: TypeId, seen: &mut BTreeSet<TypeId>) -> PipelineShape {
+		if !seen.insert(id) {
+			return PipelineShape::None;
+		}
+		let out = match &types[id].kind {
+			TypeKind::Alias(t) => walk(types, t.target, seen),
+			TypeKind::Native(n) => {
+				if is_cap_native(n) {
+					PipelineShape::Direct { cap_type: id }
+				} else if let Some(fields) = container::view(n) {
+					let mut pfields = Vec::new();
+					for (idx, f) in fields.iter().filter(|f| f.load_from.is_none()).enumerate() {
+						let shape = walk(types, f.ty.target, seen);
+						if !shape.is_none() {
+							pfields.push(PipelineField {
+								index: idx as u32,
+								name: f.name.clone(),
+								shape,
+							});
+						}
+					}
+					if pfields.is_empty() {
+						PipelineShape::None
+					} else {
+						PipelineShape::Struct {
+							struct_type: id,
+							fields: pfields,
+						}
+					}
+				} else {
+					PipelineShape::None
+				}
+			}
+		};
+		seen.remove(&id);
+		out
+	}
+	walk(types, id, &mut BTreeSet::new())
+}
+
 pub fn service_id(full_name: &str) -> u32 {
 	let digest = Sha3_256::digest(full_name.as_bytes());
 	u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
@@ -71,6 +151,13 @@ pub(crate) struct ResolvedMethod {
 	pub errors: Vec<ResolvedError>,
 }
 
+pub(crate) fn collect_all_services(all: &[DefinitionUse]) -> Result<Vec<&ServiceData>> {
+	all.iter()
+		.filter(|u| matches!(u.definition.as_str(), "service" | "interface"))
+		.map(|u| u.data::<ServiceData>())
+		.collect()
+}
+
 pub(crate) fn common_namespace(services: &[&ServiceData]) -> Vec<Ident> {
 	let Some((first, rest)) = services.split_first() else {
 		return vec![];
@@ -87,17 +174,17 @@ pub(crate) fn common_namespace(services: &[&ServiceData]) -> Vec<Ident> {
 	prefix
 }
 
-pub(crate) fn contains_iterator(types: &TypeMap, id: TypeId) -> bool {
-	fn walk(types: &TypeMap, id: TypeId, seen: &mut BTreeSet<TypeId>) -> bool {
+pub(crate) fn contains_native(types: &TypeMap, id: TypeId, target_spec: &str) -> bool {
+	fn walk(types: &TypeMap, id: TypeId, target_spec: &str, seen: &mut BTreeSet<TypeId>) -> bool {
 		if !seen.insert(id) {
 			return false;
 		}
 		match &types[id].kind {
-			TypeKind::Alias(t) => walk(types, t.target, seen),
+			TypeKind::Alias(t) => walk(types, t.target, target_spec, seen),
 			TypeKind::Native(n) => {
 				if n.specializer
 					.as_ref()
-					.is_some_and(|(s, _)| s.as_str() == "iterator")
+					.is_some_and(|(s, _)| s.as_str() == target_spec)
 					&& n.library
 						.as_ref()
 						.is_none_or(|l| l.as_str() == "bifrostlink")
@@ -107,11 +194,11 @@ pub(crate) fn contains_iterator(types: &TypeMap, id: TypeId) -> bool {
 				n.specialization
 					.iter()
 					.chain(&n.fields)
-					.any(|(_, t)| walk(types, t.target, seen))
+					.any(|(_, t)| walk(types, t.target, target_spec, seen))
 			}
 		}
 	}
-	walk(types, id, &mut BTreeSet::new())
+	walk(types, id, target_spec, &mut BTreeSet::new())
 }
 
 pub(crate) fn resolve_plan(
@@ -119,11 +206,16 @@ pub(crate) fn resolve_plan(
 	all: &[DefinitionUse],
 	types: &TypeMap,
 ) -> Result<ResolvedPlan> {
-	let mut ids: BTreeMap<u32, &str> = BTreeMap::new();
+	let mut ids: BTreeMap<u32, (&str, bool)> = BTreeMap::new();
 	for s in services {
-		if let Some(other) = ids.insert(s.id(), &s.full_name) {
+		if let Some((other, other_iface)) = ids.insert(s.id(), (&s.full_name, s.is_interface)) {
+			let kind = match (other_iface, s.is_interface) {
+				(false, false) => "services",
+				(true, true) => "interfaces",
+				_ => "service and interface",
+			};
 			bail!(
-				"services {other} and {} have the same id {:#010x}",
+				"{kind} {other} and {} have the same id {:#010x}",
 				s.full_name,
 				s.id()
 			);
@@ -134,7 +226,7 @@ pub(crate) fn resolve_plan(
 	let type_by_path: BTreeMap<&Path, TypeId> =
 		types.0.iter().map(|(id, def)| (&def.name, *id)).collect();
 
-	// Reject `iterator` inside any `error(...)` definition.
+	// Reject `iterator` and `cap` (interface) inside any `error(...)` definition.
 	for u in all {
 		if u.definition.as_str() == "error" {
 			let data = u.data::<crate::error::ErrorData>()?;
@@ -142,8 +234,13 @@ pub(crate) fn resolve_plan(
 				.get(&u.paths[0])
 				.ok_or_else(|| anyhow!("no generated type for error {}", data.full_name))?;
 			ensure!(
-				!contains_iterator(types, tid),
+				!contains_native(types, tid, "iterator"),
 				"error {} cannot contain `iterator`",
+				data.full_name
+			);
+			ensure!(
+				!contains_native(types, tid, "cap"),
+				"error {} cannot contain a capability (`interface`)",
 				data.full_name
 			);
 		}
@@ -159,7 +256,7 @@ pub(crate) fn resolve_plan(
 	for t in &throws_uses {
 		ensure!(
 			services.iter().any(|s| s.namespace.starts_with(&t.namespace)),
-			"top-level `throws(...)` in namespace `{}` does not enclose any service",
+			"top-level `throws(...)` in namespace `{}` does not enclose any service or interface",
 			t.namespace
 				.iter()
 				.map(Ident::as_str)
@@ -180,6 +277,7 @@ pub(crate) fn resolve_plan(
 
 	let mut resolved_services = Vec::with_capacity(services.len());
 	for s in services {
+		let label = if s.is_interface { "interface" } else { "service" };
 		let mut svc_raw = Vec::new();
 		for t in &throws_uses {
 			if s.namespace.starts_with(&t.namespace) && !protocol_ns.starts_with(&t.namespace) {
@@ -192,11 +290,11 @@ pub(crate) fn resolve_plan(
 			svc_raw.push(
 				catalog
 					.resolve(&s.namespace, entry, types)
-					.with_context(|| format!("in service {}", s.full_name))?,
+					.with_context(|| format!("in {label} {}", s.full_name))?,
 			);
 		}
 		let (svc_errors, svc_own) =
-			merge_errors(&protocol_errors, svc_raw, &format!("service {}", s.full_name))?;
+			merge_errors(&protocol_errors, svc_raw, &format!("{label} {}", s.full_name))?;
 
 		let mut resolved_methods = Vec::with_capacity(s.methods.len());
 		for m in &s.methods {
@@ -205,13 +303,13 @@ pub(crate) fn resolve_plan(
 				m_raw.push(
 					catalog
 						.resolve(&s.namespace, entry, types)
-						.with_context(|| format!("in service {} method {}", s.full_name, m.name))?,
+						.with_context(|| format!("in {label} {} method {}", s.full_name, m.name))?,
 				);
 			}
 			let (m_errors, m_own) = merge_errors(
 				&svc_errors,
 				m_raw,
-				&format!("service {} method {}", s.full_name, m.name),
+				&format!("{label} {} method {}", s.full_name, m.name),
 			)?;
 			resolved_methods.push(ResolvedMethod {
 				own_enum: m_own,
@@ -240,19 +338,16 @@ impl Definition for Service {
 		chain: Vec<Value>,
 		ctx: &LowerCtx,
 	) -> Result<Lowered> {
-		lower::lower(attributes, item, chain, ctx)
+		lower::lower(attributes, item, chain, ctx, false)
 	}
 	fn check(
 		&self,
-		uses: &[&DefinitionUse],
+		_uses: &[&DefinitionUse],
 		all: &[DefinitionUse],
 		types: &mir::TypeMap,
 		_reg: &Registry,
 	) -> Result<()> {
-		let services = uses
-			.iter()
-			.map(|u| u.data::<ServiceData>())
-			.collect::<Result<Vec<_>>>()?;
+		let services = collect_all_services(all)?;
 		resolve_plan(&services, all, types)?;
 		Ok(())
 	}
@@ -261,7 +356,7 @@ impl Definition for Service {
 		uses: &[&DefinitionUse],
 		ctx: &DefinitionRustCtx,
 	) -> Result<Vec<ExtraModule>> {
-		rust::generate(uses, ctx)
+		rust::generate(uses, ctx, false)
 	}
 	fn generate_typescript(
 		&self,
@@ -271,6 +366,46 @@ impl Definition for Service {
 		_reg: &Registry,
 		output: &mut GeneratorOutput,
 	) -> Result<()> {
-		typescript::generate(uses, all, types, output)
+		typescript::generate(uses, all, types, output, false)
+	}
+}
+
+impl Definition for Interface {
+	fn lower(
+		&self,
+		attributes: Attributes,
+		item: Item,
+		chain: Vec<Value>,
+		ctx: &LowerCtx,
+	) -> Result<Lowered> {
+		lower::lower(attributes, item, chain, ctx, true)
+	}
+	fn check(
+		&self,
+		_uses: &[&DefinitionUse],
+		all: &[DefinitionUse],
+		types: &mir::TypeMap,
+		_reg: &Registry,
+	) -> Result<()> {
+		let services = collect_all_services(all)?;
+		resolve_plan(&services, all, types)?;
+		Ok(())
+	}
+	fn generate_rust(
+		&self,
+		uses: &[&DefinitionUse],
+		ctx: &DefinitionRustCtx,
+	) -> Result<Vec<ExtraModule>> {
+		rust::generate(uses, ctx, true)
+	}
+	fn generate_typescript(
+		&self,
+		uses: &[&DefinitionUse],
+		all: &[DefinitionUse],
+		types: &mir::TypeMap,
+		_reg: &Registry,
+		output: &mut GeneratorOutput,
+	) -> Result<()> {
+		typescript::generate(uses, all, types, output, true)
 	}
 }

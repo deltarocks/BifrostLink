@@ -581,3 +581,88 @@ fn rejects_invalid_throws_and_iterators() {
 	))
 	.unwrap();
 }
+
+#[test]
+fn interfaces_and_pipelining_in_rust_and_ts() {
+	let src = format!(
+		r#"{ERR_NATIVES}
+		namespace(demo) {{
+			error(Overflow);
+			throws(Overflow);
+
+			interface(Counter) {{
+				request(inc, id: 1) {{ field(by) => u8; }} => u8;
+				request(fork, id: 2) {{}} => Counter;
+				request(ticks, id: 3) {{ field(n) => u8; }} => iterator => u8;
+				notification(reset, id: 4) {{}};
+			}};
+
+			def(Pair) => container {{
+				field(id) => u8;
+				field(first) => Counter;
+				field(second) => Counter;
+			}};
+
+			service(Factory) {{
+				request(ping, id: 1) {{ field(x) => u8; }} => u8;
+				request(create, id: 2) {{ field(initial) => u8; }} => Counter;
+				request(create_pair, id: 3) {{}} => Pair;
+				request(stream_counters, id: 4) {{}} => iterator => Counter;
+			}};
+		}};
+		"#
+	);
+
+	// Rust codegen checks
+	let rs = compile(&src).unwrap();
+	let counter_rs = squash(&rs[&PathBuf::from("demo/counter.rs")]);
+	assert!(counter_rs.contains(&squash("pub type Ty = Client;")), "{counter_rs}");
+	assert!(counter_rs.contains(&squash("pub const INTERFACE_NAME: &str = \"demo::Counter\";")), "{counter_rs}");
+	assert!(counter_rs.contains(&squash("pub trait Server: Send + Sync + 'static")), "{counter_rs}");
+	assert!(!counter_rs.contains(&squash("from: C::Address")), "{counter_rs}");
+	assert!(counter_rs.contains(&squash("pub fn inc(&self, by: super::super::U8,) -> ::bifrostlink::Promised<super::counter_rpc::inc::Response, self::inc::Error>")), "{counter_rs}");
+	assert!(counter_rs.contains(&squash("pub fn fork(&self,) -> ::bifrostlink::Promised<super::counter_rpc::fork::Response, self::fork::Error, super::Counter>")), "{counter_rs}");
+	assert!(counter_rs.contains(&squash("pub fn as_local<")), "{counter_rs}");
+
+	let factory_rs = squash(&rs[&PathBuf::from("demo/factory/mod.rs")]);
+	// Plain non-cap method stays `pub async fn`
+	assert!(factory_rs.contains(&squash("pub async fn ping(&self,")), "{factory_rs}");
+	// Direct cap return uses Promised<..., Error, super::Counter>
+	assert!(factory_rs.contains(&squash("pub fn create(&self,")), "{factory_rs}");
+	assert!(factory_rs.contains(&squash("super::Counter>")), "{factory_rs}");
+	// Struct with caps uses Promised<..., Error, self::create_pair::Pipeline>
+	assert!(factory_rs.contains(&squash("self::create_pair::Pipeline>")), "{factory_rs}");
+	assert!(factory_rs.contains("encode_promise"), "{factory_rs}");
+
+	let pair_pipe_rs = squash(&rs[&PathBuf::from("demo/factory/create_pair/mod.rs")]);
+	assert!(pair_pipe_rs.contains(&squash("pub struct Pipeline")), "{pair_pipe_rs}");
+	assert!(pair_pipe_rs.contains(&squash("pub first: super::super::Counter")), "{pair_pipe_rs}");
+	assert!(pair_pipe_rs.contains(&squash("pub second: super::super::Counter")), "{pair_pipe_rs}");
+
+	// TypeScript codegen checks
+	let ts = compile_ts(&src).unwrap();
+	let counter_ts = &ts[&PathBuf::from("demo/Counter.ts")];
+	assert!(counter_ts.contains("export const INTERFACE_NAME = \"demo::Counter\";"), "{counter_ts}");
+	assert!(counter_ts.contains("export interface Server"), "{counter_ts}");
+	assert!(counter_ts.contains("export interface Pipeline"), "{counter_ts}");
+	assert!(counter_ts.contains("export class Client implements Disposable"), "{counter_ts}");
+	assert!(counter_ts.contains("export function __attachPipeline"), "{counter_ts}");
+	assert!(counter_ts.contains("export type Ty = Client;"), "{counter_ts}");
+
+	let factory_ts = &ts[&PathBuf::from("demo/Factory/service.ts")];
+	assert!(factory_ts.contains("this.remote.requestPipelined("), "{factory_ts}");
+	assert!(factory_ts.contains("__attachPipeline"), "{factory_ts}");
+	assert!(factory_ts.contains("call.encodePromise("), "{factory_ts}");
+}
+
+#[test]
+fn error_cannot_contain_interface() {
+	let e = format!(
+		"{:#}",
+		compile(&format!(
+			"{ERR_NATIVES} interface(C) {{ request(a, id: 1) {{}}; }}; error(Bad) {{ field(c) => C; }}; service(S) {{ request(x, id: 1) {{}}; }};"
+		))
+		.unwrap_err()
+	);
+	assert!(e.contains("cannot contain a capability"), "{e}");
+}
