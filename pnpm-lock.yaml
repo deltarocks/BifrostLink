@@ -6,6 +6,9 @@ settings:
 
 catalogs:
   default:
+    '@deltarocks/pds-bits-runtime':
+      specifier: ^0.2.1
+      version: 0.2.1
     '@deltarocks/pds-bytes-runtime':
       specifier: ^0.2.1
       version: 0.2.1
@@ -26,6 +29,9 @@ importers:
 
   ts/bifrostlink:
     dependencies:
+      '@deltarocks/pds-bits-runtime':
+        specifier: 'catalog:'
+        version: 0.2.1
       '@deltarocks/pds-bytes-runtime':
         specifier: 'catalog:'
         version: 0.2.1
@@ -189,6 +195,9 @@ packages:
   '@babel/types@8.1.6':
     resolution: {integrity: sha512-lEAb30uuZWs3Ws32qKeh6nWBFz5j9z+Ek8U64bNGkK1VDfd262tjPEFd6c11N9nHFvFGEnAEDTgYcM5VV+AQdA==}
     engines: {node: ^22.18.0 || >=24.11.0}
+
+  '@deltarocks/pds-bits-runtime@0.2.1':
+    resolution: {integrity: sha512-mJiQWdOJD6CU4+Ie/Gx0UxyRt/p1vCd0dloqyBdbLoAAuDyEJX89pfxQCKljt2i8KU6sC1ZQb4m9QKaZCxf5cQ==, tarball: https://registry.npmjs.org/@deltarocks/pds-bits-runtime/-/pds-bits-runtime-0.2.1.tgz}
 
   '@deltarocks/pds-bytes-runtime@0.2.1':
     resolution: {integrity: sha512-uH2PXjG0LF+cB8HELuLLUtSQPTy9UtVbane/d73h1bFhGgBZjXzduKHUsvMIhb2FIK1OlCPMP2uAs1X/zIt7eg==, tarball: https://registry.npmjs.org/@deltarocks/pds-bytes-runtime/-/pds-bytes-runtime-0.2.1.tgz}
@@ -504,6 +513,10 @@ snapshots:
     dependencies:
       '@babel/helper-string-parser': 8.1.5
       '@babel/helper-validator-identifier': 8.1.5
+
+  '@deltarocks/pds-bits-runtime@0.2.1':
+    dependencies:
+      '@deltarocks/pds-bytes-runtime': 0.2.1
 
   '@deltarocks/pds-bytes-runtime@0.2.1': {}
 

@@ -1,8 +1,10 @@
+use crate::cap::CapId;
 use crate::generated::bifrostlink::internal::{
-	SERVICE_ID, add_forwarded, cancel_request, method, pipe_connected, pipe_failed, pipe_join,
-	pipe_join_failed, pipe_joined, pipe_leave, pipe_offer, pipe_release, remove_forwarded,
-	resource_dropped, stream_credit, update_forwarded,
+	SERVICE_ID, add_forwarded, cancel_request, cap_release, finish_promise, method, pipe_connected,
+	pipe_failed, pipe_join, pipe_join_failed, pipe_joined, pipe_leave, pipe_offer, pipe_release,
+	remove_forwarded, resource_dropped, stream_credit, update_forwarded,
 };
+use crate::peer::CallTarget;
 use crate::pipe::rendezvous::{self, Message};
 use std::hash::Hash;
 
@@ -27,7 +29,15 @@ fn message<A: AddressT, T>(
 ) -> OutgoingMessage<A> {
 	let mut output = pds::Output::new();
 	serialize(value, &mut output).expect("internal message should be encodable");
-	packet::request(to, SERVICE_ID, method, None, None, &output.into_inner())
+	packet::request(
+		to,
+		&CallTarget::Service(SERVICE_ID),
+		method,
+		None,
+		None,
+		false,
+		&output.into_inner(),
+	)
 }
 
 pub(crate) fn add_forwarded<A: AddressT>(
@@ -81,10 +91,11 @@ pub(crate) fn remove_forwarded<A: AddressT>(
 		.expect("internal message should be encodable");
 	packet::request(
 		neighbor,
-		SERVICE_ID,
+		&CallTarget::Service(SERVICE_ID),
 		method::REMOVE_FORWARDED,
 		Some(rid),
 		None,
+		false,
 		&output.into_inner(),
 	)
 }
@@ -113,6 +124,26 @@ pub(crate) fn stream_credit<A: AddressT>(
 		method::STREAM_CREDIT,
 		&value,
 		stream_credit::request::serialize,
+	)
+}
+
+pub(crate) fn cap_release<A: AddressT>(to: &A, id: CapId, count: u32) -> OutgoingMessage<A> {
+	let value = cap_release::Request { id: id.0, count };
+	message(
+		to,
+		method::CAP_RELEASE,
+		&value,
+		cap_release::request::serialize,
+	)
+}
+
+pub(crate) fn finish_promise<A: AddressT>(to: &A, rid: &RequestId) -> OutgoingMessage<A> {
+	let value = finish_promise::Request { rid: rid.0 };
+	message(
+		to,
+		method::FINISH_PROMISE,
+		&value,
+		finish_promise::request::serialize,
 	)
 }
 
@@ -318,6 +349,13 @@ pub(crate) enum Incoming<A> {
 		rid: RequestId,
 		credits: u32,
 	},
+	CapRelease {
+		id: CapId,
+		count: u32,
+	},
+	FinishPromise {
+		rid: RequestId,
+	},
 	ResourceDropped {
 		id: ResourceId,
 	},
@@ -466,6 +504,19 @@ pub(crate) fn decode<A: AddressT>(method: u32, body: &Bytes) -> pds::Result<Inco
 			Incoming::StreamCredit {
 				rid: RequestId(r.rid),
 				credits: r.credits,
+			}
+		}
+		method::CAP_RELEASE => {
+			let r = decode_body(body, cap_release::request::deserialize)?;
+			Incoming::CapRelease {
+				id: CapId(r.id),
+				count: r.count,
+			}
+		}
+		method::FINISH_PROMISE => {
+			let r = decode_body(body, finish_promise::request::deserialize)?;
+			Incoming::FinishPromise {
+				rid: RequestId(r.rid),
 			}
 		}
 		_ => return Err(pds::Error::InvalidValue),

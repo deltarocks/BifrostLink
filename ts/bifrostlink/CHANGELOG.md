@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.5] 2026-12-16
+
+### Added features
+
+- Capabilities
+
 ## [v0.3.4] 2026-12-16
 
 ### Added features

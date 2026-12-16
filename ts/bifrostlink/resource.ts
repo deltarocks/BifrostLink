@@ -8,6 +8,7 @@ import {
 	varintSize,
 	writeVarint,
 } from '@deltarocks/pds-bytes-runtime/protobuf';
+import type { CapHandle, DynCapServer } from './cap.ts';
 import type { PipeHost } from './pipe/host.ts';
 import type { Pipe } from './pipe/mod.ts';
 
@@ -16,6 +17,23 @@ export type ResourceId = bigint;
 export type Parked = Array<[ResourceId, Cleanup]>;
 export type Pump = (signal: AbortSignal) => Promise<void>;
 export type PipePairFn = (hint: string) => [Pipe, Pipe];
+
+export type CapEncodeHost = {
+	readonly rpcId: number;
+	readonly peerKey: string;
+	exportCap(
+		server: DynCapServer,
+		raw: unknown,
+	): { id: number; rollback: Cleanup };
+	readonly localCaps?: CapHandle[];
+};
+
+export type CapDecodeHost = {
+	adoptSenderHosted(id: number): CapHandle;
+	resolveReceiverHosted(id: number): CapHandle;
+	resolveIncomingPromise(rid: number, path: number[]): CapHandle;
+	readonly localCaps?: CapHandle[];
+};
 
 let lastId = 0n;
 
@@ -26,10 +44,17 @@ export function nextResourceId(): ResourceId {
 type Encoding = {
 	parked: Parked;
 	pumps: Pump[];
+	afterSend: Cleanup[];
+	rollbacks: Cleanup[];
 	destination: Uint8Array;
 	pipePair: PipePairFn | null;
+	capHost: CapEncodeHost | null;
 };
-type Decoding = { makeDrop: (id: ResourceId) => Cleanup; pipes: PipeHost };
+type Decoding = {
+	makeDrop: (id: ResourceId) => Cleanup;
+	pipes: PipeHost;
+	capHost: CapDecodeHost | null;
+};
 
 let encoding: Encoding | null = null;
 let decoding: Decoding | null = null;
@@ -38,16 +63,36 @@ export function withEncode<R>(
 	destination: Uint8Array,
 	f: () => R,
 	pipePair: PipePairFn | null = null,
-): { result: R; parked: Parked; pumps: Pump[] } {
+	capHost: CapEncodeHost | null = null,
+): { result: R; parked: Parked; pumps: Pump[]; afterSend: Cleanup[] } {
 	const prev = encoding;
-	const context: Encoding = { parked: [], pumps: [], destination, pipePair };
+	const context: Encoding = {
+		parked: [],
+		pumps: [],
+		afterSend: [],
+		rollbacks: [],
+		destination,
+		pipePair,
+		capHost,
+	};
 	encoding = context;
 	try {
 		const result = f();
-		return { result, parked: context.parked, pumps: context.pumps };
+		return {
+			result,
+			parked: context.parked,
+			pumps: context.pumps,
+			afterSend: context.afterSend,
+		};
 	} catch (e) {
 		for (const [, cleanup] of context.parked) {
 			cleanup();
+		}
+		for (const rollback of context.rollbacks) {
+			rollback();
+		}
+		for (const done of context.afterSend) {
+			done();
 		}
 		throw e;
 	} finally {
@@ -59,9 +104,10 @@ export function withDecode<R>(
 	makeDrop: (id: ResourceId) => Cleanup,
 	pipes: PipeHost,
 	f: () => R,
+	capHost: CapDecodeHost | null = null,
 ): R {
 	const prev = decoding;
-	decoding = { makeDrop, pipes };
+	decoding = { makeDrop, pipes, capHost };
 	try {
 		return f();
 	} finally {
@@ -85,8 +131,24 @@ export function pushPump(pump: Pump): boolean {
 	return true;
 }
 
+export function encodeCapHost(): CapEncodeHost | null {
+	return encoding?.capHost ?? null;
+}
+
+export function pushAfterSend(fn: Cleanup): void {
+	encoding?.afterSend.push(fn);
+}
+
+export function pushEncodeRollback(fn: Cleanup): void {
+	encoding?.rollbacks.push(fn);
+}
+
 export function decodePipeHost(): PipeHost | null {
 	return decoding?.pipes ?? null;
+}
+
+export function decodeCapHost(): CapDecodeHost | null {
+	return decoding?.capHost ?? null;
 }
 
 const finalizer = new FinalizationRegistry<{ cleanup: Cleanup | null }>(

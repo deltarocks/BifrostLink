@@ -22,6 +22,8 @@ export type RpcErrorCode =
 	| 'cancelled'
 	| 'unknown_service'
 	| 'unknown_method'
+	| 'unknown_capability'
+	| 'broken_promise'
 	| 'not_streaming'
 	| 'bad_request'
 	| 'internal'

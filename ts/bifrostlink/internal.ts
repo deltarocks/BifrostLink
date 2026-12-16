@@ -1,7 +1,9 @@
 import { Input, Output, PdsError } from '@deltarocks/pds-bytes-runtime';
 import * as add_forwarded from './generated/bifrostlink/Internal/add_forwarded/Request.ts';
 import * as cancel_request from './generated/bifrostlink/Internal/cancel_request/Request.ts';
+import * as cap_release from './generated/bifrostlink/Internal/cap_release/Request.ts';
 import * as datagram from './generated/bifrostlink/Internal/datagram/Request.ts';
+import * as finish_promise from './generated/bifrostlink/Internal/finish_promise/Request.ts';
 import * as pipe_connected from './generated/bifrostlink/Internal/pipe_connected/Request.ts';
 import * as pipe_failed from './generated/bifrostlink/Internal/pipe_failed/Request.ts';
 import * as pipe_frame from './generated/bifrostlink/Internal/pipe_frame/Request.ts';
@@ -21,6 +23,7 @@ import {
 } from './generated/bifrostlink/Internal/service.ts';
 import * as update_forwarded from './generated/bifrostlink/Internal/update_forwarded/Request.ts';
 import * as Header from './generated/Header.ts';
+import type * as Header_body_request_target from './generated/Header_body_request_target.ts';
 import type * as ResponseStatus from './generated/ResponseStatus.ts';
 import type * as RpcFailure from './generated/RpcFailure.ts';
 import { RpcError } from './error.ts';
@@ -54,23 +57,36 @@ function encode<T>(value: T, serialize: (v: T, o: Output) => void): Uint8Array {
 
 const UNSTAMPED = { index: 0, at: 0 };
 
+export type CallTarget = Header_body_request_target.Ty;
+
 export function request(
-	service: number,
+	target: CallTarget | number,
 	method: number,
 	rid: number | null,
 	body: Uint8Array,
 	streamCredits: number | null = null,
+	trackPromise = false,
 ): Uint8Array {
+	const resolvedTarget: CallTarget = typeof target === 'number'
+		? { kind: 'service', value: target }
+		: target;
 	return encode<Header.Ty>({
-		kind: 'request',
-		value: {
-			sender: UNSTAMPED,
-			receiver: UNSTAMPED,
-			service,
-			method,
-			rid: rid === null ? null : BigInt(rid),
-			stream_credits: streamCredits,
-			body,
+		body: {
+			kind: 'request',
+			value: {
+				sender: UNSTAMPED,
+				receiver: UNSTAMPED,
+				target: resolvedTarget,
+				method,
+				rid: rid === null
+					? { kind: 'none' }
+					: { kind: 'some', value: BigInt(rid) },
+				stream_credits: streamCredits === null
+					? { kind: 'none' }
+					: { kind: 'some', value: streamCredits },
+				track_promise: trackPromise ? { kind: 'yes' } : { kind: 'no' },
+				body,
+			},
 		},
 	}, Header.serialize);
 }
@@ -80,12 +96,14 @@ export function response(
 	status: ResponseStatus.Ty,
 ): Uint8Array {
 	return encode<Header.Ty>({
-		kind: 'response',
-		value: {
-			rid: BigInt(rid),
-			from: UNSTAMPED,
-			to: UNSTAMPED,
-			status,
+		body: {
+			kind: 'response',
+			value: {
+				rid: BigInt(rid),
+				from: UNSTAMPED,
+				to: UNSTAMPED,
+				status,
+			},
 		},
 	}, Header.serialize);
 }
@@ -181,6 +199,13 @@ export function failureToRpcError(failure: RpcFailure.Ty): RpcError {
 			return new RpcError('not_streaming', 'method is not streaming');
 		case 'protocol':
 			return new RpcError('protocol', `protocol error: ${failure.value}`);
+		case 'unknown_capability':
+			return new RpcError('unknown_capability', 'unknown capability');
+		case 'broken_promise':
+			return new RpcError(
+				'broken_promise',
+				`broken promise: ${failure.value}`,
+			);
 	}
 }
 
@@ -245,6 +270,27 @@ export function streamCredit(
 		method.stream_credit,
 		{ rid: BigInt(rid), credits },
 		stream_credit.serialize,
+	);
+}
+
+export function capRelease(
+	id: number,
+	count: number,
+): Uint8Array {
+	return message(
+		method.cap_release,
+		{ id, count },
+		cap_release.serialize,
+	);
+}
+
+export function finishPromise(
+	rid: number,
+): Uint8Array {
+	return message(
+		method.finish_promise,
+		{ rid: BigInt(rid) },
+		finish_promise.serialize,
 	);
 }
 
@@ -342,8 +388,9 @@ export function rendezvous(value: Message): Uint8Array {
 	}
 }
 
-export function isDatagram(service: number, m: number): boolean {
-	return service === ID && m === method.datagram;
+export function isDatagram(target: CallTarget, m: number): boolean {
+	return target.kind === 'service' && target.value === ID &&
+		m === method.datagram;
 }
 
 export function isRoute(m: number): boolean {
@@ -356,13 +403,15 @@ export function datagramFlow(sender: Key, receiver: Key): Flow {
 }
 
 export function forwardLane(
-	service: number,
+	target: CallTarget,
 	m: number,
 	sender: Key,
 	receiver: Key,
 	body: Uint8Array,
 ): Lane {
-	if (service !== ID || m !== method.pipe_frame) {
+	if (
+		target.kind !== 'service' || target.value !== ID || m !== method.pipe_frame
+	) {
 		return CONTROL;
 	}
 	try {
@@ -396,6 +445,8 @@ export type Incoming =
 	| { kind: 'remove_forwarded'; index: number }
 	| { kind: 'cancel_request'; rid: bigint }
 	| { kind: 'stream_credit'; rid: bigint; credits: number }
+	| { kind: 'cap_release'; id: number; count: number }
+	| { kind: 'finish_promise'; rid: bigint }
 	| { kind: 'resource_dropped'; id: ResourceId }
 	| { kind: 'pipe_connected'; id: ResourceId; provider: string }
 	| { kind: 'pipe_failed'; id: ResourceId; error: string }
@@ -529,6 +580,14 @@ export function decode(m: number, body: Uint8Array): Incoming {
 		case method.stream_credit: {
 			const r = decodeBody(body, stream_credit.deserialize);
 			return { kind: 'stream_credit', rid: r.rid, credits: r.credits };
+		}
+		case method.cap_release: {
+			const r = decodeBody(body, cap_release.deserialize);
+			return { kind: 'cap_release', id: r.id, count: r.count };
+		}
+		case method.finish_promise: {
+			const r = decodeBody(body, finish_promise.deserialize);
+			return { kind: 'finish_promise', rid: r.rid };
 		}
 		default:
 			throw new PdsError('InvalidValue', `unknown internal method ${m}`);

@@ -4,15 +4,18 @@ import * as Header from './generated/Header.ts';
 export type Slots = { sender: number; receiver: number };
 
 export function indexes(header: Header.Ty): [number, number] {
-	return header.kind === 'request'
-		? [header.value.sender.index, header.value.receiver.index]
-		: [header.value.from.index, header.value.to.index];
+	return header.body.kind === 'request'
+		? [header.body.value.sender.index, header.body.value.receiver.index]
+		: [header.body.value.from.index, header.body.value.to.index];
 }
 
 export function slotsOf(header: Header.Ty): Slots {
-	return header.kind === 'request'
-		? { sender: header.value.sender.at, receiver: header.value.receiver.at }
-		: { sender: header.value.from.at, receiver: header.value.to.at };
+	return header.body.kind === 'request'
+		? {
+			sender: header.body.value.sender.at,
+			receiver: header.body.value.receiver.at,
+		}
+		: { sender: header.body.value.from.at, receiver: header.body.value.to.at };
 }
 
 export function slots(message: Uint8Array): Slots | null {

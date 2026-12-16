@@ -67,12 +67,13 @@ checksum = "ba73fde82d895a41b0f864a3657264424d9804474e343edc5ca2a4a804218736"
 
 [[package]]
 name = "bifrostlink"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "bytes",
  "futures",
  "madsim",
  "madsim-tokio",
+ "pds-bits-runtime",
  "pds-bytes-runtime",
  "rand 0.10.5",
  "thiserror",
@@ -82,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "bifrostlink-ports"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "bifrostlink",
  "bytes",
@@ -544,6 +545,15 @@ name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
+
+[[package]]
+name = "pds-bits-runtime"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c93dbc612c63a3dc0d5b069aa7a2cd7072a925d3b3de64f466b5a42d073e9f5f"
+dependencies = [
+ "pds-bytes-runtime",
+]
 
 [[package]]
 name = "pds-bytes-runtime"

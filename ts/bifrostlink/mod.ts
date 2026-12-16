@@ -1,4 +1,11 @@
 export {
+	CapHandle,
+	type CapMethodFlags,
+	CapPromise,
+	type DynCall,
+	type DynCapServer,
+} from './cap.ts';
+export {
 	BifrostError,
 	type ErrorDecoder,
 	type ErrorEncoder,

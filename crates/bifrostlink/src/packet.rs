@@ -4,10 +4,16 @@ use bytes::{Bytes, BytesMut};
 
 use crate::error::RpcError;
 use crate::generated::view::{
-	Header, HeaderRequest, HeaderResponse, ResponseStatus, RpcFailure, ThrownError, header,
+	Header, HeaderBody, HeaderBodyRequest, HeaderBodyResponse, ResponseStatus, RpcFailure,
+	ThrownError, header,
+};
+use crate::generated::{
+	HeaderBodyRequestRid, HeaderBodyRequestStreamCredits, HeaderBodyRequestTarget,
+	HeaderBodyRequestTrackPromise, PromiseRef,
 };
 use crate::link::PEER;
 use crate::outbox::{Lane, flow_of};
+use crate::peer::CallTarget;
 use crate::{AddressT, decode_body, pds};
 
 #[derive(Debug)]
@@ -29,23 +35,48 @@ fn envelope(value: &Header<'_>) -> Bytes {
 
 pub(crate) fn request<A: AddressT>(
 	receiver: &A,
-	service: u32,
+	target: &CallTarget,
 	method: u32,
 	rid: Option<&RequestId>,
 	stream_credits: Option<u32>,
+	track_promise: bool,
 	body: &[u8],
 ) -> OutgoingMessage<A> {
+	let target = match target {
+		CallTarget::Service(service) => HeaderBodyRequestTarget::Service(*service),
+		CallTarget::Cap(id) => HeaderBodyRequestTarget::Cap(id.0),
+		CallTarget::Promise { rid, path } => HeaderBodyRequestTarget::Promise(PromiseRef {
+			rid: rid.0,
+			path: path.clone(),
+		}),
+	};
+	let rid = match rid {
+		Some(r) => HeaderBodyRequestRid::Some(r.0),
+		None => HeaderBodyRequestRid::None,
+	};
+	let stream_credits = match stream_credits {
+		Some(c) => HeaderBodyRequestStreamCredits::Some(c),
+		None => HeaderBodyRequestStreamCredits::None,
+	};
+	let track_promise = if track_promise {
+		HeaderBodyRequestTrackPromise::Yes
+	} else {
+		HeaderBodyRequestTrackPromise::No
+	};
 	OutgoingMessage {
 		to: receiver.clone(),
-		message: envelope(&Header::Request(HeaderRequest {
-			sender: &UNSTAMPED,
-			receiver: &UNSTAMPED,
-			service,
-			method,
-			rid: rid.map(|r| r.0),
-			stream_credits,
-			body,
-		})),
+		message: envelope(&Header {
+			body: HeaderBody::Request(HeaderBodyRequest {
+				sender: &UNSTAMPED,
+				receiver: &UNSTAMPED,
+				target,
+				method,
+				rid,
+				stream_credits,
+				track_promise,
+				body,
+			}),
+		}),
 	}
 }
 
@@ -56,12 +87,14 @@ pub(crate) fn response<A: AddressT>(
 ) -> OutgoingMessage<A> {
 	OutgoingMessage {
 		to: to.clone(),
-		message: envelope(&Header::Response(HeaderResponse {
-			rid: rid.0,
-			from: &UNSTAMPED,
-			to: &UNSTAMPED,
-			status: status.clone(),
-		})),
+		message: envelope(&Header {
+			body: HeaderBody::Response(HeaderBodyResponse {
+				rid: rid.0,
+				from: &UNSTAMPED,
+				to: &UNSTAMPED,
+				status: status.clone(),
+			}),
+		}),
 	}
 }
 
@@ -146,6 +179,8 @@ pub(crate) fn failure_to_rpc_error(failure: &RpcFailure<'_>) -> RpcError {
 		RpcFailure::Internal(msg) => RpcError::Internal((*msg).to_owned()),
 		RpcFailure::NotStreaming => RpcError::NotStreaming,
 		RpcFailure::Protocol(msg) => RpcError::Protocol((*msg).to_owned()),
+		RpcFailure::UnknownCapability => RpcError::UnknownCapability,
+		RpcFailure::BrokenPromise(msg) => RpcError::BrokenPromise((*msg).to_owned()),
 	}
 }
 
@@ -170,14 +205,14 @@ pub(crate) fn stream_lane(from: &impl Hash, to: &impl Hash, rid: &RequestId) -> 
 	Lane::Bulk(flow_of((from, to, rid.0)))
 }
 
-pub(crate) fn decode(message: &[u8]) -> pds::Result<Header<'_>> {
-	decode_body(message, |input| header::deserialize(input))
+pub(crate) fn decode(message: &[u8]) -> pds::Result<HeaderBody<'_>> {
+	decode_body(message, |input| header::deserialize(input)).map(|h| h.body)
 }
 
-pub(crate) fn indexes(header: &Header<'_>) -> (u16, u16) {
+pub(crate) fn indexes(header: &HeaderBody<'_>) -> (u16, u16) {
 	let (sender, receiver) = match header {
-		Header::Request(request) => (request.sender, request.receiver),
-		Header::Response(response) => (response.from, response.to),
+		HeaderBody::Request(request) => (request.sender, request.receiver),
+		HeaderBody::Response(response) => (response.from, response.to),
 	};
 	(u16::from_be_bytes(*sender), u16::from_be_bytes(*receiver))
 }
@@ -190,8 +225,8 @@ pub(crate) struct Slots {
 
 pub(crate) fn slots(message: &[u8]) -> pds::Result<Slots> {
 	let (sender, receiver) = match decode(message)? {
-		Header::Request(request) => (request.sender, request.receiver),
-		Header::Response(response) => (response.from, response.to),
+		HeaderBody::Request(request) => (request.sender, request.receiver),
+		HeaderBody::Response(response) => (response.from, response.to),
 	};
 	let base = message.as_ptr() as usize;
 	Ok(Slots {

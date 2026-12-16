@@ -335,3 +335,133 @@ Deno.test('input, output, and bidirectional iterators cross the language boundar
 		['group-1', [4n, 5n, 6n, 7n]],
 	]);
 });
+
+Deno.test('capabilities and promise pipelining cross the language boundary', async () => {
+	await using js = await peer(1, 2);
+	const factory = new test.Factory.Client(js.rpc.remote(2));
+
+	// 1. Basic TS -> Rust cap creation, concurrent calls, ReceiverHosted downcast, and deterministic drop
+	{
+		using c = await within(factory.create({ initial: 10n, fail: false }));
+		const [r1, r2] = await within(
+			Promise.all([c.inc({ by: 5n }), c.inc({ by: 7n })]),
+		);
+		assertEquals(r1 + r2, 15n + 22n);
+		assertEquals(await within(c.get()), 22n);
+		assertEquals(await within(factory.check_local({ c })), true);
+		assertEquals(await within(factory.sum_two({ a: c, b: c })), 44n);
+
+		// Streaming, notification, and typed error on Rust-hosted capability
+		const streamVals: bigint[] = [];
+		for await (const v of c.add_stream({ count: 3n })) {
+			streamVals.push(v);
+		}
+		assertEquals(streamVals, [23n, 24n, 25n]);
+
+		c.add_notify({ by: 5n });
+		assertEquals(await within(c.get()), 30n);
+
+		const ioErr = await assertRejects(
+			() => within(c.fail({ msg: 'rust cap err' })),
+			test.IoFailed.Error,
+		);
+		assertEquals(ioErr.data.message, 'rust cap err');
+	}
+	await until(() => js.pinger.observed.includes(8001n));
+
+	// 2. Direct promise pipelining TS -> Rust + deterministic drop via `using`
+	{
+		using p = factory.create({ initial: 100n, fail: false });
+		assertEquals(await within(p.inc({ by: 25n })), 125n);
+	}
+	await until(() => js.pinger.observed.includes(8002n));
+
+	// 3. Multi-hop promise pipelining TS -> Rust: create().fork().inc()
+	assertEquals(
+		await within(
+			factory.create({ initial: 50n, fail: false }).fork().inc({ by: 9n }),
+		),
+		59n,
+	);
+
+	// 4. Struct-field pipelining & pipelined arguments TS -> Rust
+	{
+		using pair = factory.create_pair({ label: 'interop', a: 30n, b: 40n });
+		const [r1, r2, sum] = await within(Promise.all([
+			pair.first.inc({ by: 1n }),
+			pair.second.inc({ by: 2n }),
+			factory.sum_two({ a: pair.first, b: pair.second }),
+		]));
+		assertEquals([r1, r2], [31n, 42n]);
+		assertEquals(sum, 73n);
+	}
+
+	// 5. Upstream failure -> BrokenPromise (1-hop and multi-hop)
+	const broken1 = await assertRejects(
+		() => within(factory.create({ initial: 0n, fail: true }).inc({ by: 1n })),
+		RpcError,
+	);
+	assertEquals(broken1.code, 'broken_promise');
+	const broken2 = await assertRejects(
+		() =>
+			within(
+				factory.create({ initial: 0n, fail: true }).fork().inc({ by: 1n }),
+			),
+		RpcError,
+	);
+	assertEquals(broken2.code, 'broken_promise');
+
+	// 6. Streaming capabilities Rust -> TS
+	const streamed: bigint[] = [];
+	for await (const c of factory.stream_counters({ count: 3n })) {
+		streamed.push(await within(c.get()));
+		c.dispose();
+	}
+	assertEquals(streamed, [0n, 10n, 20n]);
+
+	// 7. Client callback capability: Rust calls back into TS Counter AND pipelines Rust -> TS!
+	class TsCounter implements test.Counter.Server {
+		value: bigint;
+		constructor(initial: bigint) {
+			this.value = initial;
+		}
+		inc({ by }: { by: bigint }): bigint {
+			this.value += by;
+			return this.value;
+		}
+		get(): bigint {
+			return this.value;
+		}
+		fork(): test.Counter.Client {
+			return test.Counter.Client.local(new TsCounter(this.value));
+		}
+		async *add_stream({ count }: { count: bigint }): AsyncIterable<bigint> {
+			for (let i = 0n; i < count; i++) {
+				this.value += 1n;
+				yield this.value;
+			}
+		}
+		add_notify({ by }: { by: bigint }): void {
+			this.value += by;
+		}
+		fail({ msg }: { msg: string }): Promise<bigint> {
+			return Promise.reject(new test.IoFailed.Error({ message: msg }));
+		}
+	}
+	const tsRaw = new TsCounter(200n);
+	const tsCap = test.Counter.Client.local(tsRaw);
+	assertEquals(await within(factory.check_local({ c: tsCap })), false);
+	// Direct Rust -> TS call
+	assertEquals(
+		await within(factory.use_callback({ cb: tsCap, by: 15n })),
+		215n,
+	);
+	assertEquals(tsRaw.value, 215n);
+	// Rust -> TS promise pipelining (`by >= 1000` triggers `cb.fork().inc(by - 1000).await`)
+	assertEquals(
+		await within(factory.use_callback({ cb: tsCap, by: 1007n })),
+		222n,
+	);
+	// Original TS counter was forked, so its value stays 215n!
+	assertEquals(tsRaw.value, 215n);
+});

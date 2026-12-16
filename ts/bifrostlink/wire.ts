@@ -1,6 +1,13 @@
+import * as caps from './cap.ts';
 import * as iterators from './iterator.ts';
 import * as pipes from './pipe/mod.ts';
 import * as resources from './resource.ts';
+
+export const cap = {
+	serialize: caps.serialize,
+	deserialize: caps.deserialize,
+	size_of: caps.size_of,
+};
 
 export const resource = {
 	serialize: resources.serialize,

@@ -145,4 +145,69 @@ namespace(test) {
 			field(per_group) => varu64;
 		} => iterator => LabeledStream;
 	};
+
+	interface(Counter) {
+		throws(IoFailed);
+
+		request(inc, id: 1) {
+			field(by) => varu64;
+		} => varu64;
+
+		request(get, id: 2) {} => varu64;
+
+		request(fork, id: 3) {} => Counter;
+
+		request(add_stream, id: 4) {
+			field(count) => varu64;
+		} => iterator => varu64;
+
+		notification(add_notify, id: 5) {
+			field(by) => varu64;
+		};
+
+		request(fail, id: 6) {
+			field(msg) => pstring(Count: varu32);
+		} => varu64;
+	};
+
+	def(CounterPair) {
+		export;
+	} => container {
+		field(label) => pstring(Count: varu32);
+		field(first) => Counter;
+		field(second) => Counter;
+	};
+
+	service(Factory) {
+		throws(IoFailed);
+
+		request(create, id: 1) {
+			field(initial) => varu64;
+			field(fail) => bool;
+		} => Counter;
+
+		request(create_pair, id: 2) {
+			field(label) => pstring(Count: varu32);
+			field(a) => varu64;
+			field(b) => varu64;
+		} => CounterPair;
+
+		request(sum_two, id: 3) {
+			field(a) => Counter;
+			field(b) => Counter;
+		} => varu64;
+
+		request(check_local, id: 4) {
+			field(c) => Counter;
+		} => bool;
+
+		request(use_callback, id: 5) {
+			field(cb) => Counter;
+			field(by) => varu64;
+		} => varu64;
+
+		request(stream_counters, id: 6) {
+			field(count) => varu64;
+		} => iterator => Counter;
+	};
 };

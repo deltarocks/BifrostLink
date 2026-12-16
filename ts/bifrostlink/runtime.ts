@@ -1,5 +1,14 @@
 export * from '@deltarocks/pds-bytes-runtime';
+export * as bits from '@deltarocks/pds-bits-runtime';
 export * as protobuf from '@deltarocks/pds-bytes-runtime/protobuf';
+export {
+	CapHandle,
+	type CapMethodFlags,
+	CapPromise,
+	type DynCall,
+	type DynCapServer,
+	type Encoded,
+} from './cap.ts';
 export {
 	BifrostError,
 	type ErrorDecoder,
@@ -8,8 +17,12 @@ export {
 	StreamError,
 } from './error.ts';
 export { Channel, type InputStream } from './iterator.ts';
-export { OutputStream, type StreamOptions } from './output_stream.ts';
+export {
+	DEFAULT_STREAM_WINDOW,
+	OutputStream,
+	type StreamOptions,
+} from './output_stream.ts';
 export { Pipe } from './pipe/mod.ts';
 export { Resource } from './resource.ts';
-export { Call, type Encoded, Remote, Rpc } from './rpc.ts';
-export { iterator, pipe, resource } from './wire.ts';
+export { Call, Remote, Rpc } from './rpc.ts';
+export { cap, iterator, pipe, resource } from './wire.ts';

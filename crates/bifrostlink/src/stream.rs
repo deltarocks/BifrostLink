@@ -8,12 +8,14 @@ use futures::Stream;
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use tokio::sync::Notify;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::AbortHandle;
 
+use crate::cap::PromiseAnchor;
 use crate::error::{RpcError, StreamClosed, TrySendError};
-use crate::pipe::PipeHost;
-use crate::resource::{self, Cleanup, ResourceId};
+use crate::packet::RequestId;
+use crate::peer::DynPeer;
+use crate::resource;
 use crate::{Config, decode_body, pds};
 
 /// Default per-stream item credit window.
@@ -127,6 +129,10 @@ pub(crate) trait RawSinkErased: Send + Sync {
 		self: Arc<Self>,
 		serialize: Box<dyn FnOnce(&mut pds::Output) -> pds::Result<()> + Send>,
 	) -> BoxFuture<'static, Result<(), StreamClosed>>;
+	fn send_raw_item(
+		self: Arc<Self>,
+		body: Vec<u8>,
+	) -> BoxFuture<'static, Result<(), StreamClosed>>;
 	fn is_closed(&self) -> bool;
 	fn closed(self: Arc<Self>) -> BoxFuture<'static, ()>;
 }
@@ -138,10 +144,118 @@ pub struct RawSink<C: Config> {
 	pub(crate) _marker: std::marker::PhantomData<fn() -> C>,
 }
 
+/// Type-erased raw sink handed to generated `interface::Server` streaming handlers.
+#[doc(hidden)]
+pub struct DynRawSink {
+	pub(crate) inner: Arc<dyn RawSinkErased>,
+}
+
+struct LocalRawSink {
+	tx: UnboundedSender<StreamEvent>,
+}
+
+impl RawSinkErased for LocalRawSink {
+	fn try_send_item(
+		&self,
+		serialize: &mut dyn FnMut(&mut pds::Output) -> pds::Result<()>,
+	) -> Result<(), TryAcquireError> {
+		if self.tx.is_closed() {
+			return Err(TryAcquireError::Closed);
+		}
+		let mut output = pds::Output::new();
+		let (res, _parked, _pumps, local_caps, _tokens) =
+			resource::with_encode_local(|| serialize(&mut output));
+		if res.is_err() {
+			return Err(TryAcquireError::Closed);
+		}
+		self.tx
+			.send(StreamEvent::LocalItem(
+				Bytes::from(output.into_inner()),
+				local_caps,
+			))
+			.map_err(|_| TryAcquireError::Closed)
+	}
+
+	fn send_item(
+		self: Arc<Self>,
+		serialize: Box<dyn FnOnce(&mut pds::Output) -> pds::Result<()> + Send>,
+	) -> BoxFuture<'static, Result<(), StreamClosed>> {
+		Box::pin(async move {
+			if self.tx.is_closed() {
+				return Err(StreamClosed);
+			}
+			let mut output = pds::Output::new();
+			let (res, _parked, _pumps, local_caps, _tokens) =
+				resource::with_encode_local(|| serialize(&mut output));
+			if res.is_err() {
+				return Err(StreamClosed);
+			}
+			self.tx
+				.send(StreamEvent::LocalItem(
+					Bytes::from(output.into_inner()),
+					local_caps,
+				))
+				.map_err(|_| StreamClosed)
+		})
+	}
+
+	fn send_raw_item(
+		self: Arc<Self>,
+		body: Vec<u8>,
+	) -> BoxFuture<'static, Result<(), StreamClosed>> {
+		Box::pin(async move {
+			self.tx
+				.send(StreamEvent::Item(Bytes::from(body)))
+				.map_err(|_| StreamClosed)
+		})
+	}
+
+	fn is_closed(&self) -> bool {
+		self.tx.is_closed()
+	}
+
+	fn closed(self: Arc<Self>) -> BoxFuture<'static, ()> {
+		Box::pin(async move {
+			self.tx.closed().await;
+		})
+	}
+}
+
+impl DynRawSink {
+	pub(crate) fn new(inner: Arc<dyn RawSinkErased>) -> Self {
+		Self { inner }
+	}
+
+	pub(crate) fn local(tx: UnboundedSender<StreamEvent>) -> Self {
+		Self {
+			inner: Arc::new(LocalRawSink { tx }),
+		}
+	}
+
+	pub(crate) fn send_raw_item(
+		&self,
+		body: Vec<u8>,
+	) -> BoxFuture<'static, Result<(), StreamClosed>> {
+		self.inner.clone().send_raw_item(body)
+	}
+}
+
 /// Internal helper used by generated streaming service code to construct a [`ResponseSink`].
 #[doc(hidden)]
 pub fn into_response_sink<C: Config, T: Send + 'static>(
 	raw: RawSink<C>,
+	encode: impl Fn(&T, &mut pds::Output) -> pds::Result<()> + Send + Sync + 'static,
+) -> ResponseSink<T> {
+	ResponseSink {
+		raw: raw.inner,
+		encode: Arc::new(encode),
+	}
+}
+
+/// Internal helper used by generated streaming interface code to construct a [`ResponseSink`].
+#[doc(hidden)]
+pub fn into_dyn_response_sink<T: Send + 'static>(
+	raw: DynRawSink,
 	encode: impl Fn(&T, &mut pds::Output) -> pds::Result<()> + Send + Sync + 'static,
 ) -> ResponseSink<T> {
 	ResponseSink {
@@ -206,6 +320,7 @@ impl<T: Send + 'static> ResponseSink<T> {
 
 pub(crate) enum StreamEvent {
 	Item(Bytes),
+	LocalItem(Bytes, Vec<crate::cap::CapHandle>),
 	End,
 	Thrown {
 		id: u32,
@@ -216,29 +331,57 @@ pub(crate) enum StreamEvent {
 	Failed(RpcError),
 }
 
-pub(crate) struct StreamCancelGuard {
-	cancel: Option<Box<dyn FnOnce() + Send>>,
+struct StreamCancelGuard {
+	peer: Option<Arc<dyn DynPeer>>,
+	rid: RequestId,
 	pumps: Vec<AbortHandle>,
+	_upstream: Option<Arc<PromiseAnchor>>,
+	armed: bool,
 }
 
 impl StreamCancelGuard {
-	pub(crate) fn new(cancel: Box<dyn FnOnce() + Send>, pumps: Vec<AbortHandle>) -> Self {
+	fn remote(
+		peer: Arc<dyn DynPeer>,
+		rid: RequestId,
+		pumps: Vec<AbortHandle>,
+		upstream: Option<Arc<PromiseAnchor>>,
+	) -> Self {
 		Self {
-			cancel: Some(cancel),
+			peer: Some(peer),
+			rid,
 			pumps,
+			_upstream: upstream,
+			armed: true,
 		}
 	}
 
-	pub(crate) fn defuse(&mut self) {
-		self.cancel = None;
-		for p in self.pumps.drain(..) {
-			p.abort();
+	fn local(task: AbortHandle) -> Self {
+		Self {
+			peer: None,
+			rid: RequestId(0),
+			pumps: vec![task],
+			_upstream: None,
+			armed: true,
 		}
 	}
 
-	pub(crate) fn cancel_now(&mut self) {
-		if let Some(cancel) = self.cancel.take() {
-			cancel();
+	fn defuse(&mut self) {
+		self.armed = false;
+		if self.peer.is_some() {
+			for p in self.pumps.drain(..) {
+				p.abort();
+			}
+		} else {
+			self.pumps.clear();
+		}
+	}
+
+	fn cancel_now(&mut self) {
+		if self.armed {
+			self.armed = false;
+			if let Some(peer) = &self.peer {
+				peer.cancel_request(self.rid.clone());
+			}
 		}
 		for p in self.pumps.drain(..) {
 			p.abort();
@@ -254,17 +397,15 @@ impl Drop for StreamCancelGuard {
 
 type DecodeItemFn<T> = Box<dyn Fn(&mut pds::Input<'_>) -> pds::Result<T> + Send + Sync>;
 type DecodeErrFn<E> = Box<dyn FnOnce(u32, String, String, Bytes) -> E + Send>;
-type MakeDropFn = Arc<dyn Fn(ResourceId) -> Cleanup + Send + Sync>;
 
 struct ActiveStream<T, E> {
 	rx: UnboundedReceiver<StreamEvent>,
 	decode: DecodeItemFn<T>,
 	decode_err: Option<DecodeErrFn<E>>,
-	make_drop: MakeDropFn,
-	pipes: Arc<dyn PipeHost>,
+	peer: Option<Arc<dyn DynPeer>>,
+	rid: RequestId,
 	window: u32,
 	consumed: u32,
-	grant: Box<dyn Fn(u32) + Send + Sync>,
 	guard: StreamCancelGuard,
 }
 
@@ -289,27 +430,48 @@ impl<T, E> fmt::Debug for OutputStream<T, E> {
 }
 
 impl<T, E> OutputStream<T, E> {
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn active(
 		rx: UnboundedReceiver<StreamEvent>,
 		decode: DecodeItemFn<T>,
 		decode_err: DecodeErrFn<E>,
-		make_drop: MakeDropFn,
-		pipes: Arc<dyn PipeHost>,
+		peer: Arc<dyn DynPeer>,
+		rid: RequestId,
 		window: u32,
-		grant: Box<dyn Fn(u32) + Send + Sync>,
-		guard: StreamCancelGuard,
+		pumps: Vec<AbortHandle>,
+		upstream: Option<Arc<PromiseAnchor>>,
+	) -> Self {
+		let guard = StreamCancelGuard::remote(peer.clone(), rid.clone(), pumps, upstream);
+		Self {
+			state: OutputState::Active(ActiveStream {
+				rx,
+				decode,
+				decode_err: Some(decode_err),
+				peer: Some(peer),
+				rid,
+				window: window.max(1),
+				consumed: 0,
+				guard,
+			}),
+		}
+	}
+
+	pub(crate) fn local(
+		rx: UnboundedReceiver<StreamEvent>,
+		decode: DecodeItemFn<T>,
+		decode_err: DecodeErrFn<E>,
+		task: AbortHandle,
 	) -> Self {
 		Self {
 			state: OutputState::Active(ActiveStream {
 				rx,
 				decode,
 				decode_err: Some(decode_err),
-				make_drop,
-				pipes,
-				window: window.max(1),
+				peer: None,
+				rid: RequestId(0),
+				window: DEFAULT_STREAM_WINDOW,
 				consumed: 0,
-				grant,
-				guard,
+				guard: StreamCancelGuard::local(task),
 			}),
 		}
 	}
@@ -388,23 +550,40 @@ impl<T, E: From<RpcError>> Stream for OutputStream<T, E> {
 					Poll::Ready(Some(Err(err)))
 				}
 				Poll::Ready(Some(StreamEvent::Item(body))) => {
-					let make_drop = active.make_drop.clone();
-					let decoded = resource::with_decode(
-						Box::new(move |id| make_drop(id)),
-						active.pipes.clone(),
-						|| decode_body(&body, |input| (active.decode)(input)),
-					);
+					let decoded = match &active.peer {
+						Some(peer) => resource::with_decode(peer.clone(), || {
+							decode_body(&body, |input| (active.decode)(input))
+						}),
+						None => resource::with_decode_local(&[], || {
+							decode_body(&body, |input| (active.decode)(input))
+						}),
+					};
 					match decoded {
 						Ok(item) => {
-							active.consumed += 1;
-							let threshold = (active.window / 2).max(1);
-							if active.consumed >= threshold {
-								let n = active.consumed;
-								active.consumed = 0;
-								(active.grant)(n);
+							if let Some(peer) = &active.peer {
+								active.consumed += 1;
+								let threshold = (active.window / 2).max(1);
+								if active.consumed >= threshold {
+									let n = active.consumed;
+									active.consumed = 0;
+									peer.grant_stream_credit(active.rid.clone(), n);
+								}
 							}
 							Poll::Ready(Some(Ok(item)))
 						}
+						Err(e) => {
+							active.guard.cancel_now();
+							self.state = OutputState::Done;
+							Poll::Ready(Some(Err(RpcError::Decode(e).into())))
+						}
+					}
+				}
+				Poll::Ready(Some(StreamEvent::LocalItem(body, local_caps))) => {
+					let decoded = resource::with_decode_local(&local_caps, || {
+						decode_body(&body, |input| (active.decode)(input))
+					});
+					match decoded {
+						Ok(item) => Poll::Ready(Some(Ok(item))),
 						Err(e) => {
 							active.guard.cancel_now();
 							self.state = OutputState::Done;

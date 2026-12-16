@@ -11,6 +11,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::Config;
+use crate::peer::DynPeer;
 use crate::resource::ResourceId;
 
 pub(crate) mod driver;
@@ -115,21 +116,6 @@ pub(crate) enum Outcome {
 	Unreachable,
 }
 
-pub(crate) trait PipeHost: Send + Sync {
-	fn connect<'a>(
-		&'a self,
-		id: ResourceId,
-		provider: &'a str,
-		ticket: &'a [u8],
-		hint: &'a str,
-	) -> Option<BoxFuture<'a, io::Result<PipeStream>>>;
-	fn report(&self, id: ResourceId, result: Result<&str, &str>);
-	fn join<'a>(&'a self, ticket: &'a [u8], hint: &'a str)
-	-> BoxFuture<'a, io::Result<PipeStream>>;
-	fn leave(&self, ticket: &[u8]);
-	fn sent(&self, ticket: &[u8], destination: &[u8]);
-}
-
 pub(crate) type Forget = Arc<dyn Fn() + Send + Sync>;
 
 struct Candidate {
@@ -149,13 +135,13 @@ enum State {
 		id: ResourceId,
 		hint: String,
 		candidates: Vec<Candidate>,
-		host: Arc<dyn PipeHost>,
+		host: Arc<dyn DynPeer>,
 		armed: bool,
 	},
 	End {
 		hint: String,
 		candidates: Vec<Candidate>,
-		host: Arc<dyn PipeHost>,
+		host: Arc<dyn DynPeer>,
 		armed: AtomicBool,
 	},
 }
@@ -182,7 +168,7 @@ impl Pipe {
 		})
 	}
 
-	pub(crate) fn end(ticket: Vec<u8>, hint: &str, host: Arc<dyn PipeHost>) -> Self {
+	pub(crate) fn end(ticket: Vec<u8>, hint: &str, host: Arc<dyn DynPeer>) -> Self {
 		Self(State::End {
 			hint: hint.to_owned(),
 			candidates: vec![Candidate {
@@ -194,7 +180,7 @@ impl Pipe {
 		})
 	}
 
-	pub(crate) fn received(handle: crate::generated::PipeHandle, host: Arc<dyn PipeHost>) -> Self {
+	pub(crate) fn received(handle: crate::generated::PipeHandle, host: Arc<dyn DynPeer>) -> Self {
 		Self(State::Received {
 			id: ResourceId(handle.id),
 			hint: handle.hint,
@@ -220,7 +206,7 @@ impl Pipe {
 		} = &mut self.0
 		{
 			*armed.get_mut() = false;
-			return host.join(&candidates[0].ticket, hint).await;
+			return host.pipe_join(&candidates[0].ticket, hint).await;
 		}
 		let State::Received {
 			id,
@@ -237,14 +223,14 @@ impl Pipe {
 		};
 		let mut errors = Vec::new();
 		for Candidate { provider, ticket } in candidates.iter() {
-			let Some(connecting) = host.connect(*id, provider, ticket, hint) else {
+			let Some(connecting) = host.pipe_connect(*id, provider, ticket, hint) else {
 				errors.push(format!("{provider}: not available here"));
 				continue;
 			};
 			match connecting.await {
 				Ok(stream) => {
 					*armed = false;
-					host.report(*id, Ok(provider));
+					host.pipe_report(*id, Ok(provider));
 					return Ok(stream);
 				}
 				Err(e) => errors.push(format!("{provider}: {e}")),
@@ -256,7 +242,7 @@ impl Pipe {
 			errors.join("; ")
 		};
 		*armed = false;
-		host.report(*id, Err(&error));
+		host.pipe_report(*id, Err(&error));
 		Err(io::Error::other(error))
 	}
 
@@ -333,7 +319,7 @@ impl Drop for Pipe {
 				host,
 				armed: true,
 				..
-			} => host.report(*id, Err("dropped without connecting")),
+			} => host.pipe_report(*id, Err("dropped without connecting")),
 			State::Received { .. } => {}
 			State::End {
 				candidates,
@@ -342,7 +328,7 @@ impl Drop for Pipe {
 				..
 			} => {
 				if *armed.get_mut() {
-					host.leave(&candidates[0].ticket)
+					host.pipe_leave(&candidates[0].ticket)
 				}
 			}
 		}
@@ -498,7 +484,7 @@ pub mod wire {
 			..
 		} = &pipe.0
 		{
-			let Some(destination) = resource::destination(|dest| dest.cloned()) else {
+			let Some(destination) = resource::destination(|dest| dest.map(|d| d.to_vec())) else {
 				warn!("Pipe can only be serialized inside a bifrostlink message");
 				return Err(Error::InvalidValue);
 			};
@@ -506,14 +492,14 @@ pub mod wire {
 				warn!("pipe end already sent or connected");
 				return Err(Error::InvalidValue);
 			}
-			host.sent(&candidates[0].ticket, &destination);
+			host.pipe_sent(&candidates[0].ticket, &destination);
 			return view::pipe_handle::serialize(&handle(pipe), output);
 		}
 		let State::Offered { to, forget, .. } = &pipe.0 else {
 			warn!("a received pipe can't be sent on");
 			return Err(Error::InvalidValue);
 		};
-		match resource::destination(|dest| dest.map(|dest| dest == to)) {
+		match resource::destination(|dest| dest.map(|dest| dest == to.as_slice())) {
 			None => {
 				warn!("Pipe can only be serialized inside a bifrostlink message");
 				return Err(Error::InvalidValue);

@@ -1,5 +1,6 @@
 import("specializer:bytes", u8, u16, u32, bool, void, varu32, varu64);
 import("specializer:protodef", container, union, array, option, pstring, buffer);
+import("specializer:csn1", container as bits_container, uint8, flag, choice, spare, bits_to);
 
 @view borrow
 def_native(addressIndex);
@@ -36,44 +37,126 @@ def(RpcFailure) {
 	variant(not_streaming, match: 5);
 
 	variant(protocol, match: 6) => pstring(Count: varu32);
+
+	variant(unknown_capability, match: 7);
+
+	variant(broken_promise, match: 8) => pstring(Count: varu32);
+};
+
+def(PromiseRef) {
+	export;
+} => container {
+	field(rid) => varu64;
+	field(path) => array(Count: varu32) => varu32;
+};
+
+def(CapRef) {
+	export;
+} => union(Tag: u8) {
+	variant(sender_hosted, match: 0) => varu32;
+
+	variant(receiver_hosted, match: 1) => varu32;
+
+	variant(promise, match: 2) => PromiseRef;
+};
+
+def(ResponseStatusKind) => choice {
+	variant(ok, bits: 'b000);
+	variant(thrown, bits: 'b001);
+	variant(failed, bits: 'b010);
+	variant(item, bits: 'b011);
+	variant(stream_end, bits: 'b100);
+	variant(stream_thrown, bits: 'b101);
+	variant(stream_failed, bits: 'b110);
+};
+
+def(HeaderFlags) {
+	mangle;
+} => bits_to(octets: 1) => choice {
+	variant(request, bits: 'b0) => bits_container {
+		field(target) => uint8(size: 2);
+		field(has_rid) => flag(size: 1);
+		field(has_credits) => flag(size: 1);
+		field(track_promise) => flag(size: 1);
+		field(reserved) => spare(size: 2);
+	};
+
+	variant(response, bits: 'b1) => bits_container {
+		field(status) => ResponseStatusKind;
+		field(reserved) => spare(size: 4);
+	};
 };
 
 def(ResponseStatus) {
 	export;
-} => union(Tag: u8) {
-	variant(ok, match: 0) => restBuffer;
+	argument(tag);
+} => union(tag: ./$tag) {
+	variant(ok, match: ok) => restBuffer;
 
-	variant(thrown, match: 1) => ThrownError;
+	variant(thrown, match: thrown) => ThrownError;
 
-	variant(failed, match: 2) => RpcFailure;
+	variant(failed, match: failed) => RpcFailure;
 
-	variant(item, match: 3) => restBuffer;
+	variant(item, match: item) => restBuffer;
 
-	variant(stream_end, match: 4);
+	variant(stream_end, match: stream_end);
 
-	variant(stream_thrown, match: 5) => ThrownError;
+	variant(stream_thrown, match: stream_thrown) => ThrownError;
 
-	variant(stream_failed, match: 6) => RpcFailure;
+	variant(stream_failed, match: stream_failed) => RpcFailure;
 };
 
 def(Header) {
 	export;
-} => union(Tag: u8) {
-	variant(request, match: 0) => container {
-		field(sender) => addressIndex;
-		field(receiver) => addressIndex;
-		field(service) => u32;
-		field(method) => varu32;
-		field(rid) => option => varu64;
-		field(stream_credits) => option => varu32;
-		field(body) => restBuffer;
-	};
+} => container {
+	virtual_field(
+		flags,
+		value: match(./body) {
+			(request: $r) => (request: (
+				target: ./$r/target/@tag,
+				has_rid: ./$r/rid/@tag,
+				has_credits: ./$r/stream_credits/@tag,
+				track_promise: ./$r/track_promise/@tag,
+				reserved: (),
+			));
+			(response: $r) => (response: (
+				status: ./$r/status/@tag,
+				reserved: (),
+			));
+		},
+	) => HeaderFlags;
 
-	variant(response, match: 1) => container {
-		field(rid) => varu64;
-		field(from) => addressIndex;
-		field(to) => addressIndex;
-		field(status) => ResponseStatus;
+	field(body) => union(tag: ../flags) {
+		variant(request, match: (request: $f)) => container {
+			field(sender) => addressIndex;
+			field(receiver) => addressIndex;
+			field(target) => union(tag: ../../$f/target) {
+				variant(service, match: 0) => u32;
+				variant(cap, match: 1) => varu32;
+				variant(promise, match: 2) => PromiseRef;
+			};
+			field(method) => varu32;
+			field(rid) => union(tag: ../../$f/has_rid) {
+				variant(none, match: false);
+				variant(some, match: true) => varu64;
+			};
+			field(stream_credits) => union(tag: ../../$f/has_credits) {
+				variant(none, match: false);
+				variant(some, match: true) => varu32;
+			};
+			field(track_promise) => union(tag: ../../$f/track_promise) {
+				variant(no, match: false);
+				variant(yes, match: true);
+			};
+			field(body) => restBuffer;
+		};
+
+		variant(response, match: (response: $f)) => container {
+			field(rid) => varu64;
+			field(from) => addressIndex;
+			field(to) => addressIndex;
+			field(status) => ResponseStatus(tag: ../../$f/status);
+		};
 	};
 };
 
@@ -230,6 +313,15 @@ namespace(bifrostlink) {
 		notification(stream_credit, id: 15) {
 			field(rid) => varu64;
 			field(credits) => varu32;
+		};
+
+		notification(cap_release, id: 16) {
+			field(id) => varu32;
+			field(count) => varu32;
+		};
+
+		notification(finish_promise, id: 17) {
+			field(rid) => varu64;
 		};
 	};
 };

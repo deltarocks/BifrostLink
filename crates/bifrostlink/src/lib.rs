@@ -27,6 +27,10 @@ pub use iterator::{InputStream, StreamSender};
 mod stream;
 pub use stream::{DEFAULT_STREAM_WINDOW, OutputStream, ResponseSink};
 
+mod cap;
+mod peer;
+pub use cap::{CapHandle, CapId, Promised};
+
 // pub(crate) mod polling;
 // pub use polling::request::PollingRequest;
 
@@ -37,6 +41,7 @@ pub mod error;
 pub use error::{RpcError, StreamClosed, StreamError, TrySendError};
 
 pub mod pds {
+	pub use pds_bits_runtime as bits;
 	pub use pds_bytes_runtime::*;
 }
 pub mod pds_native;

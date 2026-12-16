@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::io;
 
@@ -21,6 +22,12 @@ pub enum RpcError {
 	/// The remote peer does not serve this method ID on this service.
 	#[error("unknown method")]
 	UnknownMethod,
+	/// The target capability ID is unknown, already released, or not owned by the caller.
+	#[error("unknown capability")]
+	UnknownCapability,
+	/// A pipelined call failed because the upstream promise failed or did not yield a capability at the requested path.
+	#[error("broken promise: {0}")]
+	BrokenPromise(String),
 	/// A streaming call was sent to a unary endpoint.
 	#[error("method is not streaming")]
 	NotStreaming,
@@ -98,7 +105,7 @@ pub enum TrySendError<T> {
 pub enum HandlerError {
 	Thrown {
 		id: u32,
-		name: &'static str,
+		name: Cow<'static, str>,
 		message: String,
 		body: Vec<u8>,
 	},
@@ -117,7 +124,7 @@ impl HandlerError {
 		match encode(err, &mut output) {
 			Ok(()) => Self::Thrown {
 				id,
-				name,
+				name: Cow::Borrowed(name),
 				message: err.to_string(),
 				body: output.into_inner(),
 			},

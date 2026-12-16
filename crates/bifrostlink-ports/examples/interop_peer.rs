@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bifrostlink::pds::protobuf::{read_varint, write_varint};
@@ -27,7 +28,8 @@ mod pds_native {
 mod generated;
 
 use generated::test::{
-	Denied, FutureError, IoFailed, NotFound, Stdio, errors, giver, pinger, piper, streamer, taker,
+	Counter, CounterPair, Denied, FutureError, IoFailed, NotFound, Stdio, counter, errors, factory,
+	giver, pinger, piper, streamer, taker,
 };
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
@@ -72,6 +74,7 @@ fn echo(stream: PipeStream) {
 struct Peer {
 	rpc: WeakRpc<Link>,
 	held: Mutex<Vec<Pipe>>,
+	cap_drops: Arc<AtomicU64>,
 }
 
 impl Peer {
@@ -287,6 +290,152 @@ impl streamer::Server<Link> for Arc<Peer> {
 	}
 }
 
+struct InteropCounter {
+	value: AtomicU64,
+	peer: pinger::Client<Link>,
+	drops: Arc<AtomicU64>,
+}
+
+impl InteropCounter {
+	fn new(initial: u64, peer: pinger::Client<Link>, drops: Arc<AtomicU64>) -> Self {
+		Self {
+			value: AtomicU64::new(initial),
+			peer,
+			drops,
+		}
+	}
+}
+
+impl Drop for InteropCounter {
+	fn drop(&mut self) {
+		let n = self.drops.fetch_add(1, Ordering::SeqCst) + 1;
+		let client = self.peer.clone();
+		tokio::spawn(async move {
+			let _ = client.seen(8000 + n);
+		});
+	}
+}
+
+fn map_counter_err(e: counter::Error) -> factory::Error {
+	match e {
+		counter::Error::Denied(d) => factory::Error::Denied(d),
+		counter::Error::IoFailed(i) => factory::Error::IoFailed(i),
+		counter::Error::Rpc(r) => factory::Error::Rpc(r),
+	}
+}
+
+impl counter::Server for InteropCounter {
+	async fn inc(&self, by: u64) -> Result<u64, counter::Error> {
+		Ok(self.value.fetch_add(by, Ordering::SeqCst) + by)
+	}
+	async fn get(&self) -> Result<u64, counter::Error> {
+		Ok(self.value.load(Ordering::SeqCst))
+	}
+	async fn fork(&self) -> Result<Counter, counter::Error> {
+		let cur = self.value.load(Ordering::SeqCst);
+		Ok(Counter::new(InteropCounter::new(
+			cur,
+			self.peer.clone(),
+			self.drops.clone(),
+		)))
+	}
+	async fn add_stream(&self, count: u64, sink: ResponseSink<u64>) -> Result<(), counter::Error> {
+		for _ in 0..count {
+			let v = self.value.fetch_add(1, Ordering::SeqCst) + 1;
+			if sink.send(v).await.is_err() {
+				return Ok(());
+			}
+		}
+		Ok(())
+	}
+	async fn add_notify(&self, by: u64) {
+		self.value.fetch_add(by, Ordering::SeqCst);
+	}
+	async fn fail(&self, msg: String) -> Result<u64, counter::Error> {
+		Err(IoFailed { message: msg }.into())
+	}
+}
+
+impl factory::Server<Link> for Arc<Peer> {
+	async fn create(
+		&self,
+		from: Address,
+		initial: u64,
+		fail: bool,
+	) -> Result<Counter, factory::Error> {
+		if fail {
+			return Err(IoFailed {
+				message: "rust factory failed".into(),
+			}
+			.into());
+		}
+		Ok(Counter::new(InteropCounter::new(
+			initial,
+			self.pinger(from),
+			self.cap_drops.clone(),
+		)))
+	}
+	async fn create_pair(
+		&self,
+		from: Address,
+		label: String,
+		a: u64,
+		b: u64,
+	) -> Result<CounterPair, factory::Error> {
+		Ok(CounterPair {
+			label,
+			first: Counter::new(InteropCounter::new(
+				a,
+				self.pinger(from),
+				self.cap_drops.clone(),
+			)),
+			second: Counter::new(InteropCounter::new(
+				b,
+				self.pinger(from),
+				self.cap_drops.clone(),
+			)),
+		})
+	}
+	async fn sum_two(&self, _from: Address, a: Counter, b: Counter) -> Result<u64, factory::Error> {
+		let va = a.get().await.map_err(map_counter_err)?;
+		let vb = b.get().await.map_err(map_counter_err)?;
+		Ok(va + vb)
+	}
+	async fn check_local(&self, _from: Address, c: Counter) -> Result<bool, factory::Error> {
+		Ok(c.as_local::<InteropCounter>().is_some())
+	}
+	async fn use_callback(
+		&self,
+		_from: Address,
+		cb: Counter,
+		by: u64,
+	) -> Result<u64, factory::Error> {
+		if by >= 1000 {
+			// Exercise Rust -> TS promise pipelining!
+			return cb.fork().inc(by - 1000).await.map_err(map_counter_err);
+		}
+		cb.inc(by).await.map_err(map_counter_err)
+	}
+	async fn stream_counters(
+		&self,
+		from: Address,
+		count: u64,
+		sink: ResponseSink<Counter>,
+	) -> Result<(), factory::Error> {
+		for i in 0..count {
+			let c = Counter::new(InteropCounter::new(
+				i * 10,
+				self.pinger(from),
+				self.cap_drops.clone(),
+			));
+			if sink.send(c).await.is_err() {
+				return Ok(());
+			}
+		}
+		Ok(())
+	}
+}
+
 fn address(arg: Option<String>) -> Address {
 	Address(
 		arg.and_then(|a| a.parse().ok())
@@ -303,13 +452,15 @@ async fn main() {
 	let served = Arc::new(Peer {
 		rpc: rpc.clone().downgrade(),
 		held: Mutex::default(),
+		cap_drops: Arc::new(AtomicU64::new(0)),
 	});
 	pinger::Server::register_endpoints(served.clone(), &rpc);
 	giver::Server::register_endpoints(served.clone(), &rpc);
 	taker::Server::register_endpoints(served.clone(), &rpc);
 	piper::Server::register_endpoints(served.clone(), &rpc);
 	errors::Server::register_endpoints(served.clone(), &rpc);
-	streamer::Server::register_endpoints(served, &rpc);
+	streamer::Server::register_endpoints(served.clone(), &rpc);
+	factory::Server::register_endpoints(served, &rpc);
 	rpc.add_direct(peer, from_stdio(), Rtt(0))
 		.expect("first connection");
 	std::future::pending::<()>().await;

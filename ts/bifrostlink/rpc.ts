@@ -1,5 +1,16 @@
 import { type Input, Output } from '@deltarocks/pds-bytes-runtime';
 import {
+	CapHandle,
+	type CapPeer,
+	CapPromise,
+	type DynCall,
+	type DynCapServer,
+	type Encoded,
+	IncomingPromiseState,
+	pathKey,
+	RawThrownError,
+} from './cap.ts';
+import {
 	BadRequestError,
 	BifrostError,
 	type ErrorDecoder,
@@ -11,6 +22,7 @@ import type * as ResponseStatus from './generated/ResponseStatus.ts';
 import type * as RpcFailure from './generated/RpcFailure.ts';
 import type * as ThrownError from './generated/ThrownError.ts';
 import * as internal from './internal.ts';
+import type { CallTarget } from './internal.ts';
 import { bytesOf, type Key, keyOf } from './key.ts';
 import { log } from './log.ts';
 import { CAPACITY, PEER } from './link.ts';
@@ -62,6 +74,8 @@ import {
 	type SessionConfig,
 } from './pipe/session.ts';
 import {
+	type CapDecodeHost,
+	type CapEncodeHost,
 	type Cleanup,
 	nextResourceId,
 	type Parked,
@@ -106,7 +120,7 @@ export class ForgottenError extends Error {
 
 export type WaitOptions = { signal?: AbortSignal };
 
-export type Encoded = { body: Uint8Array; parked: Parked; pumps: Pump[] };
+export type { Encoded };
 
 export type RequestHandler<A> = (
 	from: A,
@@ -184,17 +198,58 @@ type PendingResponse =
 	| {
 		kind: 'unary';
 		target: Key;
+		raw?: boolean;
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>;
 		complete: (result: UnaryCompletion) => void;
 	}
 	| {
 		kind: 'stream';
 		target: Key;
+		raw?: boolean;
 		creditsLeft: number;
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>;
 		queue: AsyncQueue<OutputStreamEvent>;
 		onDone: () => void;
 	};
+
+type ExportedCap = {
+	holder: Key;
+	id: number;
+	refCount: number;
+	server: DynCapServer;
+	raw: unknown;
+};
+
+type QueuedPromiseCall = {
+	path: number[];
+	method: number;
+	rid: number | null;
+	streamCredits: number | null;
+	trackPromise: boolean;
+	body: Uint8Array;
+};
+
+type PromiseSlot =
+	| {
+		kind: 'pending';
+		callerKey: Key;
+		callerBytes: Uint8Array;
+		queued: QueuedPromiseCall[];
+		argWaiters: Array<[number[], IncomingPromiseState]>;
+	}
+	| {
+		kind: 'resolved';
+		callerKey: Key;
+		caps: Map<string, CapHandle>;
+	}
+	| {
+		kind: 'failed';
+		callerKey: Key;
+		reason: string;
+	};
+
+const PROMISE_QUEUE_LIMIT = 256;
+let nextRpcId = 1;
 
 class CreditTracker {
 	#credits: number;
@@ -297,13 +352,37 @@ function encodeWith(
 	destination: Uint8Array,
 	serialize: (output: Output) => void,
 	pipePair: PipePairFn | null = null,
+	capHost: CapEncodeHost | null = null,
 ): Encoded {
-	const { result, parked, pumps } = withEncode(destination, () => {
-		const output = new Output();
-		serialize(output);
-		return output.into_inner();
-	}, pipePair);
-	return { body: result, parked, pumps };
+	const { result, parked, pumps, afterSend } = withEncode(
+		destination,
+		() => {
+			const output = new Output();
+			serialize(output);
+			return output.into_inner();
+		},
+		pipePair,
+		capHost,
+	);
+	return { body: result, parked, pumps, afterSend };
+}
+
+function runAfterSend(encoded: Encoded, extra?: () => void): void {
+	if (encoded.afterSend !== undefined) {
+		for (const done of encoded.afterSend) {
+			done();
+		}
+	}
+	extra?.();
+}
+
+function disposePromiseCaps(encoded: Encoded | null | undefined): void {
+	if (encoded?.promiseCaps !== undefined) {
+		for (const [, handle] of encoded.promiseCaps) {
+			handle.dispose();
+		}
+		encoded.promiseCaps = undefined;
+	}
 }
 
 function decodeThrownError(
@@ -349,6 +428,23 @@ function encodeHandlerError(
 	error: unknown,
 	encoders: ReadonlyMap<number, ErrorEncoder>,
 ): Uint8Array {
+	if (error instanceof RawThrownError) {
+		return streaming
+			? internal.responseStreamThrown(
+				rid,
+				error.errorId,
+				error.errorName,
+				error.remoteMessage,
+				error.body,
+			)
+			: internal.responseThrown(
+				rid,
+				error.errorId,
+				error.errorName,
+				error.remoteMessage,
+				error.body,
+			);
+	}
 	if (error instanceof BifrostError) {
 		const encoder = encoders.get(error.errorId);
 		if (encoder !== undefined) {
@@ -392,6 +488,12 @@ function encodeHandlerError(
 				break;
 			case 'unknown_method':
 				failure = { kind: 'unknown_method' };
+				break;
+			case 'unknown_capability':
+				failure = { kind: 'unknown_capability' };
+				break;
+			case 'broken_promise':
+				failure = { kind: 'broken_promise', value: error.message };
 				break;
 			case 'not_streaming':
 				failure = { kind: 'not_streaming' };
@@ -487,7 +589,7 @@ class Connection {
 	}
 }
 
-export class Call<A> {
+export class Call<A> implements DynCall {
 	readonly #rpc: Rpc<A>;
 	readonly #fromKey: Key;
 	readonly #fromBytes: Uint8Array;
@@ -523,7 +625,32 @@ export class Call<A> {
 			this.#fromBytes,
 			serialize,
 			(hint) => this.#rpc.pipePair(hint),
+			this.#rpc.__capEncodeHost(this.#fromKey),
 		);
+	}
+
+	encodePromise(
+		serialize: (output: Output) => void,
+		collect: (resolve: (path: number[], handle: CapHandle) => void) => void,
+	): Encoded {
+		const promiseCaps: Array<[number[], CapHandle]> = [];
+		collect((path, handle) => {
+			promiseCaps.push([path, handle.retain()]);
+		});
+		try {
+			const encoded = encodeWith(
+				this.#fromBytes,
+				serialize,
+				(hint) => this.#rpc.pipePair(hint),
+				this.#rpc.__capEncodeHost(this.#fromKey),
+			);
+			return { ...encoded, promiseCaps };
+		} catch (e) {
+			for (const [, h] of promiseCaps) {
+				h.dispose();
+			}
+			throw e;
+		}
 	}
 }
 
@@ -561,6 +688,30 @@ export class Remote<A> {
 			serialize,
 			deserialize,
 			errorDecoders,
+			signal,
+		);
+	}
+
+	requestPipelined<T>(
+		service: number,
+		method: number,
+		serialize: (output: Output) => void,
+		deserialize: (input: Input) => T,
+		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
+		extractCaps: (
+			value: T,
+			resolve: (path: number[], handle: CapHandle) => void,
+		) => void,
+		signal?: AbortSignal,
+	): CapPromise<T> {
+		return this.rpc.__requestPipelined(
+			this.address,
+			service,
+			method,
+			serialize,
+			deserialize,
+			errorDecoders,
+			extractCaps,
 			signal,
 		);
 	}
@@ -603,6 +754,7 @@ export class Remote<A> {
 }
 
 export class Rpc<A> {
+	readonly #rpcId = nextRpcId++;
 	readonly #codec: AddressCodec<A>;
 	readonly #me: A;
 	readonly #meBytes: Uint8Array;
@@ -615,6 +767,9 @@ export class Rpc<A> {
 	#responses = new Map<number, PendingResponse>();
 	#lastRequestId = 0;
 	#resources = new Map<ResourceId, { holder: Key; cleanup: Cleanup }>();
+	#exportedCaps = new Map<string, ExportedCap>();
+	#nextCapId = 1;
+	#promises = new Map<string, PromiseSlot>();
 	#parked = new Map<Key, Held[]>();
 	#waiters = new Map<
 		Key,
@@ -1128,10 +1283,216 @@ export class Rpc<A> {
 		for (const { cleanup } of resources) {
 			cleanup();
 		}
+		const exportedCaps = [...this.#exportedCaps.values()];
+		this.#exportedCaps.clear();
+		for (const entry of exportedCaps) {
+			entry.server.onRelease?.();
+		}
+		const promises = [...this.#promises.values()];
+		this.#promises.clear();
+		for (const slot of promises) {
+			this.#cleanupPromiseSlot(slot, 'rpc is closed');
+		}
 	}
 
 	[Symbol.dispose](): void {
 		this.close();
+	}
+
+	__capEncodeHost(toKey: Key): CapEncodeHost {
+		return {
+			rpcId: this.#rpcId,
+			peerKey: toKey,
+			exportCap: (server, raw) => this.#exportCap(toKey, server, raw),
+		};
+	}
+
+	#capDecodeHost(fromKey: Key, fromBytes: Uint8Array): CapDecodeHost {
+		return {
+			adoptSenderHosted: (id) =>
+				CapHandle.__remote(this.#capPeer(fromKey, fromBytes), id),
+			resolveReceiverHosted: (id) => {
+				const entry = this.#exportedCaps.get(`${fromKey}:${id}`);
+				if (entry === undefined) {
+					return CapHandle.__broken('unknown receiver-hosted capability');
+				}
+				return CapHandle.local(entry.server, entry.raw);
+			},
+			resolveIncomingPromise: (rid, path) =>
+				this.#resolveIncomingPromise(fromKey, rid, path),
+		};
+	}
+
+	#exportCap(
+		holder: Key,
+		server: DynCapServer,
+		raw: unknown,
+	): { id: number; rollback: Cleanup } {
+		while (true) {
+			const id = this.#nextCapId;
+			this.#nextCapId = (this.#nextCapId + 1) >>> 0;
+			if (this.#nextCapId === 0) {
+				this.#nextCapId = 1;
+			}
+			const key = `${holder}:${id}`;
+			if (!this.#exportedCaps.has(key)) {
+				const entry: ExportedCap = { holder, id, refCount: 1, server, raw };
+				this.#exportedCaps.set(key, entry);
+				return {
+					id,
+					rollback: () => {
+						if (this.#exportedCaps.get(key) === entry) {
+							this.#exportedCaps.delete(key);
+						}
+					},
+				};
+			}
+		}
+	}
+
+	#resolveIncomingPromise(
+		callerKey: Key,
+		rid: number,
+		path: number[],
+	): CapHandle {
+		const slot = this.#promises.get(`${callerKey}:${rid}`);
+		if (slot === undefined) {
+			return CapHandle.__broken('unknown or finished promise');
+		}
+		if (slot.kind === 'pending') {
+			const state = new IncomingPromiseState();
+			slot.argWaiters.push([path, state]);
+			return CapHandle.__incomingPromise(state);
+		}
+		if (slot.kind === 'resolved') {
+			const handle = slot.caps.get(pathKey(path));
+			return handle !== undefined
+				? handle.retain()
+				: CapHandle.__broken('missing capability at promise path');
+		}
+		return CapHandle.__broken(slot.reason);
+	}
+
+	#capPeer(toKey: Key, toBytes: Uint8Array): CapPeer {
+		return {
+			rpcId: this.#rpcId,
+			peerKey: toKey,
+			peerBytes: toBytes,
+			releaseCap: (id, count) => {
+				if (!this.#closed) {
+					this.#deliver(toKey, internal.capRelease(id, count));
+				}
+			},
+			finishPromise: (rid) => {
+				if (!this.#closed) {
+					this.#deliver(toKey, internal.finishPromise(rid));
+				}
+			},
+			requestOnTarget: (
+				target,
+				method,
+				serialize,
+				deserialize,
+				errorDecoders,
+				signal,
+				afterDeliver,
+			) =>
+				this.#requestOnTarget(
+					toKey,
+					toBytes,
+					target,
+					method,
+					serialize,
+					deserialize,
+					errorDecoders,
+					signal,
+					afterDeliver,
+				),
+			requestPipelinedOnTarget: (
+				target,
+				method,
+				serialize,
+				deserialize,
+				errorDecoders,
+				extractCaps,
+				signal,
+				afterDeliver,
+			) =>
+				this.#requestPipelinedOnTarget(
+					toKey,
+					toBytes,
+					target,
+					method,
+					serialize,
+					deserialize,
+					errorDecoders,
+					extractCaps,
+					signal,
+					afterDeliver,
+				),
+			requestStreamOnTarget: (
+				target,
+				method,
+				window,
+				serialize,
+				deserialize,
+				errorDecoders,
+				options,
+				afterDeliver,
+			) =>
+				this.#requestStreamOnTarget(
+					toKey,
+					toBytes,
+					target,
+					method,
+					serialize,
+					deserialize,
+					errorDecoders,
+					options?.window ?? window,
+					options?.signal,
+					afterDeliver,
+				),
+			notifyOnTarget: (target, method, serialize, afterDeliver) => {
+				this.#notifyOnTarget(
+					toKey,
+					toBytes,
+					target,
+					method,
+					serialize,
+					afterDeliver,
+				);
+			},
+			proxyRequestRaw: (
+				target,
+				method,
+				body,
+				trackPromise,
+				signal,
+				afterDeliver,
+			) =>
+				this.#proxyRequestRaw(
+					toKey,
+					target,
+					method,
+					body,
+					trackPromise,
+					signal,
+					afterDeliver,
+				),
+			proxyStreamRaw: (target, method, body, window, signal, afterDeliver) =>
+				this.#proxyStreamRaw(
+					toKey,
+					target,
+					method,
+					body,
+					window,
+					signal,
+					afterDeliver,
+				),
+			proxyNotifyRaw: (target, method, body, afterDeliver) => {
+				this.#proxyNotifyRaw(toKey, target, method, body, afterDeliver);
+			},
+		};
 	}
 
 	__decodeFrom<T>(
@@ -1144,6 +1505,7 @@ export class Rpc<A> {
 			this.#makeDrop(fromKey),
 			this.#pipeHost(fromKey, fromBytes),
 			() => internal.decodeBody(body, deserialize),
+			this.#capDecodeHost(fromKey, fromBytes),
 		);
 	}
 
@@ -1164,18 +1526,77 @@ export class Rpc<A> {
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
 		signal?: AbortSignal,
 	): Promise<T> {
+		const toBytes = this.#encodeAddress(to);
+		const toKey = keyOf(toBytes);
+		return this.#requestOnTarget(
+			toKey,
+			toBytes,
+			{ kind: 'service', value: service },
+			method,
+			serialize,
+			deserialize,
+			errorDecoders,
+			signal,
+		);
+	}
+
+	__requestPipelined<T>(
+		to: A,
+		service: number,
+		method: number,
+		serialize: (output: Output) => void,
+		deserialize: (input: Input) => T,
+		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
+		extractCaps: (
+			value: T,
+			resolve: (path: number[], handle: CapHandle) => void,
+		) => void,
+		signal?: AbortSignal,
+	): CapPromise<T> {
+		const toBytes = this.#encodeAddress(to);
+		const toKey = keyOf(toBytes);
+		return this.#requestPipelinedOnTarget(
+			toKey,
+			toBytes,
+			{ kind: 'service', value: service },
+			method,
+			serialize,
+			deserialize,
+			errorDecoders,
+			extractCaps,
+			signal,
+		);
+	}
+
+	#requestOnTarget<T>(
+		toKey: Key,
+		toBytes: Uint8Array,
+		target: CallTarget,
+		method: number,
+		serialize: (output: Output) => void,
+		deserialize: (input: Input) => T,
+		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
+		signal?: AbortSignal,
+		afterDeliver?: () => void,
+	): Promise<T> {
 		if (this.#closed) {
+			afterDeliver?.();
 			return Promise.reject(new RpcError('disconnected', 'rpc is closed'));
 		}
 		if (signal?.aborted) {
+			afterDeliver?.();
 			return Promise.reject(signal.reason);
 		}
-		const toBytes = this.#encodeAddress(to);
-		const toKey = keyOf(toBytes);
 		let encoded: Encoded;
 		try {
-			encoded = encodeWith(toBytes, serialize, (hint) => this.pipePair(hint));
+			encoded = encodeWith(
+				toBytes,
+				serialize,
+				(hint) => this.pipePair(hint),
+				this.__capEncodeHost(toKey),
+			);
 		} catch (e) {
+			afterDeliver?.();
 			return Promise.reject(
 				new RpcError('encode', errorMessage(e), { cause: e }),
 			);
@@ -1214,10 +1635,118 @@ export class Rpc<A> {
 				},
 			});
 			signal?.addEventListener('abort', onAbort, { once: true });
-			const message = internal.request(service, method, id, encoded.body, null);
+			const message = internal.request(target, method, id, encoded.body, null);
 			this.#registerResources(toKey, encoded.parked);
 			this.#startPumps(encoded.pumps, pumpAbort.signal);
 			this.#deliver(toKey, message, { rid: id, resources: encoded.parked });
+			runAfterSend(encoded, afterDeliver);
+		});
+	}
+
+	#requestPipelinedOnTarget<T>(
+		toKey: Key,
+		toBytes: Uint8Array,
+		target: CallTarget,
+		method: number,
+		serialize: (output: Output) => void,
+		deserialize: (input: Input) => T,
+		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
+		extractCaps: (
+			value: T,
+			resolve: (path: number[], handle: CapHandle) => void,
+		) => void,
+		signal?: AbortSignal,
+		afterDeliver?: () => void,
+	): CapPromise<T> {
+		if (this.#closed) {
+			afterDeliver?.();
+			return CapPromise.failed(new RpcError('disconnected', 'rpc is closed'));
+		}
+		if (signal?.aborted) {
+			afterDeliver?.();
+			const reason = signal.reason instanceof Error
+				? signal.reason
+				: new RpcError('cancelled', String(signal.reason ?? 'cancelled'));
+			return CapPromise.failed(reason);
+		}
+		let encoded: Encoded;
+		try {
+			encoded = encodeWith(
+				toBytes,
+				serialize,
+				(hint) => this.pipePair(hint),
+				this.__capEncodeHost(toKey),
+			);
+		} catch (e) {
+			afterDeliver?.();
+			return CapPromise.failed(
+				new RpcError('encode', errorMessage(e), { cause: e }),
+			);
+		}
+		const id = this.#nextRequestId();
+		const peer = this.#capPeer(toKey, toBytes);
+		const pumpAbort = new AbortController();
+		return CapPromise.__create<T>(peer, id, (anchor) => {
+			return new Promise<T>((resolve, reject) => {
+				const onAbort = () => {
+					if (this.#responses.delete(id)) {
+						pumpAbort.abort();
+						const held = this.#unpark(toKey, id);
+						if (held !== undefined) {
+							this.#release(held.resources);
+						} else {
+							this.#deliver(toKey, internal.cancelRequest(id));
+						}
+						anchor.fail(errorMessage(signal!.reason));
+						reject(signal!.reason);
+					}
+				};
+				this.#responses.set(id, {
+					kind: 'unary',
+					target: toKey,
+					errorDecoders,
+					complete: (result) => {
+						signal?.removeEventListener('abort', onAbort);
+						pumpAbort.abort();
+						if ('error' in result) {
+							anchor.fail(errorMessage(result.error));
+							reject(result.error);
+							return;
+						}
+						try {
+							const value = this.__decodeFrom(
+								toKey,
+								toBytes,
+								result.ok,
+								deserialize,
+							);
+							const caps = new Map<string, CapHandle>();
+							extractCaps(value, (p, h) => {
+								caps.set(pathKey(p), h);
+							});
+							anchor.resolve(caps);
+							resolve(value);
+						} catch (e) {
+							const err = new RpcError('decode', errorMessage(e), { cause: e });
+							anchor.fail(err.message);
+							reject(err);
+						}
+					},
+				});
+				signal?.addEventListener('abort', onAbort, { once: true });
+				const message = internal.request(
+					target,
+					method,
+					id,
+					encoded.body,
+					null,
+					true,
+				);
+				this.#registerResources(toKey, encoded.parked);
+				this.#startPumps(encoded.pumps, pumpAbort.signal);
+				this.#deliver(toKey, message, { rid: id, resources: encoded.parked });
+				runAfterSend(encoded, afterDeliver);
+			});
 		});
 	}
 
@@ -1231,22 +1760,55 @@ export class Rpc<A> {
 		window = DEFAULT_STREAM_WINDOW,
 		signal?: AbortSignal,
 	): OutputStream<T> {
+		const toBytes = this.#encodeAddress(to);
+		const toKey = keyOf(toBytes);
+		return this.#requestStreamOnTarget(
+			toKey,
+			toBytes,
+			{ kind: 'service', value: service },
+			method,
+			serialize,
+			deserialize,
+			errorDecoders,
+			window,
+			signal,
+		);
+	}
+
+	#requestStreamOnTarget<T>(
+		toKey: Key,
+		toBytes: Uint8Array,
+		target: CallTarget,
+		method: number,
+		serialize: (output: Output) => void,
+		deserialize: (input: Input) => T,
+		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
+		window = DEFAULT_STREAM_WINDOW,
+		signal?: AbortSignal,
+		afterDeliver?: () => void,
+	): OutputStream<T> {
 		if (this.#closed) {
+			afterDeliver?.();
 			return OutputStream.failed(new RpcError('disconnected', 'rpc is closed'));
 		}
 		if (signal?.aborted) {
+			afterDeliver?.();
 			return OutputStream.failed(
 				signal.reason instanceof Error
 					? signal.reason
 					: new RpcError('cancelled', String(signal.reason ?? 'cancelled')),
 			);
 		}
-		const toBytes = this.#encodeAddress(to);
-		const toKey = keyOf(toBytes);
 		let encoded: Encoded;
 		try {
-			encoded = encodeWith(toBytes, serialize, (hint) => this.pipePair(hint));
+			encoded = encodeWith(
+				toBytes,
+				serialize,
+				(hint) => this.pipePair(hint),
+				this.__capEncodeHost(toKey),
+			);
 		} catch (e) {
+			afterDeliver?.();
 			return OutputStream.failed(
 				new RpcError('encode', errorMessage(e), { cause: e }),
 			);
@@ -1295,7 +1857,7 @@ export class Rpc<A> {
 		signal?.addEventListener('abort', onAbort, { once: true });
 
 		const message = internal.request(
-			service,
+			target,
 			method,
 			id,
 			encoded.body,
@@ -1304,6 +1866,7 @@ export class Rpc<A> {
 		this.#registerResources(toKey, encoded.parked);
 		this.#startPumps(encoded.pumps, pumpAbort.signal);
 		this.#deliver(toKey, message, { rid: id, resources: encoded.parked });
+		runAfterSend(encoded, afterDeliver);
 
 		return new OutputStream<T>(
 			queue,
@@ -1329,20 +1892,205 @@ export class Rpc<A> {
 		method: number,
 		serialize: (output: Output) => void,
 	): void {
-		if (this.#closed) {
-			throw new RpcError('disconnected', 'rpc is closed');
-		}
 		const toBytes = this.#encodeAddress(to);
 		const toKey = keyOf(toBytes);
-		const encoded = encodeWith(
+		this.#notifyOnTarget(
+			toKey,
 			toBytes,
+			{ kind: 'service', value: service },
+			method,
 			serialize,
-			(hint) => this.pipePair(hint),
 		);
-		const message = internal.request(service, method, null, encoded.body, null);
+	}
+
+	#notifyOnTarget(
+		toKey: Key,
+		toBytes: Uint8Array,
+		target: CallTarget,
+		method: number,
+		serialize: (output: Output) => void,
+		afterDeliver?: () => void,
+	): void {
+		if (this.#closed) {
+			afterDeliver?.();
+			throw new RpcError('disconnected', 'rpc is closed');
+		}
+		let encoded: Encoded;
+		try {
+			encoded = encodeWith(
+				toBytes,
+				serialize,
+				(hint) => this.pipePair(hint),
+				this.__capEncodeHost(toKey),
+			);
+		} catch (e) {
+			afterDeliver?.();
+			throw e;
+		}
+		const message = internal.request(target, method, null, encoded.body, null);
 		this.#registerResources(toKey, encoded.parked);
 		this.#startPumps(encoded.pumps, this.#closeAbort.signal);
 		this.#deliver(toKey, message, { resources: encoded.parked });
+		runAfterSend(encoded, afterDeliver);
+	}
+
+	#proxyRequestRaw(
+		toKey: Key,
+		target: CallTarget,
+		method: number,
+		body: Uint8Array,
+		trackPromise: boolean,
+		signal?: AbortSignal,
+		afterDeliver?: () => void,
+	): Promise<Uint8Array> {
+		if (this.#closed) {
+			afterDeliver?.();
+			return Promise.reject(new RpcError('disconnected', 'rpc is closed'));
+		}
+		if (signal?.aborted) {
+			afterDeliver?.();
+			return Promise.reject(signal.reason);
+		}
+		const id = this.#nextRequestId();
+		return new Promise<Uint8Array>((resolve, reject) => {
+			const onAbort = () => {
+				if (this.#responses.delete(id)) {
+					const held = this.#unpark(toKey, id);
+					if (held !== undefined) {
+						this.#release(held.resources);
+					} else {
+						this.#deliver(toKey, internal.cancelRequest(id));
+					}
+					reject(signal!.reason);
+				}
+			};
+			this.#responses.set(id, {
+				kind: 'unary',
+				target: toKey,
+				raw: true,
+				errorDecoders: EMPTY_DECODERS,
+				complete: (result) => {
+					signal?.removeEventListener('abort', onAbort);
+					if ('error' in result) {
+						reject(result.error);
+						return;
+					}
+					resolve(result.ok);
+				},
+			});
+			signal?.addEventListener('abort', onAbort, { once: true });
+			const message = internal.request(
+				target,
+				method,
+				id,
+				body,
+				null,
+				trackPromise,
+			);
+			this.#deliver(toKey, message, { rid: id });
+			afterDeliver?.();
+		});
+	}
+
+	#proxyStreamRaw(
+		toKey: Key,
+		target: CallTarget,
+		method: number,
+		body: Uint8Array,
+		window: number,
+		signal?: AbortSignal,
+		afterDeliver?: () => void,
+	): AsyncIterable<Uint8Array> {
+		if (this.#closed) {
+			afterDeliver?.();
+			return OutputStream.failed(new RpcError('disconnected', 'rpc is closed'));
+		}
+		if (signal?.aborted) {
+			afterDeliver?.();
+			return OutputStream.failed(
+				signal.reason instanceof Error
+					? signal.reason
+					: new RpcError('cancelled', String(signal.reason ?? 'cancelled')),
+			);
+		}
+		const initialWindow = Math.max(1, window);
+		const id = this.#nextRequestId();
+		const queue = new AsyncQueue<OutputStreamEvent>();
+		const onDone = () => {
+			signal?.removeEventListener('abort', onAbort);
+		};
+		const cancelRemote = () => {
+			onDone();
+			if (this.#responses.delete(id)) {
+				const held = this.#unpark(toKey, id);
+				if (held !== undefined) {
+					this.#release(held.resources);
+				} else {
+					this.#deliver(toKey, internal.cancelRequest(id));
+				}
+			}
+		};
+		const onAbort = () => {
+			if (this.#responses.has(id)) {
+				cancelRemote();
+				const reason = signal!.reason instanceof Error
+					? signal!.reason
+					: new RpcError('cancelled', String(signal!.reason ?? 'cancelled'));
+				queue.push({ kind: 'error', error: reason });
+				queue.close();
+			}
+		};
+		this.#responses.set(id, {
+			kind: 'stream',
+			target: toKey,
+			raw: true,
+			creditsLeft: initialWindow,
+			errorDecoders: EMPTY_DECODERS,
+			queue,
+			onDone,
+		});
+		signal?.addEventListener('abort', onAbort, { once: true });
+		const message = internal.request(
+			target,
+			method,
+			id,
+			body,
+			initialWindow,
+		);
+		this.#deliver(toKey, message, { rid: id });
+		afterDeliver?.();
+		return new OutputStream<Uint8Array>(
+			queue,
+			(bytes) => bytes,
+			initialWindow,
+			(credits) => {
+				const pending = this.#responses.get(id);
+				if (
+					pending !== undefined && pending.kind === 'stream' &&
+					pending.target === toKey && credits > 0
+				) {
+					pending.creditsLeft += credits;
+					this.#deliver(toKey, internal.streamCredit(id, credits));
+				}
+			},
+			cancelRemote,
+		);
+	}
+
+	#proxyNotifyRaw(
+		toKey: Key,
+		target: CallTarget,
+		method: number,
+		body: Uint8Array,
+		afterDeliver?: () => void,
+	): void {
+		if (this.#closed) {
+			afterDeliver?.();
+			return;
+		}
+		const message = internal.request(target, method, null, body, null);
+		this.#deliver(toKey, message);
+		afterDeliver?.();
 	}
 
 	__datagram(to: A, channel: bigint, payload: Uint8Array): boolean {
@@ -2093,6 +2841,18 @@ export class Rpc<A> {
 		for (const cleanup of cleanups) {
 			cleanup();
 		}
+		for (const [key, entry] of [...this.#exportedCaps]) {
+			if (entry.holder === to) {
+				this.#exportedCaps.delete(key);
+				entry.server.onRelease?.();
+			}
+		}
+		for (const [key, slot] of [...this.#promises]) {
+			if (slot.callerKey === to) {
+				this.#promises.delete(key);
+				this.#cleanupPromiseSlot(slot, 'peer disconnected');
+			}
+		}
 	}
 
 	#inbandCarrier(peer: Key, up: boolean): void {
@@ -2246,6 +3006,31 @@ export class Rpc<A> {
 				}
 				return;
 			}
+			case 'cap_release': {
+				const key = `${source}:${incoming.id}`;
+				const entry = this.#exportedCaps.get(key);
+				if (entry === undefined) {
+					return;
+				}
+				entry.refCount -= incoming.count;
+				if (entry.refCount <= 0) {
+					this.#exportedCaps.delete(key);
+					entry.server.onRelease?.();
+				}
+				return;
+			}
+			case 'finish_promise': {
+				const key = `${source}:${Number(incoming.rid)}`;
+				const slot = this.#promises.get(key);
+				if (slot !== undefined) {
+					this.#promises.delete(key);
+					this.#cleanupPromiseSlot(
+						slot,
+						'promise finished before resolution',
+					);
+				}
+				return;
+			}
 			case 'resource_dropped': {
 				const resource = this.#resources.get(incoming.id);
 				if (resource === undefined) {
@@ -2365,8 +3150,8 @@ export class Rpc<A> {
 			sender: senderKey,
 			receiver: receiverKey,
 		};
-		if (header.kind === 'response') {
-			const response = header.value;
+		if (header.body.kind === 'response') {
+			const response = header.body.value;
 			const from = senderKey;
 			const origin = receiverKey;
 			if (!this.#set.mayBeForwarderFor(packetSource, from)) {
@@ -2401,18 +3186,24 @@ export class Rpc<A> {
 			}
 			return;
 		}
-		const request = header.value;
-		const rid = request.rid === null ? null : Number(request.rid);
-		const streamCredits = request.stream_credits;
+		const request = header.body.value;
+		const rid = request.rid.kind === 'some' ? Number(request.rid.value) : null;
+		const streamCredits = request.stream_credits.kind === 'some'
+			? request.stream_credits.value
+			: null;
+		const trackPromise = request.track_promise.kind === 'yes';
 		if (!this.#set.mayBeForwarderFor(packetSource, senderKey)) {
 			log.warn('request came through a peer which can not forward it');
 			return;
 		}
 		if (receiverKey !== this.#meKey) {
+			const transitService = request.target.kind === 'service'
+				? request.target.value
+				: 0;
 			if (
 				!this.#forward(packetSource, senderKey, receiverKey, {
 					kind: 'request',
-					service: request.service,
+					service: transitService,
 					method: request.method,
 				})
 			) {
@@ -2443,7 +3234,7 @@ export class Rpc<A> {
 				log.warn('could not forward a message');
 				return;
 			}
-			if (internal.isDatagram(request.service, request.method)) {
+			if (internal.isDatagram(request.target, request.method)) {
 				forwarder.outbox.tryRouteBulk(
 					internal.datagramFlow(senderKey, receiverKey),
 					message,
@@ -2452,7 +3243,7 @@ export class Rpc<A> {
 				return;
 			}
 			const lane = internal.forwardLane(
-				request.service,
+				request.target,
 				request.method,
 				senderKey,
 				receiverKey,
@@ -2475,6 +3266,138 @@ export class Rpc<A> {
 			return;
 		}
 		const senderBytes = bytesOf(senderKey);
+		const { target, method } = request;
+		if (target.kind === 'cap') {
+			const entry = this.#exportedCaps.get(`${senderKey}:${target.value}`);
+			if (entry === undefined) {
+				if (trackPromise && rid !== null) {
+					this.#promises.set(`${senderKey}:${rid}`, {
+						kind: 'failed',
+						callerKey: senderKey,
+						reason: 'unknown capability',
+					});
+				}
+				if (rid !== null) {
+					this.#respondFailure(rid, senderKey, streamCredits !== null, {
+						kind: 'unknown_capability',
+					});
+				}
+				return;
+			}
+			return this.#dispatchCapServer(
+				entry.server,
+				senderKey,
+				senderBytes,
+				method,
+				rid,
+				streamCredits,
+				trackPromise,
+				request.body,
+			);
+		}
+		if (target.kind === 'promise') {
+			const promiseRid = Number(target.value.rid);
+			const promisePath = target.value.path;
+			const slot = this.#promises.get(`${senderKey}:${promiseRid}`);
+			if (slot === undefined) {
+				const reason = 'unknown or finished promise';
+				if (trackPromise && rid !== null) {
+					this.#promises.set(`${senderKey}:${rid}`, {
+						kind: 'failed',
+						callerKey: senderKey,
+						reason,
+					});
+				}
+				if (rid !== null) {
+					this.#respondFailure(rid, senderKey, streamCredits !== null, {
+						kind: 'broken_promise',
+						value: reason,
+					});
+				}
+				return;
+			}
+			if (slot.kind === 'pending') {
+				if (slot.queued.length >= PROMISE_QUEUE_LIMIT) {
+					const reason = 'promise pipeline queue limit exceeded';
+					if (trackPromise && rid !== null) {
+						this.#promises.set(`${senderKey}:${rid}`, {
+							kind: 'failed',
+							callerKey: senderKey,
+							reason,
+						});
+					}
+					if (rid !== null) {
+						this.#respondFailure(rid, senderKey, streamCredits !== null, {
+							kind: 'protocol',
+							value: reason,
+						});
+					}
+					return;
+				}
+				if (trackPromise && rid !== null) {
+					this.#promises.set(`${senderKey}:${rid}`, {
+						kind: 'pending',
+						callerKey: senderKey,
+						callerBytes: senderBytes,
+						queued: [],
+						argWaiters: [],
+					});
+				}
+				slot.queued.push({
+					path: Array.from(promisePath),
+					method,
+					rid,
+					streamCredits,
+					trackPromise,
+					body: request.body,
+				});
+				return;
+			}
+			if (slot.kind === 'failed') {
+				if (trackPromise && rid !== null) {
+					this.#promises.set(`${senderKey}:${rid}`, {
+						kind: 'failed',
+						callerKey: senderKey,
+						reason: slot.reason,
+					});
+				}
+				if (rid !== null) {
+					this.#respondFailure(rid, senderKey, streamCredits !== null, {
+						kind: 'broken_promise',
+						value: slot.reason,
+					});
+				}
+				return;
+			}
+			const handle = slot.caps.get(pathKey(promisePath));
+			if (handle === undefined) {
+				const reason = 'missing capability at promise path';
+				if (trackPromise && rid !== null) {
+					this.#promises.set(`${senderKey}:${rid}`, {
+						kind: 'failed',
+						callerKey: senderKey,
+						reason,
+					});
+				}
+				if (rid !== null) {
+					this.#respondFailure(rid, senderKey, streamCredits !== null, {
+						kind: 'broken_promise',
+						value: reason,
+					});
+				}
+				return;
+			}
+			return this.#dispatchCapHandle(
+				handle,
+				senderKey,
+				senderBytes,
+				method,
+				rid,
+				streamCredits,
+				trackPromise,
+				request.body,
+			);
+		}
 		let sender: A;
 		try {
 			sender = this.#decodeAddress(senderBytes);
@@ -2482,7 +3405,7 @@ export class Rpc<A> {
 			log.warn('malformed sender address', e);
 			return;
 		}
-		const { service, method } = request;
+		const service = target.value;
 		if (service === internal.ID) {
 			let incoming: internal.Incoming;
 			try {
@@ -2529,13 +3452,36 @@ export class Rpc<A> {
 		);
 		if (endpoint?.kind === 'request' && rid !== null) {
 			if (streamCredits !== null) {
+				if (trackPromise) {
+					this.#promises.set(`${senderKey}:${rid}`, {
+						kind: 'failed',
+						callerKey: senderKey,
+						reason: 'method is not streaming',
+					});
+				}
 				this.#respondFailure(rid, senderKey, true, { kind: 'not_streaming' });
 				return;
 			}
-			this.#runRequest(endpoint, sender, senderKey, rid, call);
+			if (trackPromise) {
+				this.#promises.set(`${senderKey}:${rid}`, {
+					kind: 'pending',
+					callerKey: senderKey,
+					callerBytes: senderBytes,
+					queued: [],
+					argWaiters: [],
+				});
+			}
+			this.#runRequest(endpoint, sender, senderKey, rid, trackPromise, call);
 			return;
 		}
 		if (endpoint?.kind === 'stream' && rid !== null) {
+			if (trackPromise) {
+				this.#promises.set(`${senderKey}:${rid}`, {
+					kind: 'failed',
+					callerKey: senderKey,
+					reason: 'streaming methods cannot track promises',
+				});
+			}
 			if (streamCredits === null) {
 				this.#respondFailure(rid, senderKey, false, {
 					kind: 'protocol',
@@ -2578,6 +3524,13 @@ export class Rpc<A> {
 			const failure: RpcFailure.Ty = this.#services.has(service)
 				? { kind: 'unknown_method' }
 				: { kind: 'unknown_service' };
+			if (trackPromise) {
+				this.#promises.set(`${senderKey}:${rid}`, {
+					kind: 'failed',
+					callerKey: senderKey,
+					reason: failure.kind,
+				});
+			}
 			this.#respondFailure(rid, senderKey, streamCredits !== null, failure);
 			return;
 		}
@@ -2593,10 +3546,640 @@ export class Rpc<A> {
 			);
 			return;
 		}
+		if (trackPromise && rid !== null) {
+			this.#promises.set(`${senderKey}:${rid}`, {
+				kind: 'failed',
+				callerKey: senderKey,
+				reason: 'method is a notification',
+			});
+		}
 		this.#respondFailure(rid!, senderKey, streamCredits !== null, {
 			kind: 'protocol',
 			value: 'method is a notification',
 		});
+	}
+
+	#createDynCall(
+		senderKey: Key,
+		senderBytes: Uint8Array,
+		body: Uint8Array,
+	): DynCall {
+		return {
+			body,
+			decode: <T>(deserialize: (input: Input) => T): T => {
+				try {
+					return this.__decodeFrom(senderKey, senderBytes, body, deserialize);
+				} catch (e) {
+					log.warn('malformed capability message', e);
+					throw new BadRequestError(errorMessage(e), e);
+				}
+			},
+			encode: (serialize: (output: Output) => void): Encoded => {
+				return encodeWith(
+					senderBytes,
+					serialize,
+					(hint) => this.pipePair(hint),
+					this.__capEncodeHost(senderKey),
+				);
+			},
+			encodePromise: (
+				serialize: (output: Output) => void,
+				collect: (resolve: (path: number[], handle: CapHandle) => void) => void,
+			): Encoded => {
+				const promiseCaps: Array<[number[], CapHandle]> = [];
+				collect((path, handle) => {
+					promiseCaps.push([path, handle.retain()]);
+				});
+				try {
+					const encoded = encodeWith(
+						senderBytes,
+						serialize,
+						(hint) => this.pipePair(hint),
+						this.__capEncodeHost(senderKey),
+					);
+					return { ...encoded, promiseCaps };
+				} catch (e) {
+					for (const [, h] of promiseCaps) {
+						h.dispose();
+					}
+					throw e;
+				}
+			},
+		};
+	}
+
+	#dispatchCapHandle(
+		handle: CapHandle,
+		senderKey: Key,
+		senderBytes: Uint8Array,
+		method: number,
+		rid: number | null,
+		streamCredits: number | null,
+		trackPromise: boolean,
+		body: Uint8Array,
+	): Promise<void> | undefined {
+		const state = handle.__inspect();
+		if (state.kind === 'local') {
+			return this.#dispatchCapServer(
+				state.server,
+				senderKey,
+				senderBytes,
+				method,
+				rid,
+				streamCredits,
+				trackPromise,
+				body,
+			);
+		}
+		if (state.kind === 'broken') {
+			if (trackPromise && rid !== null) {
+				this.#failPromiseSlot(senderKey, rid, state.reason);
+			}
+			if (rid !== null) {
+				this.#respondFailure(rid, senderKey, streamCredits !== null, {
+					kind: 'broken_promise',
+					value: state.reason,
+				});
+			}
+			return;
+		}
+		// Remote / Promised / IncomingPromise cap stored in a promise slot:
+		// proxy the raw request/stream/notification directly onto it!
+		if (rid === null) {
+			handle.__proxyNotifyRaw(method, body);
+			return;
+		}
+		if (streamCredits !== null) {
+			if (trackPromise) {
+				this.#failPromiseSlot(
+					senderKey,
+					rid,
+					'streaming methods cannot track promises',
+				);
+			}
+			if (streamCredits === 0) {
+				this.#respondFailure(rid, senderKey, true, {
+					kind: 'protocol',
+					value: 'initial stream_credits must be > 0',
+				});
+				return;
+			}
+			const controller = new AbortController();
+			const credits = new CreditTracker(streamCredits);
+			const runKey = `${rid}:${senderKey}`;
+			const entry: RunningEntry = { senderKey, controller, credits };
+			this.#running.set(runKey, entry);
+			const lane = internal.streamLane(this.#meKey, senderKey, rid);
+			const retained = handle.retain();
+			(async () => {
+				let iterator: AsyncIterator<Uint8Array> | null = null;
+				try {
+					const items = retained.__proxyStreamRaw(
+						method,
+						body,
+						streamCredits,
+						controller.signal,
+					);
+					iterator = items[Symbol.asyncIterator]();
+					while (!controller.signal.aborted && !this.#closed) {
+						const step = await iterator.next();
+						if (step.done) {
+							break;
+						}
+						const gotCredit = await credits.acquire();
+						if (!gotCredit || controller.signal.aborted || this.#closed) {
+							await iterator.return?.().catch(() => {});
+							return;
+						}
+						this.#deliver(
+							senderKey,
+							internal.responseItem(rid, step.value),
+							{ lane },
+						);
+					}
+					if (controller.signal.aborted || this.#closed) {
+						await iterator?.return?.().catch(() => {});
+						return;
+					}
+					this.#deliver(senderKey, internal.responseStreamEnd(rid), { lane });
+				} catch (e) {
+					if (controller.signal.aborted || this.#closed) {
+						await iterator?.return?.().catch(() => {});
+						return;
+					}
+					this.#deliver(
+						senderKey,
+						encodeHandlerError(rid, true, e, new Map()),
+						{ lane },
+					);
+				} finally {
+					retained.dispose();
+					credits.close();
+					if (this.#running.get(runKey) === entry) {
+						this.#running.delete(runKey);
+					}
+				}
+			})();
+			return;
+		}
+		const controller = new AbortController();
+		const runKey = `${rid}:${senderKey}`;
+		const entry: RunningEntry = { senderKey, controller };
+		this.#running.set(runKey, entry);
+		const retained = handle.retain();
+		if (trackPromise && !this.#promises.has(`${senderKey}:${rid}`)) {
+			this.#promises.set(`${senderKey}:${rid}`, {
+				kind: 'pending',
+				callerKey: senderKey,
+				callerBytes: senderBytes,
+				queued: [],
+				argWaiters: [],
+			});
+		}
+		(async () => {
+			try {
+				const respBody = await retained.__proxyRequestRaw(
+					method,
+					body,
+					false,
+					controller.signal,
+				);
+				if (this.#running.get(runKey) === entry) {
+					this.#running.delete(runKey);
+				}
+				if (controller.signal.aborted || this.#closed) {
+					if (trackPromise) {
+						this.#failPromiseSlot(senderKey, rid, 'request cancelled');
+					}
+					return;
+				}
+				this.#deliver(senderKey, internal.responseOk(rid, respBody));
+				if (trackPromise) {
+					this.#failPromiseSlot(
+						senderKey,
+						rid,
+						'pipelining through proxied capability is not supported',
+					);
+				}
+			} catch (e) {
+				if (this.#running.get(runKey) === entry) {
+					this.#running.delete(runKey);
+				}
+				if (controller.signal.aborted || this.#closed) {
+					if (trackPromise) {
+						this.#failPromiseSlot(senderKey, rid, 'request cancelled');
+					}
+					return;
+				}
+				this.#deliver(
+					senderKey,
+					encodeHandlerError(rid, false, e, new Map()),
+				);
+				if (trackPromise) {
+					this.#failPromiseSlot(senderKey, rid, errorMessage(e));
+				}
+			} finally {
+				retained.dispose();
+			}
+		})();
+		return;
+	}
+
+	#dispatchCapServer(
+		server: DynCapServer,
+		senderKey: Key,
+		senderBytes: Uint8Array,
+		method: number,
+		rid: number | null,
+		streamCredits: number | null,
+		trackPromise: boolean,
+		body: Uint8Array,
+	): Promise<void> | undefined {
+		const flags = server.methodFlags(method);
+		const call = this.#createDynCall(senderKey, senderBytes, body);
+		if (flags === undefined) {
+			if (trackPromise && rid !== null) {
+				this.#failPromiseSlot(senderKey, rid, 'unknown_method');
+			}
+			if (rid !== null) {
+				this.#respondFailure(rid, senderKey, streamCredits !== null, {
+					kind: 'unknown_method',
+				});
+			}
+			return;
+		}
+		if (flags.kind === 'proxy') {
+			if (rid === null) {
+				Promise.resolve(server.dispatchNotification(method, call)).catch(
+					(e) => {
+						log.warn(`proxy cap notification ${method} failed`, e);
+					},
+				);
+				return;
+			}
+			if (streamCredits !== null) {
+				if (trackPromise) {
+					this.#failPromiseSlot(
+						senderKey,
+						rid,
+						'streaming methods cannot track promises',
+					);
+				}
+				if (streamCredits === 0) {
+					this.#respondFailure(rid, senderKey, true, {
+						kind: 'protocol',
+						value: 'initial stream_credits must be > 0',
+					});
+					return;
+				}
+				this.#runCapStream(server, method, senderKey, rid, streamCredits, call);
+				return;
+			}
+			if (trackPromise && !this.#promises.has(`${senderKey}:${rid}`)) {
+				this.#promises.set(`${senderKey}:${rid}`, {
+					kind: 'pending',
+					callerKey: senderKey,
+					callerBytes: senderBytes,
+					queued: [],
+					argWaiters: [],
+				});
+			}
+			this.#runCapRequest(
+				server,
+				method,
+				true,
+				senderKey,
+				rid,
+				trackPromise,
+				call,
+			);
+			return;
+		}
+		if (flags.kind === 'request' && rid !== null) {
+			if (streamCredits !== null) {
+				if (trackPromise) {
+					this.#failPromiseSlot(senderKey, rid, 'not_streaming');
+				}
+				this.#respondFailure(rid, senderKey, true, { kind: 'not_streaming' });
+				return;
+			}
+			if (trackPromise && !this.#promises.has(`${senderKey}:${rid}`)) {
+				this.#promises.set(`${senderKey}:${rid}`, {
+					kind: 'pending',
+					callerKey: senderKey,
+					callerBytes: senderBytes,
+					queued: [],
+					argWaiters: [],
+				});
+			}
+			this.#runCapRequest(
+				server,
+				method,
+				flags.cancel,
+				senderKey,
+				rid,
+				trackPromise,
+				call,
+			);
+			return;
+		}
+		if (flags.kind === 'stream' && rid !== null) {
+			if (trackPromise) {
+				this.#failPromiseSlot(
+					senderKey,
+					rid,
+					'streaming methods cannot track promises',
+				);
+			}
+			if (streamCredits === null) {
+				this.#respondFailure(rid, senderKey, false, {
+					kind: 'protocol',
+					value: 'streaming method requires stream_credits',
+				});
+				return;
+			}
+			if (streamCredits === 0) {
+				this.#respondFailure(rid, senderKey, true, {
+					kind: 'protocol',
+					value: 'initial stream_credits must be > 0',
+				});
+				return;
+			}
+			this.#runCapStream(server, method, senderKey, rid, streamCredits, call);
+			return;
+		}
+		if (flags.kind === 'notification' && rid === null) {
+			const running = (async () => {
+				try {
+					await server.dispatchNotification(method, call);
+				} catch (e) {
+					log.warn(
+						`capability notification handler ${server.interfaceName}/${method} failed`,
+						e,
+					);
+				}
+			})();
+			return flags.blocking ? running : undefined;
+		}
+		if (rid === null) {
+			log.warn(
+				`${server.interfaceName}/${method} is a request, but was sent as a notification`,
+			);
+			return;
+		}
+		if (trackPromise) {
+			this.#failPromiseSlot(senderKey, rid, 'method is a notification');
+		}
+		this.#respondFailure(rid, senderKey, streamCredits !== null, {
+			kind: 'protocol',
+			value: 'method is a notification',
+		});
+	}
+
+	#runCapRequest(
+		server: DynCapServer,
+		method: number,
+		cancellable: boolean,
+		senderKey: Key,
+		rid: number,
+		trackPromise: boolean,
+		call: DynCall,
+	): void {
+		const controller = new AbortController();
+		const runKey = `${rid}:${senderKey}`;
+		const entry: RunningEntry = { senderKey, controller };
+		if (cancellable) {
+			this.#running.set(runKey, entry);
+		}
+		(async () => {
+			let caught: unknown;
+			let failed = false;
+			let encoded: Encoded | null = null;
+			try {
+				encoded = await server.dispatchRequest(method, call, controller.signal);
+			} catch (e) {
+				failed = true;
+				caught = e;
+			}
+			if (this.#running.get(runKey) === entry) {
+				this.#running.delete(runKey);
+			}
+			if (controller.signal.aborted || this.#closed) {
+				for (const [, cleanup] of encoded?.parked ?? []) {
+					cleanup();
+				}
+				if (encoded !== null) {
+					runAfterSend(encoded);
+				}
+				disposePromiseCaps(encoded);
+				if (trackPromise) {
+					this.#failPromiseSlot(senderKey, rid, 'request cancelled');
+				}
+				return;
+			}
+			if (!failed && encoded !== null) {
+				const promiseCaps = encoded.promiseCaps;
+				encoded.promiseCaps = undefined;
+				this.#registerResources(senderKey, encoded.parked);
+				this.#startPumps(encoded.pumps, this.#closeAbort.signal);
+				this.#deliver(senderKey, internal.responseOk(rid, encoded.body));
+				runAfterSend(encoded);
+				if (trackPromise) {
+					this.#resolvePromiseSlot(senderKey, rid, promiseCaps ?? []);
+				} else if (promiseCaps !== undefined) {
+					for (const [, h] of promiseCaps) {
+						h.dispose();
+					}
+				}
+			} else {
+				disposePromiseCaps(encoded);
+				this.#deliver(
+					senderKey,
+					encodeHandlerError(
+						rid,
+						false,
+						caught,
+						server.errorEncoders(method),
+					),
+				);
+				if (trackPromise) {
+					this.#failPromiseSlot(senderKey, rid, errorMessage(caught));
+				}
+			}
+		})();
+	}
+
+	#runCapStream(
+		server: DynCapServer,
+		method: number,
+		senderKey: Key,
+		rid: number,
+		initialCredits: number,
+		call: DynCall,
+	): void {
+		const controller = new AbortController();
+		const credits = new CreditTracker(initialCredits);
+		const runKey = `${rid}:${senderKey}`;
+		const entry: RunningEntry = { senderKey, controller, credits };
+		this.#running.set(runKey, entry);
+		const lane = internal.streamLane(this.#meKey, senderKey, rid);
+		(async () => {
+			let iterator: AsyncIterator<unknown> | null = null;
+			let errorEncoders = server.errorEncoders(method);
+			try {
+				const dispatched = server.dispatchStream(
+					method,
+					call,
+					controller.signal,
+				);
+				errorEncoders = dispatched.errorEncoders;
+				iterator = dispatched.items[Symbol.asyncIterator]();
+				while (!controller.signal.aborted && !this.#closed) {
+					const step = await iterator.next();
+					if (step.done) {
+						break;
+					}
+					const gotCredit = await credits.acquire();
+					if (!gotCredit || controller.signal.aborted || this.#closed) {
+						await iterator.return?.().catch(() => {});
+						return;
+					}
+					const encoded = call.encode((output) =>
+						dispatched.encodeItem(step.value, output)
+					);
+					this.#registerResources(senderKey, encoded.parked);
+					this.#startPumps(encoded.pumps, this.#closeAbort.signal);
+					this.#deliver(
+						senderKey,
+						internal.responseItem(rid, encoded.body),
+						{ lane },
+					);
+					runAfterSend(encoded);
+				}
+				if (controller.signal.aborted || this.#closed) {
+					await iterator?.return?.().catch(() => {});
+					return;
+				}
+				this.#deliver(senderKey, internal.responseStreamEnd(rid), { lane });
+			} catch (e) {
+				if (controller.signal.aborted || this.#closed) {
+					await iterator?.return?.().catch(() => {});
+					return;
+				}
+				this.#deliver(
+					senderKey,
+					encodeHandlerError(rid, true, e, errorEncoders),
+					{ lane },
+				);
+			} finally {
+				credits.close();
+				if (this.#running.get(runKey) === entry) {
+					this.#running.delete(runKey);
+				}
+			}
+		})();
+	}
+
+	#resolvePromiseSlot(
+		callerKey: Key,
+		rid: number,
+		entries: Array<[number[], CapHandle]>,
+	): void {
+		const key = `${callerKey}:${rid}`;
+		const slot = this.#promises.get(key);
+		if (slot === undefined || slot.kind !== 'pending') {
+			for (const [, h] of entries) {
+				h.dispose();
+			}
+			return;
+		}
+		const caps = new Map<string, CapHandle>();
+		for (const [path, handle] of entries) {
+			const pk = pathKey(path);
+			const prev = caps.get(pk);
+			prev?.dispose();
+			caps.set(pk, handle);
+		}
+		this.#promises.set(key, { kind: 'resolved', callerKey, caps });
+		for (const [path, waiter] of slot.argWaiters) {
+			const handle = caps.get(pathKey(path));
+			if (handle !== undefined) {
+				waiter.resolve(handle.retain());
+			} else {
+				waiter.fail('missing capability at promise path');
+			}
+		}
+		for (const q of slot.queued) {
+			const handle = caps.get(pathKey(q.path));
+			if (handle === undefined) {
+				const reason = 'missing capability at promise path';
+				if (q.trackPromise && q.rid !== null) {
+					this.#failPromiseSlot(callerKey, q.rid, reason);
+				}
+				if (q.rid !== null) {
+					this.#respondFailure(q.rid, callerKey, q.streamCredits !== null, {
+						kind: 'broken_promise',
+						value: reason,
+					});
+				}
+				continue;
+			}
+			this.#dispatchCapHandle(
+				handle,
+				callerKey,
+				slot.callerBytes,
+				q.method,
+				q.rid,
+				q.streamCredits,
+				q.trackPromise,
+				q.body,
+			);
+		}
+	}
+
+	#failPromiseSlot(callerKey: Key, rid: number, reason: string): void {
+		const key = `${callerKey}:${rid}`;
+		const slot = this.#promises.get(key);
+		if (slot === undefined) {
+			this.#promises.set(key, { kind: 'failed', callerKey, reason });
+			return;
+		}
+		if (slot.kind !== 'pending') {
+			return;
+		}
+		this.#promises.set(key, { kind: 'failed', callerKey, reason });
+		for (const [, waiter] of slot.argWaiters) {
+			waiter.fail(reason);
+		}
+		for (const q of slot.queued) {
+			if (q.rid !== null) {
+				this.#respondFailure(q.rid, callerKey, q.streamCredits !== null, {
+					kind: 'broken_promise',
+					value: reason,
+				});
+				if (q.trackPromise) {
+					this.#failPromiseSlot(callerKey, q.rid, reason);
+				}
+			}
+		}
+	}
+
+	#cleanupPromiseSlot(slot: PromiseSlot, reason: string): void {
+		if (slot.kind === 'resolved') {
+			for (const h of slot.caps.values()) {
+				h.dispose();
+			}
+			slot.caps.clear();
+		} else if (slot.kind === 'pending') {
+			for (const [, waiter] of slot.argWaiters) {
+				waiter.fail(reason);
+			}
+			for (const q of slot.queued) {
+				if (q.rid !== null && q.trackPromise) {
+					this.#failPromiseSlot(slot.callerKey, q.rid, reason);
+				}
+			}
+		}
 	}
 
 	#runRequest(
@@ -2608,6 +4191,7 @@ export class Rpc<A> {
 		sender: A,
 		senderKey: Key,
 		rid: number,
+		trackPromise: boolean,
 		call: Call<A>,
 	): void {
 		const controller = new AbortController();
@@ -2633,17 +4217,38 @@ export class Rpc<A> {
 				for (const [, cleanup] of encoded?.parked ?? []) {
 					cleanup();
 				}
+				if (encoded !== null) {
+					runAfterSend(encoded);
+				}
+				disposePromiseCaps(encoded);
+				if (trackPromise) {
+					this.#failPromiseSlot(senderKey, rid, 'request cancelled');
+				}
 				return;
 			}
 			if (!failed && encoded !== null) {
+				const promiseCaps = encoded.promiseCaps;
+				encoded.promiseCaps = undefined;
 				this.#registerResources(senderKey, encoded.parked);
 				this.#startPumps(encoded.pumps, this.#closeAbort.signal);
 				this.#deliver(senderKey, internal.responseOk(rid, encoded.body));
+				runAfterSend(encoded);
+				if (trackPromise) {
+					this.#resolvePromiseSlot(senderKey, rid, promiseCaps ?? []);
+				} else if (promiseCaps !== undefined) {
+					for (const [, h] of promiseCaps) {
+						h.dispose();
+					}
+				}
 			} else {
+				disposePromiseCaps(encoded);
 				this.#deliver(
 					senderKey,
 					encodeHandlerError(rid, false, caught, endpoint.errorEncoders),
 				);
+				if (trackPromise) {
+					this.#failPromiseSlot(senderKey, rid, errorMessage(caught));
+				}
 			}
 		})();
 	}
@@ -2695,6 +4300,7 @@ export class Rpc<A> {
 						internal.responseItem(rid, encoded.body),
 						{ lane },
 					);
+					runAfterSend(encoded);
 				}
 				if (controller.signal.aborted || this.#closed) {
 					await iterator?.return?.().catch(() => {});
@@ -2740,7 +4346,14 @@ export class Rpc<A> {
 					return;
 				case 'thrown':
 					pending.complete({
-						error: decodeThrownError(status.value, pending.errorDecoders),
+						error: pending.raw
+							? new RawThrownError(
+								status.value.id,
+								status.value.name,
+								status.value.message,
+								status.value.body,
+							)
+							: decodeThrownError(status.value, pending.errorDecoders),
 					});
 					return;
 				case 'failed':
@@ -2791,7 +4404,14 @@ export class Rpc<A> {
 				pending.onDone();
 				pending.queue.push({
 					kind: 'error',
-					error: decodeThrownError(status.value, pending.errorDecoders),
+					error: pending.raw
+						? new RawThrownError(
+							status.value.id,
+							status.value.name,
+							status.value.message,
+							status.value.body,
+						)
+						: decodeThrownError(status.value, pending.errorDecoders),
 				});
 				pending.queue.close();
 				return;

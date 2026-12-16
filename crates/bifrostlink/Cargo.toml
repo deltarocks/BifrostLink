@@ -1,7 +1,7 @@
 [package]
 name = "bifrostlink"
 description = "Topology-aware RPC library"
-version = "0.6.5"
+version = "0.6.6"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -15,6 +15,7 @@ categories.workspace = true
 bytes.workspace = true
 futures.workspace = true
 rand.workspace = true
+pds-bits-runtime.workspace = true
 pds-bytes-runtime.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

@@ -10,6 +10,7 @@ export type StreamOptions = {
 
 export type OutputStreamEvent =
 	| { kind: 'item'; body: Uint8Array }
+	| { kind: 'value'; value: unknown }
 	| { kind: 'end' }
 	| { kind: 'error'; error: Error };
 
@@ -77,15 +78,19 @@ export class OutputStream<T> implements AsyncIterable<T>, AsyncIterator<T> {
 			throw ev.error;
 		}
 		let value: T;
-		try {
-			value = this.#decode(ev.body);
-		} catch (e) {
-			this.cancel();
-			throw new RpcError(
-				'decode',
-				e instanceof Error ? e.message : String(e),
-				{ cause: e },
-			);
+		if (ev.kind === 'value') {
+			value = ev.value as T;
+		} else {
+			try {
+				value = this.#decode(ev.body);
+			} catch (e) {
+				this.cancel();
+				throw new RpcError(
+					'decode',
+					e instanceof Error ? e.message : String(e),
+					{ cause: e },
+				);
+			}
 		}
 		this.#consumed++;
 		const threshold = Math.max(1, Math.floor(this.#window / 2));

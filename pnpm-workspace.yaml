@@ -2,6 +2,7 @@ packages:
   - ts/bifrostlink
 
 catalog:
+  '@deltarocks/pds-bits-runtime': ^0.2.1
   '@deltarocks/pds-bytes-runtime': ^0.2.1
   '@std/assert': jsr:^1.0.19
   '@std/random': jsr:^0.1.5
