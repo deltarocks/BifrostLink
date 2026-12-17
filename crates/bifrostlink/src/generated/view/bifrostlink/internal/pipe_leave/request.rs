@@ -8,32 +8,30 @@ pub struct Request<'i> {
 	pub offerer: super::super::super::super::super::Bool,
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::super::super::buffer_inline_varu32::serialize(&_0.token, output)?;
-	super::super::super::super::super::bool::serialize(&_0.offerer, output)?;
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::super::super::super::buffer_inline_varu32::serialize_bytes(&_0.token, output)?;
+	super::super::super::super::super::bool::serialize_bytes(&_0.offerer, output)?;
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	input.expect(2)?;
-	let f_token = super::super::super::super::buffer_inline_varu32::deserialize(input)?;
-	let f_offerer = super::super::super::super::super::bool::deserialize(input)?;
+	let f_token = super::super::super::super::buffer_inline_varu32::deserialize_bytes(input)?;
+	let f_offerer = super::super::super::super::super::bool::deserialize_bytes(input)?;
 	Ok(Ty {
 		token: f_token,
 		offerer: f_offerer,
 	})
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::super::super::super::buffer_inline_varu32::size_of(&_0.token)
-		+ super::super::super::super::super::bool::size_of(&_0.offerer)
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::super::super::super::buffer_inline_varu32::size_of_bytes(&_0.token)
+		+ super::super::super::super::super::bool::size_of_bytes(&_0.offerer)
 }
 
-pub fn view<'i>(_0: &'i super::super::super::super::super::bifrostlink::internal::pipe_leave::Request) -> Ty<'i> {
-	Ty {
-		token: super::super::super::super::buffer_inline_varu32::view(&_0.token),
-		offerer: ::core::clone::Clone::clone(&_0.offerer),
-	}
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = Request<'i>;

@@ -6,21 +6,27 @@ import { type Input, type Output, PdsError, utf8_decode, utf8_encode } from "../
 
 export type Ty = string;
 
-export function serialize(_0: Ty, output: Output): void {
+export function serialize_bytes(_0: Ty, output: Output): void {
 	const bytes = utf8_encode(_0);
-	pds$varu32.serialize(bytes.length, output);
+	pds$varu32.serialize_bytes(bytes.length, output);
 	output.write(bytes);
 }
 
-export function deserialize(input: Input): Ty {
-	const count = Number(pds$varu32.deserialize(input));
+export function deserialize_bytes(input: Input): Ty {
+	const count = Number(pds$varu32.deserialize_bytes(input));
 	if (!Number.isSafeInteger(count) || count < 0) {
 		throw new PdsError("InvalidValue", "invalid length");
 	}
 	return utf8_decode(input.read_bytes(count));
 }
 
-export function size_of(_0: Ty): number {
+export function size_of_bytes(_0: Ty): number {
 	const len = utf8_encode(_0).length;
-	return pds$varu32.size_of(len) + len;
+	return pds$varu32.size_of_bytes(len) + len;
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

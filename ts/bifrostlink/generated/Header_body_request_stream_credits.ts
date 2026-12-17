@@ -9,36 +9,6 @@ export type Ty =
 	| { kind: "none" }
 	| { kind: "some"; value: pds$varu32.Ty };
 
-export function serialize(_0: Ty, output: Output): void {
-	switch (_0.kind) {
-		case "none":
-			return;
-		case "some":
-			pds$varu32.serialize(_0.value, output);
-			return;
-	}
-}
-
-export function deserialize(input: Input, a_f_has_credits: pds$HeaderFlags_Value_request_has_credits.Ty): Ty {
-	const __tag = a_f_has_credits;
-	if (__tag === false) {
-		return { kind: "none" };
-	}
-	if (__tag === true) {
-		return { kind: "some", value: pds$varu32.deserialize(input) };
-	}
-	throw new PdsError("InvalidValue", "no union arm matches the tag");
-}
-
-export function size_of(_0: Ty): number {
-	switch (_0.kind) {
-		case "none":
-			return 0;
-		case "some":
-			return pds$varu32.size_of(_0.value);
-	}
-}
-
 export function assert_tag(_0: Ty, __tag: pds$HeaderFlags_Value_request_has_credits.Ty): void {
 	let ok = true;
 	switch (_0.kind) {
@@ -65,3 +35,39 @@ export function virtual_tag(_0: Ty): pds$HeaderFlags_Value_request_has_credits.T
 			return true;
 	}
 }
+
+export function serialize_bytes(_0: Ty, output: Output): void {
+	switch (_0.kind) {
+		case "none":
+			return;
+		case "some":
+			pds$varu32.serialize_bytes(_0.value, output);
+			return;
+	}
+}
+
+export function deserialize_bytes(input: Input, a_f_has_credits: pds$HeaderFlags_Value_request_has_credits.Ty): Ty {
+	const __tag = a_f_has_credits;
+	if (__tag === false) {
+		return { kind: "none" };
+	}
+	if (__tag === true) {
+		return { kind: "some", value: pds$varu32.deserialize_bytes(input) };
+	}
+	throw new PdsError("InvalidValue", "no union arm matches the tag");
+}
+
+export function size_of_bytes(_0: Ty): number {
+	switch (_0.kind) {
+		case "none":
+			return 0;
+		case "some":
+			return pds$varu32.size_of_bytes(_0.value);
+	}
+}
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

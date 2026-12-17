@@ -10,10 +10,11 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+use crate::context::{DecodeBacking, EncodeSink};
 use crate::error::{StreamClosed, StreamError, TrySendError};
 use crate::generated::view;
+use crate::pds;
 use crate::pipe::{self, Pipe};
-use crate::{decode_body, pds, resource};
 
 const MAX_ITEM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ABORT_BYTES: usize = 64 * 1024;
@@ -21,7 +22,7 @@ const INITIAL_READ_CAP: usize = 8 * 1024;
 const MAX_RETAINED_CAP: usize = 256 * 1024;
 const PIPE_HINT: &str = "bifrostlink:iterator";
 
-type DecodeFn<T> = Arc<dyn Fn(&mut pds::Input<'_>) -> pds::Result<T> + Send + Sync>;
+type DecodeFn<T> = Arc<dyn Fn(&mut pds::BytesInput) -> pds::Result<T> + Send + Sync>;
 
 enum ChannelItem<T> {
 	Item(T),
@@ -337,7 +338,10 @@ fn remote_stream<T: Send + 'static>(
 									payload.len()
 								))))
 							} else {
-								match decode_body(payload, |input| decode(input)) {
+								match crate::decode_shared(
+									&bytes::Bytes::copy_from_slice(payload),
+									|input| decode(input),
+								) {
 									Ok(item) => Some(Ok(item)),
 									Err(e) => Some(Err(StreamError::Decode(e))),
 								}
@@ -387,9 +391,9 @@ fn remote_stream<T: Send + 'static>(
 pub mod wire {
 	use super::*;
 
-	pub fn serialize<T: Send + 'static>(
+	pub fn serialize<T: Send + 'static, S: EncodeSink>(
 		stream: &InputStream<T>,
-		output: &mut pds::Output,
+		output: &mut pds::Output<S>,
 		encode: impl Fn(&T, &mut pds::Output) -> pds::Result<()> + Send + Sync + 'static,
 	) -> pds::Result<()> {
 		let state = stream
@@ -403,27 +407,31 @@ pub mod wire {
 			})?;
 		match state {
 			InputStreamState::LocalStream(s) => {
-				let Some((local, remote)) = resource::make_pipe_pair(PIPE_HINT) else {
+				let Some((local, remote)) =
+					output.sink_mut().encode_context().make_pipe_pair(PIPE_HINT)
+				else {
 					warn!("InputStream can only be serialized inside a bifrostlink message");
 					return Err(pds::Error::InvalidValue);
 				};
 				pipe::wire::serialize(&remote, output)?;
-				if !resource::push_pump(Box::pin(pump_stream(local, s, encode))) {
-					warn!("InputStream serialized outside encode context");
-					return Err(pds::Error::InvalidValue);
-				}
+				output
+					.sink_mut()
+					.encode_context()
+					.push_pump(Box::pin(pump_stream(local, s, encode)));
 				Ok(())
 			}
 			InputStreamState::LocalChannel(rx) => {
-				let Some((local, remote)) = resource::make_pipe_pair(PIPE_HINT) else {
+				let Some((local, remote)) =
+					output.sink_mut().encode_context().make_pipe_pair(PIPE_HINT)
+				else {
 					warn!("InputStream can only be serialized inside a bifrostlink message");
 					return Err(pds::Error::InvalidValue);
 				};
 				pipe::wire::serialize(&remote, output)?;
-				if !resource::push_pump(Box::pin(pump_channel(local, rx, encode))) {
-					warn!("InputStream serialized outside encode context");
-					return Err(pds::Error::InvalidValue);
-				}
+				output
+					.sink_mut()
+					.encode_context()
+					.push_pump(Box::pin(pump_channel(local, rx, encode)));
 				Ok(())
 			}
 			InputStreamState::RemoteUnconnected { pipe, .. } => {
@@ -436,9 +444,9 @@ pub mod wire {
 		}
 	}
 
-	pub fn deserialize<T: Send + 'static>(
-		input: &mut pds::Input<'_>,
-		decode: impl Fn(&mut pds::Input<'_>) -> pds::Result<T> + Send + Sync + 'static,
+	pub fn deserialize<T: Send + 'static, B: pds::Backing<'static> + DecodeBacking>(
+		input: &mut pds::Input<'static, B>,
+		decode: impl Fn(&mut pds::BytesInput) -> pds::Result<T> + Send + Sync + 'static,
 	) -> pds::Result<InputStream<T>> {
 		let pipe = pipe::wire::deserialize(input)?;
 		Ok(InputStream {
@@ -450,7 +458,7 @@ pub mod wire {
 	}
 
 	pub fn size_of<T>(_stream: &InputStream<T>) -> usize {
-		// Nominal upper-bound/placeholder size; pipes are dynamically ticketed on serialize.
+		// Pipes are dynamically ticketed on serialize.
 		0
 	}
 }

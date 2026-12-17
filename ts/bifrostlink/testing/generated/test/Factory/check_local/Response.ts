@@ -6,14 +6,20 @@ import type { Input, Output } from "../../../../pds.ts";
 
 export type Ty = pds$bool.Ty;
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$bool.serialize(_0, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$bool.serialize_bytes(_0, output);
 }
 
-export function deserialize(input: Input): Ty {
-	return pds$bool.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	return pds$bool.deserialize_bytes(input);
 }
 
-export function size_of(_0: Ty): number {
-	return pds$bool.size_of(_0);
+export function size_of_bytes(_0: Ty): number {
+	return pds$bool.size_of_bytes(_0);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

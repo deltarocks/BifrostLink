@@ -10,18 +10,24 @@ export type Ty = {
 	handle: pds$PipeHandle.Ty;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$buffer_inline_varu32.serialize(_0.token, output);
-	pds$PipeHandle.serialize(_0.handle, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$buffer_inline_varu32.serialize_bytes(_0.token, output);
+	pds$PipeHandle.serialize_bytes(_0.handle, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_token = pds$buffer_inline_varu32.deserialize(input);
-	const f_handle = pds$PipeHandle.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_token = pds$buffer_inline_varu32.deserialize_bytes(input);
+	const f_handle = pds$PipeHandle.deserialize_bytes(input);
 	return { token: f_token, handle: f_handle };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$buffer_inline_varu32.size_of(_0.token) +
-		pds$PipeHandle.size_of(_0.handle);
+export function size_of_bytes(_0: Ty): number {
+	return pds$buffer_inline_varu32.size_of_bytes(_0.token) +
+		pds$PipeHandle.size_of_bytes(_0.handle);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

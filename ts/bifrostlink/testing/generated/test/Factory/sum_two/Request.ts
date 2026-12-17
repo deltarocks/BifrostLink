@@ -2,24 +2,31 @@
 // deno-fmt-ignore-file
 // deno-lint-ignore-file
 import * as pds$test$Counter from "../../Counter.ts";
-import type { Input, Output } from "../../../../pds.ts";
+import type { DecodeInput, EncodeOutput, Input, Output } from "../../../../pds.ts";
 
 export type Ty = {
 	a: pds$test$Counter.Ty;
 	b: pds$test$Counter.Ty;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$test$Counter.serialize(_0.a, output);
-	pds$test$Counter.serialize(_0.b, output);
+export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
+	pds$test$Counter.serialize_bytes(_0.a, output);
+	pds$test$Counter.serialize_bytes(_0.b, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_a = pds$test$Counter.deserialize(input);
-	const f_b = pds$test$Counter.deserialize(input);
+export function deserialize_bytes(input: Input & DecodeInput): Ty {
+	const f_a = pds$test$Counter.deserialize_bytes(input);
+	const f_b = pds$test$Counter.deserialize_bytes(input);
 	return { a: f_a, b: f_b };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$test$Counter.size_of(_0.a) + pds$test$Counter.size_of(_0.b);
+export function size_of_bytes(_0: Ty): number {
+	return pds$test$Counter.size_of_bytes(_0.a) +
+		pds$test$Counter.size_of_bytes(_0.b);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

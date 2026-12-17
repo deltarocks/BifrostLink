@@ -2,18 +2,30 @@
 // deno-fmt-ignore-file
 // deno-lint-ignore-file
 import type * as pds$HeaderFlags_Value from "./HeaderFlags_Value.ts";
+import type * as pds$HeaderFlags_Value_request_target from "./HeaderFlags_Value_request_target.ts";
 import type * as pds$ResponseStatusKind from "./ResponseStatusKind.ts";
 import { type Input, type Output, PdsError } from "../pds.ts";
 
 export type Ty = pds$HeaderFlags_Value.Ty;
 
-export function serialize(_0: Ty, output: Output): void {
+export function serialize_bytes(_0: Ty, output: Output): void {
 	let __acc = 0;
 	switch (_0.kind) {
 		case "a": {
 			const __v0 = _0.value;
-			if (__v0.a < 0 || __v0.a > 3) { throw new PdsError("InvalidValue"); }
-			__acc = (__acc | ((__v0.a & 0x3) << 5)) >>> 0;
+			switch (__v0.a.kind) {
+				case "a": {
+					break;
+				}
+				case "b": {
+					__acc = (__acc | (1 << 5)) >>> 0;
+					break;
+				}
+				case "c": {
+					__acc = (__acc | (2 << 5)) >>> 0;
+					break;
+				}
+			}
 			__acc = (__acc | ((__v0.b ? 1 : 0) << 4)) >>> 0;
 			__acc = (__acc | ((__v0.c ? 1 : 0) << 3)) >>> 0;
 			__acc = (__acc | ((__v0.d ? 1 : 0) << 2)) >>> 0;
@@ -57,11 +69,22 @@ export function serialize(_0: Ty, output: Output): void {
 	output.write_byte(__acc & 0xff);
 }
 
-export function deserialize(input: Input): Ty {
+export function deserialize_bytes(input: Input): Ty {
 	const __acc = input.read();
 	if (((__acc >>> 7) & 0x1) === 0) {
 		return { kind: "a", value: {
-			a: (__acc >>> 5) & 0x3,
+			a: ((): pds$HeaderFlags_Value_request_target.Ty => {
+				if (((__acc >>> 5) & 0x3) === 0) {
+					return { kind: "a" };
+				}
+				if (((__acc >>> 5) & 0x3) === 1) {
+					return { kind: "b" };
+				}
+				if (((__acc >>> 5) & 0x3) === 2) {
+					return { kind: "c" };
+				}
+				throw new PdsError("InvalidValue");
+			})(),
 			b: ((__acc >>> 4) & 0x1) !== 0,
 			c: ((__acc >>> 3) & 0x1) !== 0,
 			d: ((__acc >>> 2) & 0x1) !== 0,
@@ -100,6 +123,12 @@ export function deserialize(input: Input): Ty {
 	throw new PdsError("InvalidValue");
 }
 
-export function size_of(_0: Ty): number {
+export function size_of_bytes(_0: Ty): number {
 	return 1;
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

@@ -12,21 +12,37 @@ pub enum HeaderBody<'i> {
 	Response(super::HeaderBodyResponse<'i>),
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+pub fn name<'i>(_0: &Ty<'i>) -> &'static str {
 	match _0 {
-		Ty::Request(__v) => super::header_body_request::serialize(__v, output),
-		Ty::Response(__v) => super::header_body_response::serialize(__v, output),
+		Ty::Request(_) => "request",
+		Ty::Response(_) => "response",
 	}
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>, args: Args<'_>) -> Result<Ty<'i>> {
-	input.expect(1)?;
+pub fn debug_assert_tag<'i>(_0: &Ty<'i>, __tag: &super::HeaderFlags) {
+	debug_assert!(
+		match _0 {
+			Ty::Request(_) => matches!(__tag, super::HeaderFlagsValue::A(_)),
+			Ty::Response(_) => matches!(__tag, super::HeaderFlagsValue::B(_)),
+		},
+		"union variant does not match its external tag",
+	);
+}
+
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	match _0 {
+		Ty::Request(__v) => super::header_body_request::serialize_bytes(__v, output),
+		Ty::Response(__v) => super::header_body_response::serialize_bytes(__v, output),
+	}
+}
+
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>, args: Args<'_>) -> Result<Ty<'i>> {
 	let __tag = args.flags;
 	#[allow(unreachable_patterns, unused_variables)]
 	match __tag {
-		super::super::HeaderFlagsValue::A(b_f) => {
+		super::HeaderFlagsValue::A(b_f) => {
 			return Ok(Ty::Request(
-				super::header_body_request::deserialize(
+				super::header_body_request::deserialize_bytes(
 					input,
 					super::header_body_request::Args {
 						f_target: &b_f.a,
@@ -41,9 +57,9 @@ pub fn deserialize<'i>(input: &mut Input<'i>, args: Args<'_>) -> Result<Ty<'i>> 
 	}
 	#[allow(unreachable_patterns, unused_variables)]
 	match __tag {
-		super::super::HeaderFlagsValue::B(b_f) => {
+		super::HeaderFlagsValue::B(b_f) => {
 			return Ok(Ty::Response(
-				super::header_body_response::deserialize(
+				super::header_body_response::deserialize_bytes(
 					input,
 					super::header_body_response::Args { f_status: &b_f.a },
 				)?,
@@ -54,50 +70,16 @@ pub fn deserialize<'i>(input: &mut Input<'i>, args: Args<'_>) -> Result<Ty<'i>> 
 	Err(Error::InvalidValue)
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
 	match _0 {
-		Ty::Request(__v) => super::header_body_request::size_of(__v),
-		Ty::Response(__v) => super::header_body_response::size_of(__v),
+		Ty::Request(__v) => super::header_body_request::size_of_bytes(__v),
+		Ty::Response(__v) => super::header_body_response::size_of_bytes(__v),
 	}
 }
 
-pub fn name<'i>(_0: &Ty<'i>) -> &'static str {
-	match _0 {
-		Ty::Request(_) => "request",
-		Ty::Response(_) => "response",
-	}
-}
-
-pub fn debug_assert_tag<'i>(_0: &Ty<'i>, __tag: &super::super::HeaderFlags) {
-	debug_assert!(
-		match _0 {
-			Ty::Request(_) => matches!(__tag, super::super::HeaderFlagsValue::A(_)),
-			Ty::Response(_) => matches!(__tag, super::super::HeaderFlagsValue::B(_)),
-		},
-		"union variant does not match its external tag",
-	);
-}
-
-pub fn view<'i>(_0: &'i super::super::HeaderBody) -> Ty<'i> {
-	match _0 {
-		super::super::HeaderBody::Request(__v) => {
-			Ty::Request(super::header_body_request::view(__v))
-		}
-		super::super::HeaderBody::Response(__v) => {
-			Ty::Response(super::header_body_response::view(__v))
-		}
-	}
-}
-
-pub fn into_view<'i>(_0: &'i mut super::super::HeaderBody) -> Ty<'i> {
-	match _0 {
-		super::super::HeaderBody::Request(__v) => {
-			Ty::Request(super::header_body_request::into_view(__v))
-		}
-		super::super::HeaderBody::Response(__v) => {
-			Ty::Response(super::header_body_response::view(__v))
-		}
-	}
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = HeaderBody<'i>;

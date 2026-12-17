@@ -9,35 +9,41 @@ export type Ty =
 	| { kind: "a"; value: pds$HeaderFlags_Value_request.Ty }
 	| { kind: "b"; value: pds$HeaderFlags_Value_response.Ty };
 
-export function serialize(_0: Ty, output: bits.Output): void {
+export function serialize_bits(_0: Ty, output: bits.Output): void {
 	switch (_0.kind) {
 		case "a":
 			bits.csn1.write_bits(output, 0b1_0);
-			pds$HeaderFlags_Value_request.serialize(_0.value, output);
+			pds$HeaderFlags_Value_request.serialize_bits(_0.value, output);
 			return;
 		case "b":
 			bits.csn1.write_bits(output, 0b1_1);
-			pds$HeaderFlags_Value_response.serialize(_0.value, output);
+			pds$HeaderFlags_Value_response.serialize_bits(_0.value, output);
 			return;
 	}
 }
 
-export function deserialize(input: bits.Input): Ty {
+export function deserialize_bits(input: bits.Input): Ty {
 	switch (bits.csn1.choose(input, [0b1_0, 0b1_1])) {
 		case 0:
-			return { kind: "a", value: pds$HeaderFlags_Value_request.deserialize(input) };
+			return { kind: "a", value: pds$HeaderFlags_Value_request.deserialize_bits(input) };
 		case 1:
-			return { kind: "b", value: pds$HeaderFlags_Value_response.deserialize(input) };
+			return { kind: "b", value: pds$HeaderFlags_Value_response.deserialize_bits(input) };
 		default:
 			throw new PdsError("InvalidValue");
 	}
 }
 
-export function size_of(_0: Ty): number {
+export function size_of_bits(_0: Ty): number {
 	switch (_0.kind) {
 		case "a":
-			return 1 + pds$HeaderFlags_Value_request.size_of(_0.value);
+			return 1 + pds$HeaderFlags_Value_request.size_of_bits(_0.value);
 		case "b":
-			return 1 + pds$HeaderFlags_Value_response.size_of(_0.value);
+			return 1 + pds$HeaderFlags_Value_response.size_of_bits(_0.value);
 	}
 }
+
+export {
+	deserialize_bits as deserialize,
+	serialize_bits as serialize,
+	size_of_bits as size_of,
+};

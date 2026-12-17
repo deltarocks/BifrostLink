@@ -3,30 +3,36 @@
 // deno-lint-ignore-file
 import type * as pds$Address from "../../../Address.ts";
 import * as pds$Address_array_inline_varu32 from "../../../Address_array_inline_varu32.ts";
-import * as pds$u16 from "../../../u16.ts";
+import * as pds$u16be from "../../../u16be.ts";
 import * as pds$varu32 from "../../../varu32.ts";
 import type { Input, Output } from "../../../../pds.ts";
 
 export type Ty = {
-	index: pds$u16.Ty;
+	index: pds$u16be.Ty;
 	rtt: pds$varu32.Ty;
 	path: Array<pds$Address.Ty>;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$u16.serialize(_0.index, output);
-	pds$varu32.serialize(_0.rtt, output);
-	pds$Address_array_inline_varu32.serialize(_0.path, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$u16be.serialize_bytes(_0.index, output);
+	pds$varu32.serialize_bytes(_0.rtt, output);
+	pds$Address_array_inline_varu32.serialize_bytes(_0.path, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_index = pds$u16.deserialize(input);
-	const f_rtt = pds$varu32.deserialize(input);
-	const f_path = pds$Address_array_inline_varu32.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_index = pds$u16be.deserialize_bytes(input);
+	const f_rtt = pds$varu32.deserialize_bytes(input);
+	const f_path = pds$Address_array_inline_varu32.deserialize_bytes(input);
 	return { index: f_index, rtt: f_rtt, path: f_path };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$u16.size_of(_0.index) + pds$varu32.size_of(_0.rtt) +
-		pds$Address_array_inline_varu32.size_of(_0.path);
+export function size_of_bytes(_0: Ty): number {
+	return pds$u16be.size_of_bytes(_0.index) + pds$varu32.size_of_bytes(_0.rtt) +
+		pds$Address_array_inline_varu32.size_of_bytes(_0.path);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

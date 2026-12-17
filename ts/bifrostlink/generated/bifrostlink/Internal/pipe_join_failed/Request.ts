@@ -12,20 +12,27 @@ export type Ty = {
 	error: string;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$buffer_inline_varu32.serialize(_0.token, output);
-	pds$bool.serialize(_0.offerer, output);
-	pds$pstring_varu32.serialize(_0.error, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$buffer_inline_varu32.serialize_bytes(_0.token, output);
+	pds$bool.serialize_bytes(_0.offerer, output);
+	pds$pstring_varu32.serialize_bytes(_0.error, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_token = pds$buffer_inline_varu32.deserialize(input);
-	const f_offerer = pds$bool.deserialize(input);
-	const f_error = pds$pstring_varu32.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_token = pds$buffer_inline_varu32.deserialize_bytes(input);
+	const f_offerer = pds$bool.deserialize_bytes(input);
+	const f_error = pds$pstring_varu32.deserialize_bytes(input);
 	return { token: f_token, offerer: f_offerer, error: f_error };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$buffer_inline_varu32.size_of(_0.token) +
-		pds$bool.size_of(_0.offerer) + pds$pstring_varu32.size_of(_0.error);
+export function size_of_bytes(_0: Ty): number {
+	return pds$buffer_inline_varu32.size_of_bytes(_0.token) +
+		pds$bool.size_of_bytes(_0.offerer) +
+		pds$pstring_varu32.size_of_bytes(_0.error);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

@@ -16,99 +16,6 @@ export type Ty =
 	| { kind: "unknown_capability" }
 	| { kind: "broken_promise"; value: string };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$u8.serialize(virtual_tag(_0), output);
-	switch (_0.kind) {
-		case "unknown_service":
-			return;
-		case "unknown_method":
-			return;
-		case "bad_request":
-			pds$pstring_varu32.serialize(_0.value, output);
-			return;
-		case "cancelled":
-			return;
-		case "internal":
-			pds$pstring_varu32.serialize(_0.value, output);
-			return;
-		case "not_streaming":
-			return;
-		case "protocol":
-			pds$pstring_varu32.serialize(_0.value, output);
-			return;
-		case "unknown_capability":
-			return;
-		case "broken_promise":
-			pds$pstring_varu32.serialize(_0.value, output);
-			return;
-	}
-}
-
-export function deserialize(input: Input): Ty {
-	const __tag = pds$u8.deserialize(input);
-	if (__tag === 0) {
-		return { kind: "unknown_service" };
-	}
-	if (__tag === 1) {
-		return { kind: "unknown_method" };
-	}
-	if (__tag === 2) {
-		return {
-			kind: "bad_request",
-			value: pds$pstring_varu32.deserialize(input),
-		};
-	}
-	if (__tag === 3) {
-		return { kind: "cancelled" };
-	}
-	if (__tag === 4) {
-		return { kind: "internal", value: pds$pstring_varu32.deserialize(input) };
-	}
-	if (__tag === 5) {
-		return { kind: "not_streaming" };
-	}
-	if (__tag === 6) {
-		return { kind: "protocol", value: pds$pstring_varu32.deserialize(input) };
-	}
-	if (__tag === 7) {
-		return { kind: "unknown_capability" };
-	}
-	if (__tag === 8) {
-		return {
-			kind: "broken_promise",
-			value: pds$pstring_varu32.deserialize(input),
-		};
-	}
-	throw new PdsError("InvalidValue", "no union arm matches the tag");
-}
-
-export function size_of(_0: Ty): number {
-	switch (_0.kind) {
-		case "unknown_service":
-			return pds$u8.size_of(virtual_tag(_0));
-		case "unknown_method":
-			return pds$u8.size_of(virtual_tag(_0));
-		case "bad_request":
-			return pds$u8.size_of(virtual_tag(_0)) +
-				pds$pstring_varu32.size_of(_0.value);
-		case "cancelled":
-			return pds$u8.size_of(virtual_tag(_0));
-		case "internal":
-			return pds$u8.size_of(virtual_tag(_0)) +
-				pds$pstring_varu32.size_of(_0.value);
-		case "not_streaming":
-			return pds$u8.size_of(virtual_tag(_0));
-		case "protocol":
-			return pds$u8.size_of(virtual_tag(_0)) +
-				pds$pstring_varu32.size_of(_0.value);
-		case "unknown_capability":
-			return pds$u8.size_of(virtual_tag(_0));
-		case "broken_promise":
-			return pds$u8.size_of(virtual_tag(_0)) +
-				pds$pstring_varu32.size_of(_0.value);
-	}
-}
-
 export function virtual_tag(_0: Ty): pds$u8.Ty {
 	switch (_0.kind) {
 		case "unknown_service":
@@ -131,3 +38,108 @@ export function virtual_tag(_0: Ty): pds$u8.Ty {
 			return 8;
 	}
 }
+
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$u8.serialize_bytes(virtual_tag(_0), output);
+	switch (_0.kind) {
+		case "unknown_service":
+			return;
+		case "unknown_method":
+			return;
+		case "bad_request":
+			pds$pstring_varu32.serialize_bytes(_0.value, output);
+			return;
+		case "cancelled":
+			return;
+		case "internal":
+			pds$pstring_varu32.serialize_bytes(_0.value, output);
+			return;
+		case "not_streaming":
+			return;
+		case "protocol":
+			pds$pstring_varu32.serialize_bytes(_0.value, output);
+			return;
+		case "unknown_capability":
+			return;
+		case "broken_promise":
+			pds$pstring_varu32.serialize_bytes(_0.value, output);
+			return;
+	}
+}
+
+export function deserialize_bytes(input: Input): Ty {
+	const __tag = pds$u8.deserialize_bytes(input);
+	if (__tag === 0) {
+		return { kind: "unknown_service" };
+	}
+	if (__tag === 1) {
+		return { kind: "unknown_method" };
+	}
+	if (__tag === 2) {
+		return {
+			kind: "bad_request",
+			value: pds$pstring_varu32.deserialize_bytes(input),
+		};
+	}
+	if (__tag === 3) {
+		return { kind: "cancelled" };
+	}
+	if (__tag === 4) {
+		return {
+			kind: "internal",
+			value: pds$pstring_varu32.deserialize_bytes(input),
+		};
+	}
+	if (__tag === 5) {
+		return { kind: "not_streaming" };
+	}
+	if (__tag === 6) {
+		return {
+			kind: "protocol",
+			value: pds$pstring_varu32.deserialize_bytes(input),
+		};
+	}
+	if (__tag === 7) {
+		return { kind: "unknown_capability" };
+	}
+	if (__tag === 8) {
+		return {
+			kind: "broken_promise",
+			value: pds$pstring_varu32.deserialize_bytes(input),
+		};
+	}
+	throw new PdsError("InvalidValue", "no union arm matches the tag");
+}
+
+export function size_of_bytes(_0: Ty): number {
+	switch (_0.kind) {
+		case "unknown_service":
+			return pds$u8.size_of_bytes(virtual_tag(_0));
+		case "unknown_method":
+			return pds$u8.size_of_bytes(virtual_tag(_0));
+		case "bad_request":
+			return pds$u8.size_of_bytes(virtual_tag(_0)) +
+				pds$pstring_varu32.size_of_bytes(_0.value);
+		case "cancelled":
+			return pds$u8.size_of_bytes(virtual_tag(_0));
+		case "internal":
+			return pds$u8.size_of_bytes(virtual_tag(_0)) +
+				pds$pstring_varu32.size_of_bytes(_0.value);
+		case "not_streaming":
+			return pds$u8.size_of_bytes(virtual_tag(_0));
+		case "protocol":
+			return pds$u8.size_of_bytes(virtual_tag(_0)) +
+				pds$pstring_varu32.size_of_bytes(_0.value);
+		case "unknown_capability":
+			return pds$u8.size_of_bytes(virtual_tag(_0));
+		case "broken_promise":
+			return pds$u8.size_of_bytes(virtual_tag(_0)) +
+				pds$pstring_varu32.size_of_bytes(_0.value);
+	}
+}
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

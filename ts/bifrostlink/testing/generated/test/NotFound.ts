@@ -9,18 +9,24 @@ export type Ty = {
 	key: pds$varu64.Ty;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$varu64.serialize(_0.key, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$varu64.serialize_bytes(_0.key, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_key = pds$varu64.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_key = pds$varu64.deserialize_bytes(input);
 	return { key: f_key };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$varu64.size_of(_0.key);
+export function size_of_bytes(_0: Ty): number {
+	return pds$varu64.size_of_bytes(_0.key);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 export const ERROR_ID = 0xd12e4321;
 export const ERROR_NAME = "test::NotFound";

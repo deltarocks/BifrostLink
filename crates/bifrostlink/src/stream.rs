@@ -1,117 +1,79 @@
 use std::fmt;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use futures::Stream;
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
-use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::AbortHandle;
 
 use crate::cap::PromiseAnchor;
+use crate::context::{DecodeContext, DecodeInput, EncodeContext, EncodeOutput};
 use crate::error::{RpcError, StreamClosed, TrySendError};
 use crate::packet::RequestId;
 use crate::peer::DynPeer;
-use crate::resource;
-use crate::{Config, decode_body, pds};
+use crate::{Config, pds};
 
 /// Default per-stream item credit window.
 pub const DEFAULT_STREAM_WINDOW: u32 = 32;
 
-struct CreditState {
-	credits: u32,
-	closed: bool,
-}
+const MAX_CREDITS: usize = Semaphore::MAX_PERMITS / 2;
 
 pub(crate) struct StreamCredits {
-	state: Mutex<CreditState>,
-	notify: Notify,
+	sem: Semaphore,
+	closed: Notify,
 }
 
 impl StreamCredits {
 	pub(crate) fn new(initial: u32) -> Self {
 		Self {
-			state: Mutex::new(CreditState {
-				credits: initial,
-				closed: false,
-			}),
-			notify: Notify::new(),
+			sem: Semaphore::new((initial as usize).min(MAX_CREDITS)),
+			closed: Notify::new(),
 		}
 	}
 
 	pub(crate) fn grant(&self, credits: u32) {
-		if credits == 0 {
-			return;
-		}
-		{
-			let mut st = self.state.lock().expect("not poisoned");
-			if st.closed {
-				return;
-			}
-			st.credits = st.credits.saturating_add(credits);
-		}
-		self.notify.notify_waiters();
+		let room = MAX_CREDITS.saturating_sub(self.sem.available_permits());
+		self.sem.add_permits((credits as usize).min(room));
 	}
 
 	pub(crate) fn close(&self) {
-		{
-			let mut st = self.state.lock().expect("not poisoned");
-			if st.closed {
-				return;
-			}
-			st.closed = true;
-		}
-		self.notify.notify_waiters();
+		self.sem.close();
+		self.closed.notify_waiters();
 	}
 
 	pub(crate) fn is_closed(&self) -> bool {
-		self.state.lock().expect("not poisoned").closed
+		self.sem.is_closed()
 	}
 
 	pub(crate) fn try_acquire(&self) -> Result<(), TryAcquireError> {
-		let mut st = self.state.lock().expect("not poisoned");
-		if st.closed {
-			return Err(TryAcquireError::Closed);
+		match self.sem.try_acquire() {
+			Ok(permit) => {
+				permit.forget();
+				Ok(())
+			}
+			Err(tokio::sync::TryAcquireError::NoPermits) => Err(TryAcquireError::Full),
+			Err(tokio::sync::TryAcquireError::Closed) => Err(TryAcquireError::Closed),
 		}
-		if st.credits == 0 {
-			return Err(TryAcquireError::Full);
-		}
-		st.credits -= 1;
-		Ok(())
 	}
 
 	pub(crate) async fn acquire(&self) -> Result<(), StreamClosed> {
-		loop {
-			let notified = self.notify.notified();
-			tokio::pin!(notified);
-			notified.as_mut().enable();
-			{
-				let mut st = self.state.lock().expect("not poisoned");
-				if st.closed {
-					return Err(StreamClosed);
-				}
-				if st.credits > 0 {
-					st.credits -= 1;
-					return Ok(());
-				}
-			}
-			notified.await;
-		}
+		self.sem.acquire().await.map_err(|_| StreamClosed)?.forget();
+		Ok(())
 	}
 
 	pub(crate) async fn closed(&self) {
-		loop {
-			let notified = self.notify.notified();
-			tokio::pin!(notified);
-			notified.as_mut().enable();
-			if self.state.lock().expect("not poisoned").closed {
-				return;
-			}
-			notified.await;
+		let notified = self.closed.notified();
+		tokio::pin!(notified);
+		notified.as_mut().enable();
+		if self.sem.is_closed() {
+			return;
 		}
+		notified.await;
 	}
 }
 
@@ -123,11 +85,11 @@ pub(crate) enum TryAcquireError {
 pub(crate) trait RawSinkErased: Send + Sync {
 	fn try_send_item(
 		&self,
-		serialize: &mut dyn FnMut(&mut pds::Output) -> pds::Result<()>,
+		serialize: &mut dyn FnMut(&mut EncodeOutput) -> pds::Result<()>,
 	) -> Result<(), TryAcquireError>;
 	fn send_item(
 		self: Arc<Self>,
-		serialize: Box<dyn FnOnce(&mut pds::Output) -> pds::Result<()> + Send>,
+		serialize: Box<dyn FnOnce(&mut EncodeOutput) -> pds::Result<()> + Send>,
 	) -> BoxFuture<'static, Result<(), StreamClosed>>;
 	fn send_raw_item(
 		self: Arc<Self>,
@@ -157,43 +119,39 @@ struct LocalRawSink {
 impl RawSinkErased for LocalRawSink {
 	fn try_send_item(
 		&self,
-		serialize: &mut dyn FnMut(&mut pds::Output) -> pds::Result<()>,
+		serialize: &mut dyn FnMut(&mut EncodeOutput) -> pds::Result<()>,
 	) -> Result<(), TryAcquireError> {
 		if self.tx.is_closed() {
 			return Err(TryAcquireError::Closed);
 		}
-		let mut output = pds::Output::new();
-		let (res, _parked, _pumps, local_caps, _tokens) =
-			resource::with_encode_local(|| serialize(&mut output));
-		if res.is_err() {
+		let (body, collected) = EncodeContext::local().encode(serialize);
+		let Ok(body) = body else {
 			return Err(TryAcquireError::Closed);
-		}
+		};
 		self.tx
 			.send(StreamEvent::LocalItem(
-				Bytes::from(output.into_inner()),
-				local_caps,
+				Bytes::from(body),
+				collected.local_caps,
 			))
 			.map_err(|_| TryAcquireError::Closed)
 	}
 
 	fn send_item(
 		self: Arc<Self>,
-		serialize: Box<dyn FnOnce(&mut pds::Output) -> pds::Result<()> + Send>,
+		serialize: Box<dyn FnOnce(&mut EncodeOutput) -> pds::Result<()> + Send>,
 	) -> BoxFuture<'static, Result<(), StreamClosed>> {
 		Box::pin(async move {
 			if self.tx.is_closed() {
 				return Err(StreamClosed);
 			}
-			let mut output = pds::Output::new();
-			let (res, _parked, _pumps, local_caps, _tokens) =
-				resource::with_encode_local(|| serialize(&mut output));
-			if res.is_err() {
+			let (body, collected) = EncodeContext::local().encode(serialize);
+			let Ok(body) = body else {
 				return Err(StreamClosed);
-			}
+			};
 			self.tx
 				.send(StreamEvent::LocalItem(
-					Bytes::from(output.into_inner()),
-					local_caps,
+					Bytes::from(body),
+					collected.local_caps,
 				))
 				.map_err(|_| StreamClosed)
 		})
@@ -244,7 +202,7 @@ impl DynRawSink {
 #[doc(hidden)]
 pub fn into_response_sink<C: Config, T: Send + 'static>(
 	raw: RawSink<C>,
-	encode: impl Fn(&T, &mut pds::Output) -> pds::Result<()> + Send + Sync + 'static,
+	encode: impl Fn(&T, &mut EncodeOutput) -> pds::Result<()> + Send + Sync + 'static,
 ) -> ResponseSink<T> {
 	ResponseSink {
 		raw: raw.inner,
@@ -256,7 +214,7 @@ pub fn into_response_sink<C: Config, T: Send + 'static>(
 #[doc(hidden)]
 pub fn into_dyn_response_sink<T: Send + 'static>(
 	raw: DynRawSink,
-	encode: impl Fn(&T, &mut pds::Output) -> pds::Result<()> + Send + Sync + 'static,
+	encode: impl Fn(&T, &mut EncodeOutput) -> pds::Result<()> + Send + Sync + 'static,
 ) -> ResponseSink<T> {
 	ResponseSink {
 		raw: raw.inner,
@@ -267,7 +225,7 @@ pub fn into_dyn_response_sink<T: Send + 'static>(
 /// Server-side credit-controlled sink for streaming responses (`=> iterator => T`).
 pub struct ResponseSink<T> {
 	raw: Arc<dyn RawSinkErased>,
-	encode: Arc<dyn Fn(&T, &mut pds::Output) -> pds::Result<()> + Send + Sync>,
+	encode: Arc<dyn Fn(&T, &mut EncodeOutput) -> pds::Result<()> + Send + Sync>,
 }
 
 impl<T> Clone for ResponseSink<T> {
@@ -395,7 +353,7 @@ impl Drop for StreamCancelGuard {
 	}
 }
 
-type DecodeItemFn<T> = Box<dyn Fn(&mut pds::Input<'_>) -> pds::Result<T> + Send + Sync>;
+type DecodeItemFn<T> = Box<dyn Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync>;
 type DecodeErrFn<E> = Box<dyn FnOnce(u32, String, String, Bytes) -> E + Send>;
 
 struct ActiveStream<T, E> {
@@ -551,12 +509,11 @@ impl<T, E: From<RpcError>> Stream for OutputStream<T, E> {
 				}
 				Poll::Ready(Some(StreamEvent::Item(body))) => {
 					let decoded = match &active.peer {
-						Some(peer) => resource::with_decode(peer.clone(), || {
-							decode_body(&body, |input| (active.decode)(input))
-						}),
-						None => resource::with_decode_local(&[], || {
-							decode_body(&body, |input| (active.decode)(input))
-						}),
+						Some(peer) => DecodeContext::peer(peer.clone())
+							.decode(&body, |input| (active.decode)(input)),
+						None => {
+							DecodeContext::local(&[]).decode(&body, |input| (active.decode)(input))
+						}
 					};
 					match decoded {
 						Ok(item) => {
@@ -579,9 +536,8 @@ impl<T, E: From<RpcError>> Stream for OutputStream<T, E> {
 					}
 				}
 				Poll::Ready(Some(StreamEvent::LocalItem(body, local_caps))) => {
-					let decoded = resource::with_decode_local(&local_caps, || {
-						decode_body(&body, |input| (active.decode)(input))
-					});
+					let decoded = DecodeContext::local(&local_caps)
+						.decode(&body, |input| (active.decode)(input));
 					match decoded {
 						Ok(item) => Poll::Ready(Some(Ok(item))),
 						Err(e) => {
@@ -600,17 +556,24 @@ impl<T, E: From<RpcError>> Stream for OutputStream<T, E> {
 mod tests {
 	use std::sync::Arc;
 	use std::sync::atomic::{AtomicUsize, Ordering};
+	#[cfg(madsim)]
 	use std::time::Duration;
 
 	use tokio::sync::oneshot;
-	use tokio::time::{sleep, timeout};
 
+	#[cfg(madsim)]
+	use crate::Rpc;
 	use crate::testing::generated::test::{
 		self, Denied, FutureError, IoFailed, NotFound, errors, streamer,
 	};
-	use crate::testing::{TestConfig, link, linked};
-	use crate::{InputStream, ResponseSink, Rpc, RpcError, StreamError};
+	#[cfg(madsim)]
+	use crate::testing::link;
+	#[cfg(madsim)]
+	use crate::testing::time::{sleep, timeout};
+	use crate::testing::{TestConfig, linked};
+	use crate::{InputStream, ResponseSink, RpcError, StreamError};
 
+	#[cfg(madsim)]
 	const WAIT: Duration = Duration::from_secs(5);
 
 	struct ErrorsServer;
@@ -773,31 +736,20 @@ mod tests {
 		}
 	}
 
+	#[cfg(not(madsim))]
 	#[tokio::test]
 	async fn three_level_typed_errors_and_upcasts() {
 		let (a, b) = linked();
 		errors::Server::register_endpoints(ErrorsServer, &b);
 		let client = errors::Client::new(a.remote(2));
 
-		assert_eq!(
-			timeout(WAIT, client.ok_or_service_err(0))
-				.await
-				.unwrap()
-				.unwrap(),
-			42
-		);
+		assert_eq!(client.ok_or_service_err(0).await.unwrap(), 42);
 
-		let err = timeout(WAIT, client.ok_or_service_err(1))
-			.await
-			.unwrap()
-			.unwrap_err();
+		let err = client.ok_or_service_err(1).await.unwrap_err();
 		assert!(matches!(err, errors::Error::Denied(Denied {})), "{err:?}");
 		assert_eq!(err.to_string(), "access denied");
 
-		let err = timeout(WAIT, client.ok_or_service_err(2))
-			.await
-			.unwrap()
-			.unwrap_err();
+		let err = client.ok_or_service_err(2).await.unwrap_err();
 		assert!(
 			matches!(&err, errors::Error::IoFailed(IoFailed { message }) if message == "disk full"),
 			"{err:?}"
@@ -805,44 +757,39 @@ mod tests {
 		assert_eq!(err.to_string(), "io failed: disk full");
 
 		// Panic on server yields RpcError::Internal instead of hanging
-		let err = timeout(WAIT, client.ok_or_service_err(9))
-			.await
-			.unwrap()
-			.unwrap_err();
+		let err = client.ok_or_service_err(9).await.unwrap_err();
 		assert!(
 			matches!(&err, errors::Error::Rpc(RpcError::Internal(m)) if m.contains("panicked")),
 			"{err:?}"
 		);
 
 		// Method-level throws(NotFound) plus inherited protocol & service errors
-		let err = timeout(WAIT, client.lookup(0)).await.unwrap().unwrap_err();
+		let err = client.lookup(0).await.unwrap_err();
 		assert!(
 			matches!(&err, errors::lookup::Error::NotFound(NotFound { key: 0 })),
 			"{err:?}"
 		);
 		assert_eq!(err.to_string(), "not found: 0");
 
-		let err = timeout(WAIT, client.lookup(1)).await.unwrap().unwrap_err();
+		let err = client.lookup(1).await.unwrap_err();
 		assert!(matches!(err, errors::lookup::Error::Denied(_)), "{err:?}");
 
-		let err = timeout(WAIT, client.lookup(2)).await.unwrap().unwrap_err();
+		let err = client.lookup(2).await.unwrap_err();
 		assert!(matches!(err, errors::lookup::Error::IoFailed(_)), "{err:?}");
 
-		assert_eq!(timeout(WAIT, client.lookup(5)).await.unwrap().unwrap(), 50);
+		assert_eq!(client.lookup(5).await.unwrap(), 50);
 
 		// UnknownError forward-compatibility: call `unknown_err` using a decoder that doesn't know FutureError
-		let unknown_res: Result<u64, test::Error> = timeout(
-			WAIT,
-			a.remote(2).__request(
+		let unknown_res: Result<u64, test::Error> = a
+			.remote(2)
+			.__request(
 				errors::SERVICE_ID,
 				errors::method::UNKNOWN_ERR,
 				|_| Ok(()),
 				|_| Ok(0),
 				test::Error::__from_thrown,
-			),
-		)
-		.await
-		.unwrap();
+			)
+			.await;
 		match unknown_res.unwrap_err() {
 			test::Error::Rpc(RpcError::UnknownError {
 				id,
@@ -859,18 +806,16 @@ mod tests {
 		}
 
 		// UnknownMethod on a known service
-		let unknown_method: Result<u64, test::Error> = timeout(
-			WAIT,
-			a.remote(2).__request(
+		let unknown_method: Result<u64, test::Error> = a
+			.remote(2)
+			.__request(
 				errors::SERVICE_ID,
 				999,
 				|_| Ok(()),
 				|_| Ok(0),
 				test::Error::__from_thrown,
-			),
-		)
-		.await
-		.unwrap();
+			)
+			.await;
 		assert!(matches!(
 			unknown_method.unwrap_err(),
 			test::Error::Rpc(RpcError::UnknownMethod)
@@ -884,13 +829,14 @@ mod tests {
 			|_| Ok(0u64),
 			test::Error::__from_thrown,
 		);
-		let first = timeout(WAIT, bad_stream.next()).await.unwrap().unwrap();
+		let first = bad_stream.next().await.unwrap();
 		assert!(matches!(
 			first.unwrap_err(),
 			test::Error::Rpc(RpcError::NotStreaming)
 		));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn output_stream_multi_item_and_credit_backpressure() {
 		let (a, b) = linked();
@@ -924,6 +870,7 @@ mod tests {
 		assert_eq!(got, (0..20u64).collect::<Vec<_>>());
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn output_stream_throws_mid_stream_and_on_cancel_and_disconnect() {
 		let (a, b) = linked();
@@ -1008,6 +955,7 @@ mod tests {
 		assert!(saw_disconnected, "expected Disconnected error after unlink");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn input_stream_and_bidirectional_streaming() {
 		let (a, b) = linked();
@@ -1069,6 +1017,7 @@ mod tests {
 		assert!(timeout(WAIT, out.next()).await.unwrap().is_none());
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn output_stream_crosses_two_hops() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -1104,6 +1053,7 @@ mod tests {
 		));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn nested_response_iterators_work_in_unary_and_streaming_responses() {
 		let (a, b) = linked();

@@ -10,45 +10,6 @@ export type Ty =
 	| { kind: "request"; value: pds$Header_body_request.Ty }
 	| { kind: "response"; value: pds$Header_body_response.Ty };
 
-export function serialize(_0: Ty, output: Output): void {
-	switch (_0.kind) {
-		case "request":
-			pds$Header_body_request.serialize(_0.value, output);
-			return;
-		case "response":
-			pds$Header_body_response.serialize(_0.value, output);
-			return;
-	}
-}
-
-export function deserialize(input: Input, a_flags: pds$HeaderFlags_Value.Ty): Ty {
-	const __tag = a_flags;
-	if (__tag.kind === "a") {
-		const b_f = __tag.value;
-		return {
-			kind: "request",
-			value: pds$Header_body_request.deserialize(input, b_f.a, b_f.b, b_f.c, b_f.d),
-		};
-	}
-	if (__tag.kind === "b") {
-		const b_f = __tag.value;
-		return {
-			kind: "response",
-			value: pds$Header_body_response.deserialize(input, b_f.a),
-		};
-	}
-	throw new PdsError("InvalidValue", "no union arm matches the tag");
-}
-
-export function size_of(_0: Ty): number {
-	switch (_0.kind) {
-		case "request":
-			return pds$Header_body_request.size_of(_0.value);
-		case "response":
-			return pds$Header_body_response.size_of(_0.value);
-	}
-}
-
 export function assert_tag(_0: Ty, __tag: pds$HeaderFlags_Value.Ty): void {
 	let ok = true;
 	switch (_0.kind) {
@@ -66,3 +27,48 @@ export function assert_tag(_0: Ty, __tag: pds$HeaderFlags_Value.Ty): void {
 		);
 	}
 }
+
+export function serialize_bytes(_0: Ty, output: Output): void {
+	switch (_0.kind) {
+		case "request":
+			pds$Header_body_request.serialize_bytes(_0.value, output);
+			return;
+		case "response":
+			pds$Header_body_response.serialize_bytes(_0.value, output);
+			return;
+	}
+}
+
+export function deserialize_bytes(input: Input, a_flags: pds$HeaderFlags_Value.Ty): Ty {
+	const __tag = a_flags;
+	if (__tag.kind === "a") {
+		const b_f = __tag.value;
+		return {
+			kind: "request",
+			value: pds$Header_body_request.deserialize_bytes(input, b_f.a, b_f.b, b_f.c, b_f.d),
+		};
+	}
+	if (__tag.kind === "b") {
+		const b_f = __tag.value;
+		return {
+			kind: "response",
+			value: pds$Header_body_response.deserialize_bytes(input, b_f.a),
+		};
+	}
+	throw new PdsError("InvalidValue", "no union arm matches the tag");
+}
+
+export function size_of_bytes(_0: Ty): number {
+	switch (_0.kind) {
+		case "request":
+			return pds$Header_body_request.size_of_bytes(_0.value);
+		case "response":
+			return pds$Header_body_response.size_of_bytes(_0.value);
+	}
+}
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

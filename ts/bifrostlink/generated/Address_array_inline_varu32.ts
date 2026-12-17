@@ -7,29 +7,35 @@ import { type Input, type Output, PdsError } from "../pds.ts";
 
 export type Ty = Array<pds$Address.Ty>;
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$varu32.serialize(_0.length, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$varu32.serialize_bytes(_0.length, output);
 	for (const e of _0) {
-		pds$Address.serialize(e, output);
+		pds$Address.serialize_bytes(e, output);
 	}
 }
 
-export function deserialize(input: Input): Ty {
-	const count = Number(pds$varu32.deserialize(input));
+export function deserialize_bytes(input: Input): Ty {
+	const count = Number(pds$varu32.deserialize_bytes(input));
 	if (!Number.isSafeInteger(count) || count < 0) {
 		throw new PdsError("InvalidValue", "invalid length");
 	}
 	const out: Ty = [];
 	for (let i = 0; i < count; i++) {
-		out.push(pds$Address.deserialize(input));
+		out.push(pds$Address.deserialize_bytes(input));
 	}
 	return out;
 }
 
-export function size_of(_0: Ty): number {
-	let n = pds$varu32.size_of(_0.length);
+export function size_of_bytes(_0: Ty): number {
+	let n = pds$varu32.size_of_bytes(_0.length);
 	for (const e of _0) {
-		n += pds$Address.size_of(e);
+		n += pds$Address.size_of_bytes(e);
 	}
 	return n;
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

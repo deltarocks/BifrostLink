@@ -10,18 +10,24 @@ export type Ty = {
 	ticket: Uint8Array;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$pstring_varu32.serialize(_0.provider, output);
-	pds$buffer_inline_varu32.serialize(_0.ticket, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$pstring_varu32.serialize_bytes(_0.provider, output);
+	pds$buffer_inline_varu32.serialize_bytes(_0.ticket, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_provider = pds$pstring_varu32.deserialize(input);
-	const f_ticket = pds$buffer_inline_varu32.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_provider = pds$pstring_varu32.deserialize_bytes(input);
+	const f_ticket = pds$buffer_inline_varu32.deserialize_bytes(input);
 	return { provider: f_provider, ticket: f_ticket };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$pstring_varu32.size_of(_0.provider) +
-		pds$buffer_inline_varu32.size_of(_0.ticket);
+export function size_of_bytes(_0: Ty): number {
+	return pds$pstring_varu32.size_of_bytes(_0.provider) +
+		pds$buffer_inline_varu32.size_of_bytes(_0.ticket);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

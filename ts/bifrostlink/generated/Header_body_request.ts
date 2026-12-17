@@ -8,7 +8,7 @@ import type * as pds$HeaderFlags_Value_request_track_promise from "./HeaderFlags
 import * as pds$Header_body_request_rid from "./Header_body_request_rid.ts";
 import * as pds$Header_body_request_stream_credits from "./Header_body_request_stream_credits.ts";
 import * as pds$Header_body_request_target from "./Header_body_request_target.ts";
-import * as pds$Header_body_request_track_promise from "./Header_body_request_track_promise.ts";
+import * as pds$TrackPromise from "./TrackPromise.ts";
 import * as pds$addressIndex from "./addressIndex.ts";
 import * as pds$restBuffer from "./restBuffer.ts";
 import * as pds$varu32 from "./varu32.ts";
@@ -21,30 +21,36 @@ export type Ty = {
 	method: pds$varu32.Ty;
 	rid: pds$Header_body_request_rid.Ty;
 	stream_credits: pds$Header_body_request_stream_credits.Ty;
-	track_promise: pds$Header_body_request_track_promise.Ty;
+	track_promise: pds$TrackPromise.Ty;
 	body: pds$restBuffer.Ty;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$addressIndex.serialize(_0.sender, output);
-	pds$addressIndex.serialize(_0.receiver, output);
-	pds$Header_body_request_target.serialize(_0.target, output);
-	pds$varu32.serialize(_0.method, output);
-	pds$Header_body_request_rid.serialize(_0.rid, output);
-	pds$Header_body_request_stream_credits.serialize(_0.stream_credits, output);
-	pds$Header_body_request_track_promise.serialize(_0.track_promise, output);
-	pds$restBuffer.serialize(_0.body, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$addressIndex.serialize_bytes(_0.sender, output);
+	pds$addressIndex.serialize_bytes(_0.receiver, output);
+	pds$Header_body_request_target.serialize_bytes(_0.target, output);
+	pds$varu32.serialize_bytes(_0.method, output);
+	pds$Header_body_request_rid.serialize_bytes(_0.rid, output);
+	pds$Header_body_request_stream_credits.serialize_bytes(
+		_0.stream_credits,
+		output,
+	);
+	pds$TrackPromise.serialize_bytes(_0.track_promise, output);
+	pds$restBuffer.serialize_bytes(_0.body, output);
 }
 
-export function deserialize(input: Input, a_f_target: pds$HeaderFlags_Value_request_target.Ty, a_f_has_rid: pds$HeaderFlags_Value_request_has_rid.Ty, a_f_has_credits: pds$HeaderFlags_Value_request_has_credits.Ty, a_f_track_promise: pds$HeaderFlags_Value_request_track_promise.Ty): Ty {
-	const f_sender = pds$addressIndex.deserialize(input);
-	const f_receiver = pds$addressIndex.deserialize(input);
-	const f_target = pds$Header_body_request_target.deserialize(input, a_f_target);
-	const f_method = pds$varu32.deserialize(input);
-	const f_rid = pds$Header_body_request_rid.deserialize(input, a_f_has_rid);
-	const f_stream_credits = pds$Header_body_request_stream_credits.deserialize(input, a_f_has_credits);
-	const f_track_promise = pds$Header_body_request_track_promise.deserialize(input, a_f_track_promise);
-	const f_body = pds$restBuffer.deserialize(input);
+export function deserialize_bytes(input: Input, a_f_target: pds$HeaderFlags_Value_request_target.Ty, a_f_has_rid: pds$HeaderFlags_Value_request_has_rid.Ty, a_f_has_credits: pds$HeaderFlags_Value_request_has_credits.Ty, a_f_track_promise: pds$HeaderFlags_Value_request_track_promise.Ty): Ty {
+	const f_sender = pds$addressIndex.deserialize_bytes(input);
+	const f_receiver = pds$addressIndex.deserialize_bytes(input);
+	const f_target = pds$Header_body_request_target.deserialize_bytes(input, a_f_target);
+	const f_method = pds$varu32.deserialize_bytes(input);
+	const f_rid = pds$Header_body_request_rid.deserialize_bytes(input, a_f_has_rid);
+	const f_stream_credits = pds$Header_body_request_stream_credits.deserialize_bytes(
+		input,
+		a_f_has_credits,
+	);
+	const f_track_promise = pds$TrackPromise.deserialize_bytes(input, a_f_track_promise);
+	const f_body = pds$restBuffer.deserialize_bytes(input);
 	return {
 		sender: f_sender,
 		receiver: f_receiver,
@@ -57,13 +63,19 @@ export function deserialize(input: Input, a_f_target: pds$HeaderFlags_Value_requ
 	};
 }
 
-export function size_of(_0: Ty): number {
-	return pds$addressIndex.size_of(_0.sender) +
-		pds$addressIndex.size_of(_0.receiver) +
-		pds$Header_body_request_target.size_of(_0.target) +
-		pds$varu32.size_of(_0.method) +
-		pds$Header_body_request_rid.size_of(_0.rid) +
-		pds$Header_body_request_stream_credits.size_of(_0.stream_credits) +
-		pds$Header_body_request_track_promise.size_of(_0.track_promise) +
-		pds$restBuffer.size_of(_0.body);
+export function size_of_bytes(_0: Ty): number {
+	return pds$addressIndex.size_of_bytes(_0.sender) +
+		pds$addressIndex.size_of_bytes(_0.receiver) +
+		pds$Header_body_request_target.size_of_bytes(_0.target) +
+		pds$varu32.size_of_bytes(_0.method) +
+		pds$Header_body_request_rid.size_of_bytes(_0.rid) +
+		pds$Header_body_request_stream_credits.size_of_bytes(_0.stream_credits) +
+		pds$TrackPromise.size_of_bytes(_0.track_promise) +
+		pds$restBuffer.size_of_bytes(_0.body);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

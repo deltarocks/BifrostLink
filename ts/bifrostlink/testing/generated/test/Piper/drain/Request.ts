@@ -2,21 +2,27 @@
 // deno-fmt-ignore-file
 // deno-lint-ignore-file
 import * as pds$pipe from "../../../pipe.ts";
-import type { Input, Output, Pipe } from "../../../../pds.ts";
+import type { DecodeInput, EncodeOutput, Input, Output, Pipe } from "../../../../pds.ts";
 
 export type Ty = {
 	io: Pipe;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$pipe.serialize(_0.io, output);
+export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
+	pds$pipe.serialize_bytes(_0.io, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_io = pds$pipe.deserialize(input);
+export function deserialize_bytes(input: Input & DecodeInput): Ty {
+	const f_io = pds$pipe.deserialize_bytes(input);
 	return { io: f_io };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$pipe.size_of(_0.io);
+export function size_of_bytes(_0: Ty): number {
+	return pds$pipe.size_of_bytes(_0.io);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

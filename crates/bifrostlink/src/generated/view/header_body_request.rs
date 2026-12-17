@@ -13,56 +13,56 @@ pub struct Args<'a> {
 pub struct HeaderBodyRequest<'i> {
 	pub sender: super::AddressIndex<'i>,
 	pub receiver: super::AddressIndex<'i>,
-	pub target: super::super::HeaderBodyRequestTarget,
+	pub target: super::HeaderBodyRequestTarget,
 	pub method: super::super::Varu32,
-	pub rid: super::super::HeaderBodyRequestRid,
-	pub stream_credits: super::super::HeaderBodyRequestStreamCredits,
-	pub track_promise: super::super::HeaderBodyRequestTrackPromise,
+	pub rid: super::HeaderBodyRequestRid,
+	pub stream_credits: super::HeaderBodyRequestStreamCredits,
+	pub track_promise: super::TrackPromise,
 	pub body: super::RestBuffer<'i>,
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::address_index::serialize(&_0.sender, output)?;
-	super::address_index::serialize(&_0.receiver, output)?;
-	super::super::header_body_request_target::serialize(&_0.target, output)?;
-	super::super::varu32::serialize(&_0.method, output)?;
-	super::super::header_body_request_rid::serialize(&_0.rid, output)?;
-	super::super::header_body_request_stream_credits::serialize(&_0.stream_credits, output)?;
-	super::super::header_body_request_track_promise::serialize(&_0.track_promise, output)?;
-	super::rest_buffer::serialize(&_0.body, output)?;
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::address_index::serialize_bytes(&_0.sender, output)?;
+	super::address_index::serialize_bytes(&_0.receiver, output)?;
+	super::header_body_request_target::serialize_bytes(&_0.target, output)?;
+	super::super::varu32::serialize_bytes(&_0.method, output)?;
+	super::header_body_request_rid::serialize_bytes(&_0.rid, output)?;
+	super::header_body_request_stream_credits::serialize_bytes(&_0.stream_credits, output)?;
+	super::track_promise::serialize_bytes(&_0.track_promise, output)?;
+	super::rest_buffer::serialize_bytes(&_0.body, output)?;
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>, args: Args<'_>) -> Result<Ty<'i>> {
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>, args: Args<'_>) -> Result<Ty<'i>> {
 	input.expect(2)?;
-	let f_sender = super::address_index::deserialize(input)?;
-	let f_receiver = super::address_index::deserialize(input)?;
-	let f_target = super::super::header_body_request_target::deserialize(
+	let f_sender = super::address_index::deserialize_bytes(input)?;
+	let f_receiver = super::address_index::deserialize_bytes(input)?;
+	let f_target = super::header_body_request_target::deserialize_bytes(
 		input,
-		super::super::header_body_request_target::Args {
+		super::header_body_request_target::Args {
 			f_target: args.f_target,
 		},
 	)?;
-	let f_method = super::super::varu32::deserialize(input)?;
-	let f_rid = super::super::header_body_request_rid::deserialize(
+	let f_method = super::super::varu32::deserialize_bytes(input)?;
+	let f_rid = super::header_body_request_rid::deserialize_bytes(
 		input,
-		super::super::header_body_request_rid::Args {
+		super::header_body_request_rid::Args {
 			f_has_rid: args.f_has_rid,
 		},
 	)?;
-	let f_stream_credits = super::super::header_body_request_stream_credits::deserialize(
+	let f_stream_credits = super::header_body_request_stream_credits::deserialize_bytes(
 		input,
-		super::super::header_body_request_stream_credits::Args {
+		super::header_body_request_stream_credits::Args {
 			f_has_credits: args.f_has_credits,
 		},
 	)?;
-	let f_track_promise = super::super::header_body_request_track_promise::deserialize(
+	let f_track_promise = super::track_promise::deserialize_bytes(
 		input,
-		super::super::header_body_request_track_promise::Args {
-			f_track_promise: args.f_track_promise,
+		super::track_promise::Args {
+			tag: args.f_track_promise,
 		},
 	)?;
-	let f_body = super::rest_buffer::deserialize(input)?;
+	let f_body = super::rest_buffer::deserialize_bytes(input)?;
 	Ok(Ty {
 		sender: f_sender,
 		receiver: f_receiver,
@@ -75,41 +75,20 @@ pub fn deserialize<'i>(input: &mut Input<'i>, args: Args<'_>) -> Result<Ty<'i>> 
 	})
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::address_index::size_of(&_0.sender)
-		+ super::address_index::size_of(&_0.receiver)
-		+ super::super::header_body_request_target::size_of(&_0.target)
-		+ super::super::varu32::size_of(&_0.method)
-		+ super::super::header_body_request_rid::size_of(&_0.rid)
-		+ super::super::header_body_request_stream_credits::size_of(&_0.stream_credits)
-		+ super::super::header_body_request_track_promise::size_of(&_0.track_promise)
-		+ super::rest_buffer::size_of(&_0.body)
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::address_index::size_of_bytes(&_0.sender)
+		+ super::address_index::size_of_bytes(&_0.receiver)
+		+ super::header_body_request_target::size_of_bytes(&_0.target)
+		+ super::super::varu32::size_of_bytes(&_0.method)
+		+ super::header_body_request_rid::size_of_bytes(&_0.rid)
+		+ super::header_body_request_stream_credits::size_of_bytes(&_0.stream_credits)
+		+ super::track_promise::size_of_bytes(&_0.track_promise)
+		+ super::rest_buffer::size_of_bytes(&_0.body)
 }
 
-pub fn view<'i>(_0: &'i super::super::HeaderBodyRequest) -> Ty<'i> {
-	Ty {
-		sender: super::address_index::view(&_0.sender),
-		receiver: super::address_index::view(&_0.receiver),
-		target: ::core::clone::Clone::clone(&_0.target),
-		method: ::core::clone::Clone::clone(&_0.method),
-		rid: ::core::clone::Clone::clone(&_0.rid),
-		stream_credits: ::core::clone::Clone::clone(&_0.stream_credits),
-		track_promise: ::core::clone::Clone::clone(&_0.track_promise),
-		body: super::rest_buffer::view(&_0.body),
-	}
-}
-
-pub fn into_view<'i>(_0: &'i mut super::super::HeaderBodyRequest) -> Ty<'i> {
-	Ty {
-		sender: super::address_index::view(&mut _0.sender),
-		receiver: super::address_index::view(&mut _0.receiver),
-		target: super::header_body_request_target::into_view(&mut _0.target),
-		method: ::core::clone::Clone::clone(&mut _0.method),
-		rid: ::core::clone::Clone::clone(&mut _0.rid),
-		stream_credits: ::core::clone::Clone::clone(&mut _0.stream_credits),
-		track_promise: ::core::clone::Clone::clone(&mut _0.track_promise),
-		body: super::rest_buffer::view(&mut _0.body),
-	}
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = HeaderBodyRequest<'i>;

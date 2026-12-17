@@ -5,31 +5,7 @@ use bytes::{Buf, Bytes, BytesMut};
 
 pub(crate) type CarrierId = u32;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Frame {
-	Data {
-		offset: u64,
-		fin: bool,
-		data: Bytes,
-	},
-	Probe {
-		offset: u64,
-	},
-	Ack {
-		offset: u64,
-		limit: u64,
-		fin: bool,
-		probe: Option<u64>,
-		delay: u32,
-	},
-	Stop,
-	Reset {
-		error: String,
-	},
-	Blocked {
-		limit: u64,
-	},
-}
+use crate::generated::{PipeAck, PipeData, PipeFrame};
 
 #[derive(Debug, Clone)]
 pub(crate) struct SessionConfig {
@@ -552,22 +528,22 @@ impl Session {
 		std::mem::take(&mut self.events)
 	}
 
-	pub(crate) fn handle(&mut self, frame: Frame, now: Instant) {
+	pub(crate) fn handle(&mut self, frame: PipeFrame, now: Instant) {
 		if self.failed.is_some() {
 			return;
 		}
 		match frame {
-			Frame::Data { offset, fin, data } => self.on_data(offset, fin, data, now),
-			Frame::Probe { offset } => {
+			PipeFrame::Data(PipeData { offset, fin, data }) => self.on_data(offset, fin, data, now),
+			PipeFrame::Probe(offset) => {
 				self.probe_answer = Some(offset);
 			}
-			Frame::Ack {
+			PipeFrame::Ack(PipeAck {
 				offset,
 				limit,
 				fin,
 				probe,
 				delay,
-			} => self.on_ack(
+			}) => self.on_ack(
 				offset,
 				limit,
 				fin,
@@ -575,9 +551,9 @@ impl Session {
 				Duration::from_micros(u64::from(delay)),
 				now,
 			),
-			Frame::Stop => self.on_stop(),
-			Frame::Blocked { limit } => self.on_blocked(limit, now),
-			Frame::Reset { error } => {
+			PipeFrame::Stop => self.on_stop(),
+			PipeFrame::Blocked(limit) => self.on_blocked(limit, now),
+			PipeFrame::Reset(error) => {
 				self.fail(error);
 				return;
 			}
@@ -736,10 +712,10 @@ impl Session {
 		self.events.writable = true;
 	}
 
-	fn make_ack(&mut self, now: Instant) -> Frame {
+	fn make_ack(&mut self, now: Instant) -> PipeFrame {
 		let limit = self.consumed + self.recv_window;
 		let fin = self.peer_fin == Some(self.recv_next);
-		let frame = Frame::Ack {
+		let frame = PipeFrame::Ack(PipeAck {
 			offset: self.recv_next,
 			limit,
 			fin,
@@ -747,7 +723,7 @@ impl Session {
 			delay: self.last_arrival.map_or(0, |arrival| {
 				(now - arrival).as_micros().min(u128::from(u32::MAX)) as u32
 			}),
-		};
+		});
 		self.ack_needed = false;
 		self.ack_deadline = None;
 		self.acked_offset = self.recv_next;
@@ -784,11 +760,11 @@ impl Session {
 		&mut self,
 		now: Instant,
 		writable: &dyn Fn(CarrierId) -> bool,
-	) -> Option<(CarrierId, Frame)> {
+	) -> Option<(CarrierId, PipeFrame)> {
 		self.start_waiting(now);
 		let best = self.best(writable)?;
 		if let Some(error) = self.reset_out.take() {
-			return Some((best, Frame::Reset { error }));
+			return Some((best, PipeFrame::Reset(error)));
 		}
 		if self.failed.is_some() {
 			return None;
@@ -797,7 +773,7 @@ impl Session {
 			self.stop_needed = false;
 			self.stop_sent = true;
 			self.check_closed();
-			return Some((best, Frame::Stop));
+			return Some((best, PipeFrame::Stop));
 		}
 		if self.ack_needed
 			|| self.probe_answer.is_some()
@@ -812,7 +788,7 @@ impl Session {
 				.filter(|&c| self.usable(c) && writable(c))
 				.unwrap_or(best);
 			self.probe_pending = Some(self.next);
-			return Some((carrier, Frame::Probe { offset: self.next }));
+			return Some((carrier, PipeFrame::Probe(self.next)));
 		}
 		if self.stopped {
 			return None;
@@ -834,7 +810,7 @@ impl Session {
 			}
 			self.note_sent(best, offset, len as u64, now);
 			self.app_drained = (self.next == written).then_some(now);
-			return Some((best, Frame::Data { offset, fin, data }));
+			return Some((best, PipeFrame::Data(PipeData { offset, fin, data })));
 		}
 		if (self.next < written || self.write_refused)
 			&& self.next >= self.peer_limit
@@ -845,23 +821,18 @@ impl Session {
 				.last_data_carrier
 				.filter(|&c| self.usable(c) && writable(c))
 				.unwrap_or(best);
-			return Some((
-				carrier,
-				Frame::Blocked {
-					limit: self.peer_limit,
-				},
-			));
+			return Some((carrier, PipeFrame::Blocked(self.peer_limit)));
 		}
 		if self.fin_queued && !self.fin_sent && self.next == written {
 			self.fin_sent = true;
 			self.note_sent(best, written, 0, now);
 			return Some((
 				best,
-				Frame::Data {
+				PipeFrame::Data(PipeData {
 					offset: written,
 					fin: true,
 					data: Bytes::new(),
-				},
+				}),
 			));
 		}
 		None

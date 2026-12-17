@@ -6,15 +6,39 @@ import {
 
 export {
 	pds_bool,
-	pds_u16,
-	pds_u32,
+	pds_u16be,
+	pds_u32be,
 	pds_u8,
 	pds_void,
 } from '@deltarocks/pds-bytes-runtime';
+import {
+	readVarint,
+	varintSize,
+	writeVarint,
+} from '@deltarocks/pds-bytes-runtime/protobuf';
 export {
 	pds_bytes as pds_restBuffer,
 	pds_uint64 as pds_varu64,
 } from '@deltarocks/pds-bytes-runtime/protobuf';
+
+export const pds_varu53 = {
+	serialize(value: number, output: Output): void {
+		if (!Number.isSafeInteger(value) || value < 0) {
+			throw new PdsError('TooLargeInteger');
+		}
+		writeVarint(output, BigInt(value));
+	},
+	deserialize(input: Input): number {
+		const value = readVarint(input);
+		if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
+			throw new PdsError('TooLargeInteger');
+		}
+		return Number(value);
+	},
+	size_of(value: number): number {
+		return varintSize(BigInt(value));
+	},
+};
 
 export const pds_varu32 = {
 	serialize(value: number, output: Output): void {

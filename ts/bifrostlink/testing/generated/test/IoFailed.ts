@@ -9,18 +9,24 @@ export type Ty = {
 	message: string;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$pstring_varu32.serialize(_0.message, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$pstring_varu32.serialize_bytes(_0.message, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_message = pds$pstring_varu32.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_message = pds$pstring_varu32.deserialize_bytes(input);
 	return { message: f_message };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$pstring_varu32.size_of(_0.message);
+export function size_of_bytes(_0: Ty): number {
+	return pds$pstring_varu32.size_of_bytes(_0.message);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 export const ERROR_ID = 0x06ea0f94;
 export const ERROR_NAME = "test::IoFailed";

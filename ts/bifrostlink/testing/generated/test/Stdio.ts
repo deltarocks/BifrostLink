@@ -3,42 +3,11 @@
 // deno-lint-ignore-file
 import * as pds$pipe from "../pipe.ts";
 import * as pds$u8 from "../u8.ts";
-import { type Input, type Output, PdsError, type Pipe } from "../../pds.ts";
+import { type DecodeInput, type EncodeOutput, type Input, type Output, PdsError, type Pipe } from "../../pds.ts";
 
 export type Ty =
 	| { kind: "null" }
 	| { kind: "pipe"; value: Pipe };
-
-export function serialize(_0: Ty, output: Output): void {
-	pds$u8.serialize(virtual_tag(_0), output);
-	switch (_0.kind) {
-		case "null":
-			return;
-		case "pipe":
-			pds$pipe.serialize(_0.value, output);
-			return;
-	}
-}
-
-export function deserialize(input: Input): Ty {
-	const __tag = pds$u8.deserialize(input);
-	if (__tag === 0) {
-		return { kind: "null" };
-	}
-	if (__tag === 1) {
-		return { kind: "pipe", value: pds$pipe.deserialize(input) };
-	}
-	throw new PdsError("InvalidValue", "no union arm matches the tag");
-}
-
-export function size_of(_0: Ty): number {
-	switch (_0.kind) {
-		case "null":
-			return pds$u8.size_of(virtual_tag(_0));
-		case "pipe":
-			return pds$u8.size_of(virtual_tag(_0)) + pds$pipe.size_of(_0.value);
-	}
-}
 
 export function virtual_tag(_0: Ty): pds$u8.Ty {
 	switch (_0.kind) {
@@ -48,3 +17,41 @@ export function virtual_tag(_0: Ty): pds$u8.Ty {
 			return 1;
 	}
 }
+
+export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
+	pds$u8.serialize_bytes(virtual_tag(_0), output);
+	switch (_0.kind) {
+		case "null":
+			return;
+		case "pipe":
+			pds$pipe.serialize_bytes(_0.value, output);
+			return;
+	}
+}
+
+export function deserialize_bytes(input: Input & DecodeInput): Ty {
+	const __tag = pds$u8.deserialize_bytes(input);
+	if (__tag === 0) {
+		return { kind: "null" };
+	}
+	if (__tag === 1) {
+		return { kind: "pipe", value: pds$pipe.deserialize_bytes(input) };
+	}
+	throw new PdsError("InvalidValue", "no union arm matches the tag");
+}
+
+export function size_of_bytes(_0: Ty): number {
+	switch (_0.kind) {
+		case "null":
+			return pds$u8.size_of_bytes(virtual_tag(_0));
+		case "pipe":
+			return pds$u8.size_of_bytes(virtual_tag(_0)) +
+				pds$pipe.size_of_bytes(_0.value);
+	}
+}
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

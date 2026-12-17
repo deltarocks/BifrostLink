@@ -3,24 +3,30 @@
 // deno-lint-ignore-file
 import * as pds$pipe from "../../../pipe.ts";
 import * as pds$varu64 from "../../../varu64.ts";
-import type { Input, Output, Pipe } from "../../../../pds.ts";
+import type { DecodeInput, EncodeOutput, Input, Output, Pipe } from "../../../../pds.ts";
 
 export type Ty = {
 	io: Pipe;
 	len: pds$varu64.Ty;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$pipe.serialize(_0.io, output);
-	pds$varu64.serialize(_0.len, output);
+export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
+	pds$pipe.serialize_bytes(_0.io, output);
+	pds$varu64.serialize_bytes(_0.len, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_io = pds$pipe.deserialize(input);
-	const f_len = pds$varu64.deserialize(input);
+export function deserialize_bytes(input: Input & DecodeInput): Ty {
+	const f_io = pds$pipe.deserialize_bytes(input);
+	const f_len = pds$varu64.deserialize_bytes(input);
 	return { io: f_io, len: f_len };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$pipe.size_of(_0.io) + pds$varu64.size_of(_0.len);
+export function size_of_bytes(_0: Ty): number {
+	return pds$pipe.size_of_bytes(_0.io) + pds$varu64.size_of_bytes(_0.len);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

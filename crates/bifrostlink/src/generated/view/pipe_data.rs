@@ -2,25 +2,25 @@
 #![cfg_attr(rustfmt, rustfmt::skip)]
 use crate::pds::{Input, Output, Result};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipeData<'i> {
-	pub offset: super::super::Varu64,
+	pub offset: super::super::Varu53,
 	pub fin: super::super::Bool,
 	pub data: super::RestBuffer<'i>,
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::varu64::serialize(&_0.offset, output)?;
-	super::super::bool::serialize(&_0.fin, output)?;
-	super::rest_buffer::serialize(&_0.data, output)?;
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::super::varu53::serialize_bytes(&_0.offset, output)?;
+	super::super::bool::serialize_bytes(&_0.fin, output)?;
+	super::rest_buffer::serialize_bytes(&_0.data, output)?;
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
-	input.expect(2)?;
-	let f_offset = super::super::varu64::deserialize(input)?;
-	let f_fin = super::super::bool::deserialize(input)?;
-	let f_data = super::rest_buffer::deserialize(input)?;
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+	input.expect(1)?;
+	let f_offset = super::super::varu53::deserialize_bytes(input)?;
+	let f_fin = super::super::bool::deserialize_bytes(input)?;
+	let f_data = super::rest_buffer::deserialize_bytes(input)?;
 	Ok(Ty {
 		offset: f_offset,
 		fin: f_fin,
@@ -28,18 +28,15 @@ pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	})
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::super::varu64::size_of(&_0.offset)
-		+ super::super::bool::size_of(&_0.fin)
-		+ super::rest_buffer::size_of(&_0.data)
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::super::varu53::size_of_bytes(&_0.offset)
+		+ super::super::bool::size_of_bytes(&_0.fin)
+		+ super::rest_buffer::size_of_bytes(&_0.data)
 }
 
-pub fn view<'i>(_0: &'i super::super::PipeData) -> Ty<'i> {
-	Ty {
-		offset: ::core::clone::Clone::clone(&_0.offset),
-		fin: ::core::clone::Clone::clone(&_0.fin),
-		data: super::rest_buffer::view(&_0.data),
-	}
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = PipeData<'i>;

@@ -8,31 +8,30 @@ pub struct PipeCandidate<'i> {
 	pub ticket: super::BufferInlineVaru32<'i>,
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::pstring_varu32::serialize(&_0.provider, output)?;
-	super::buffer_inline_varu32::serialize(&_0.ticket, output)?;
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::pstring_varu32::serialize_bytes(&_0.provider, output)?;
+	super::buffer_inline_varu32::serialize_bytes(&_0.ticket, output)?;
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	input.expect(2)?;
-	let f_provider = super::pstring_varu32::deserialize(input)?;
-	let f_ticket = super::buffer_inline_varu32::deserialize(input)?;
+	let f_provider = super::pstring_varu32::deserialize_bytes(input)?;
+	let f_ticket = super::buffer_inline_varu32::deserialize_bytes(input)?;
 	Ok(Ty {
 		provider: f_provider,
 		ticket: f_ticket,
 	})
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::pstring_varu32::size_of(&_0.provider) + super::buffer_inline_varu32::size_of(&_0.ticket)
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::pstring_varu32::size_of_bytes(&_0.provider)
+		+ super::buffer_inline_varu32::size_of_bytes(&_0.ticket)
 }
 
-pub fn view<'i>(_0: &'i super::super::PipeCandidate) -> Ty<'i> {
-	Ty {
-		provider: super::pstring_varu32::view(&_0.provider),
-		ticket: super::buffer_inline_varu32::view(&_0.ticket),
-	}
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = PipeCandidate<'i>;

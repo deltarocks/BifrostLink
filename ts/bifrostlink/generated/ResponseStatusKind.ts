@@ -12,7 +12,7 @@ export type Ty =
 	| { kind: "stream_thrown" }
 	| { kind: "stream_failed" };
 
-export function serialize(_0: Ty, output: bits.Output): void {
+export function serialize_bits(_0: Ty, output: bits.Output): void {
 	switch (_0.kind) {
 		case "ok":
 			bits.csn1.write_bits(output, 0b1_000);
@@ -38,7 +38,7 @@ export function serialize(_0: Ty, output: bits.Output): void {
 	}
 }
 
-export function deserialize(input: bits.Input): Ty {
+export function deserialize_bits(input: bits.Input): Ty {
 	switch (bits.csn1.choose(
 		input,
 		[0b1_000, 0b1_001, 0b1_010, 0b1_011, 0b1_100, 0b1_101, 0b1_110],
@@ -62,7 +62,7 @@ export function deserialize(input: bits.Input): Ty {
 	}
 }
 
-export function size_of(_0: Ty): number {
+export function size_of_bits(_0: Ty): number {
 	switch (_0.kind) {
 		case "ok":
 			return 3;
@@ -80,3 +80,9 @@ export function size_of(_0: Ty): number {
 			return 3;
 	}
 }
+
+export {
+	deserialize_bits as deserialize,
+	serialize_bits as serialize,
+	size_of_bits as size_of,
+};

@@ -3,7 +3,7 @@
 // deno-lint-ignore-file
 import * as pds$pstring_varu32 from "../pstring_varu32.ts";
 import * as pds$test$Counter from "./Counter.ts";
-import type { Input, Output } from "../../pds.ts";
+import type { DecodeInput, EncodeOutput, Input, Output } from "../../pds.ts";
 
 export type Ty = {
 	label: string;
@@ -11,20 +11,27 @@ export type Ty = {
 	second: pds$test$Counter.Ty;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$pstring_varu32.serialize(_0.label, output);
-	pds$test$Counter.serialize(_0.first, output);
-	pds$test$Counter.serialize(_0.second, output);
+export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
+	pds$pstring_varu32.serialize_bytes(_0.label, output);
+	pds$test$Counter.serialize_bytes(_0.first, output);
+	pds$test$Counter.serialize_bytes(_0.second, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_label = pds$pstring_varu32.deserialize(input);
-	const f_first = pds$test$Counter.deserialize(input);
-	const f_second = pds$test$Counter.deserialize(input);
+export function deserialize_bytes(input: Input & DecodeInput): Ty {
+	const f_label = pds$pstring_varu32.deserialize_bytes(input);
+	const f_first = pds$test$Counter.deserialize_bytes(input);
+	const f_second = pds$test$Counter.deserialize_bytes(input);
 	return { label: f_label, first: f_first, second: f_second };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$pstring_varu32.size_of(_0.label) +
-		pds$test$Counter.size_of(_0.first) + pds$test$Counter.size_of(_0.second);
+export function size_of_bytes(_0: Ty): number {
+	return pds$pstring_varu32.size_of_bytes(_0.label) +
+		pds$test$Counter.size_of_bytes(_0.first) +
+		pds$test$Counter.size_of_bytes(_0.second);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

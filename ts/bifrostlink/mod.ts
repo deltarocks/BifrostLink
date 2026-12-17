@@ -43,7 +43,12 @@ export {
 	type StringPort,
 	webSocket,
 } from './ports.ts';
-export { type Cleanup, Resource } from './resource.ts';
+export {
+	type Cleanup,
+	type DecodeInput,
+	type EncodeOutput,
+	Resource,
+} from './resource.ts';
 export {
 	type AddressCodec,
 	AlreadyConnectedError,

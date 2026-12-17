@@ -2,20 +2,23 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(madsim)]
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use pds_bytes_runtime::protobuf::{read_varint, write_varint};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::io::DuplexStream;
+#[cfg(madsim)]
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
+#[cfg(madsim)]
 use tokio::task::AbortHandle;
 
-use crate::{
-	AddressT, Config, PipeCarrier, PipeOffer, PipeProvider, PipeStream, Port, Rpc, Rtt, Transit,
-	WeakRpc, pds,
-};
+use crate::{AddressT, Config, PipeOffer, PipeProvider, PipeStream, Port, Rpc, Rtt, Transit, pds};
+#[cfg(madsim)]
+use crate::{PipeCarrier, WeakRpc};
 
 #[allow(
 	dead_code,
@@ -27,6 +30,10 @@ use crate::{
 	clippy::all
 )]
 pub mod generated;
+
+pub mod clock;
+#[cfg(madsim)]
+pub mod time;
 
 use generated::test::pinger;
 
@@ -70,17 +77,24 @@ impl Config for TestConfig {
 		*receiver != SEALED
 			|| matches!(transit, Transit::Request { service, .. } if service == crate::INTERNAL_SERVICE_ID)
 	}
+
+	#[cfg(not(madsim))]
+	fn clock() -> Arc<dyn crate::Clock> {
+		clock::manual_clock()
+	}
 }
 
 #[derive(Default)]
 pub struct Pinger {
+	#[cfg(madsim)]
 	pub delay: Option<Duration>,
 	pub seen: Option<UnboundedSender<u64>>,
 }
 impl pinger::Server<TestConfig> for Pinger {
 	async fn ping(&self, _from: u32, value: u64) -> Result<u64, pinger::Error> {
+		#[cfg(madsim)]
 		if let Some(delay) = self.delay {
-			tokio::time::sleep(delay).await;
+			time::sleep(delay).await;
 		}
 		Ok(value + 1)
 	}
@@ -95,6 +109,7 @@ pub fn answering(rpc: &Rpc<TestConfig>) {
 	pinger::Server::register_endpoints(Pinger::default(), rpc);
 }
 
+#[cfg(madsim)]
 pub fn pinger(rpc: &Rpc<TestConfig>, to: u32) -> pinger::Client<TestConfig> {
 	pinger::Client::new(rpc.remote(to))
 }
@@ -103,8 +118,10 @@ pub fn pinger(rpc: &Rpc<TestConfig>, to: u32) -> pinger::Client<TestConfig> {
 pub struct MemProvider {
 	waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<DuplexStream>>>>,
 	next: Arc<AtomicU64>,
+	#[cfg(madsim)]
 	delay: Option<Duration>,
 }
+#[cfg(madsim)]
 impl MemProvider {
 	pub fn delayed(&self, delay: Duration) -> Self {
 		Self {
@@ -152,22 +169,22 @@ impl PipeProvider<TestConfig> for MemProvider {
 				.remove(&key)
 				.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such mem pipe"))?;
 			let (ours, theirs) = tokio::io::duplex(64 * 1024);
-			match self.delay {
-				Some(delay) => {
-					tokio::spawn(async move {
-						tokio::time::sleep(delay).await;
-						let _ = tx.send(theirs);
-					});
-				}
-				None => tx
-					.send(theirs)
-					.map_err(|_| io::Error::other("mem pipe accept gone"))?,
+			#[cfg(madsim)]
+			if let Some(delay) = self.delay {
+				tokio::spawn(async move {
+					time::sleep(delay).await;
+					let _ = tx.send(theirs);
+				});
+				return Ok(PipeStream::new(ours));
 			}
+			tx.send(theirs)
+				.map_err(|_| io::Error::other("mem pipe accept gone"))?;
 			Ok(PipeStream::new(ours))
 		})
 	}
 }
 
+#[cfg(madsim)]
 #[derive(Clone)]
 pub struct MemCarrier {
 	me: u32,
@@ -175,6 +192,7 @@ pub struct MemCarrier {
 	relays: Arc<Mutex<Vec<AbortHandle>>>,
 	bytes: Arc<AtomicU64>,
 }
+#[cfg(madsim)]
 impl MemCarrier {
 	pub fn pair(a: &Rpc<TestConfig>, b: &Rpc<TestConfig>) -> (Self, Self) {
 		let relays = Arc::new(Mutex::new(Vec::new()));
@@ -196,6 +214,7 @@ impl MemCarrier {
 		self.bytes.load(Ordering::Relaxed)
 	}
 }
+#[cfg(madsim)]
 async fn relay(from: DuplexStream, to: DuplexStream, bytes: Arc<AtomicU64>) {
 	let (from_read, from_write) = tokio::io::split(from);
 	let (to_read, to_write) = tokio::io::split(to);
@@ -220,6 +239,7 @@ async fn relay(from: DuplexStream, to: DuplexStream, bytes: Arc<AtomicU64>) {
 		pump(to_read, from_write, bytes)
 	);
 }
+#[cfg(madsim)]
 impl PipeCarrier<TestConfig> for MemCarrier {
 	fn open<'a>(&'a self, peer: &'a u32, _hint: &'a str) -> BoxFuture<'a, io::Result<PipeStream>> {
 		Box::pin(async move {
@@ -239,7 +259,9 @@ impl PipeCarrier<TestConfig> for MemCarrier {
 	}
 }
 
+#[cfg(madsim)]
 pub struct FailingProvider;
+#[cfg(madsim)]
 impl PipeProvider<TestConfig> for FailingProvider {
 	fn connect<'a>(
 		&'a self,
@@ -251,13 +273,14 @@ impl PipeProvider<TestConfig> for FailingProvider {
 	}
 }
 
+#[cfg(madsim)]
 pub fn connect_throttled(per_message: Duration) -> (Port, Port) {
 	let (a_out, mut a_out_rx) = unbounded_channel::<Bytes>();
 	let (b_out, mut b_out_rx) = unbounded_channel::<Bytes>();
 	let port_a = Port::new(move |mut rx, tx| async move {
 		let up = async move {
 			while let Some(m) = rx.recv().await {
-				tokio::time::sleep(per_message).await;
+				time::sleep(per_message).await;
 				let _ = a_out.send(m);
 			}
 		};

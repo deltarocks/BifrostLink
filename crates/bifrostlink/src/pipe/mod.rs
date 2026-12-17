@@ -11,6 +11,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::Config;
+use crate::generated::{PipeCandidate, PipeHandle};
 use crate::peer::DynPeer;
 use crate::resource::ResourceId;
 
@@ -118,29 +119,19 @@ pub(crate) enum Outcome {
 
 pub(crate) type Forget = Arc<dyn Fn() + Send + Sync>;
 
-struct Candidate {
-	provider: String,
-	ticket: Vec<u8>,
-}
-
 enum State {
 	Offered {
-		id: ResourceId,
+		handle: PipeHandle,
 		to: Vec<u8>,
-		hint: String,
-		candidates: Vec<Candidate>,
 		forget: Mutex<Option<Forget>>,
 	},
 	Received {
-		id: ResourceId,
-		hint: String,
-		candidates: Vec<Candidate>,
+		handle: PipeHandle,
 		host: Arc<dyn DynPeer>,
 		armed: bool,
 	},
 	End {
-		hint: String,
-		candidates: Vec<Candidate>,
+		handle: PipeHandle,
 		host: Arc<dyn DynPeer>,
 		armed: AtomicBool,
 	},
@@ -157,41 +148,37 @@ impl Pipe {
 		forget: Forget,
 	) -> Self {
 		Self(State::Offered {
-			id,
+			handle: PipeHandle {
+				id,
+				hint: hint.to_owned(),
+				candidates: candidates
+					.into_iter()
+					.map(|(provider, ticket)| PipeCandidate { provider, ticket })
+					.collect(),
+			},
 			to,
-			hint: hint.to_owned(),
-			candidates: candidates
-				.into_iter()
-				.map(|(provider, ticket)| Candidate { provider, ticket })
-				.collect(),
 			forget: Mutex::new(Some(forget)),
 		})
 	}
 
 	pub(crate) fn end(ticket: Vec<u8>, hint: &str, host: Arc<dyn DynPeer>) -> Self {
 		Self(State::End {
-			hint: hint.to_owned(),
-			candidates: vec![Candidate {
-				provider: rendezvous::RENDEZVOUS.to_owned(),
-				ticket,
-			}],
+			handle: PipeHandle {
+				id: ResourceId(0),
+				hint: hint.to_owned(),
+				candidates: vec![PipeCandidate {
+					provider: rendezvous::RENDEZVOUS.to_owned(),
+					ticket,
+				}],
+			},
 			host,
 			armed: AtomicBool::new(true),
 		})
 	}
 
-	pub(crate) fn received(handle: crate::generated::PipeHandle, host: Arc<dyn DynPeer>) -> Self {
+	pub(crate) fn received(handle: PipeHandle, host: Arc<dyn DynPeer>) -> Self {
 		Self(State::Received {
-			id: ResourceId(handle.id),
-			hint: handle.hint,
-			candidates: handle
-				.candidates
-				.into_iter()
-				.map(|c| Candidate {
-					provider: c.provider,
-					ticket: c.ticket,
-				})
-				.collect(),
+			handle,
 			host,
 			armed: true,
 		})
@@ -199,19 +186,22 @@ impl Pipe {
 
 	pub async fn connect(mut self) -> io::Result<PipeStream> {
 		if let State::End {
-			hint,
-			candidates,
+			handle,
 			host,
 			armed,
 		} = &mut self.0
 		{
 			*armed.get_mut() = false;
-			return host.pipe_join(&candidates[0].ticket, hint).await;
+			return host
+				.pipe_join(&handle.candidates[0].ticket, &handle.hint)
+				.await;
 		}
 		let State::Received {
-			id,
-			hint,
-			candidates,
+			handle: PipeHandle {
+				id,
+				hint,
+				candidates,
+			},
 			host,
 			armed,
 		} = &mut self.0
@@ -222,7 +212,7 @@ impl Pipe {
 			));
 		};
 		let mut errors = Vec::new();
-		for Candidate { provider, ticket } in candidates.iter() {
+		for PipeCandidate { provider, ticket } in candidates.iter() {
 			let Some(connecting) = host.pipe_connect(*id, provider, ticket, hint) else {
 				errors.push(format!("{provider}: not available here"));
 				continue;
@@ -246,61 +236,36 @@ impl Pipe {
 		Err(io::Error::other(error))
 	}
 
-	fn parts(&self) -> (ResourceId, &str, &[Candidate]) {
+	fn handle(&self) -> &PipeHandle {
 		match &self.0 {
-			State::Offered {
-				id,
-				hint,
-				candidates,
-				..
-			}
-			| State::Received {
-				id,
-				hint,
-				candidates,
-				..
-			} => (*id, hint, candidates),
-			State::End {
-				hint, candidates, ..
-			} => (ResourceId(0), hint, candidates),
+			State::Offered { handle, .. }
+			| State::Received { handle, .. }
+			| State::End { handle, .. } => handle,
 		}
 	}
 
-	pub(crate) fn take_offer(&self) -> Option<crate::generated::PipeHandle> {
-		let State::Offered {
-			id,
-			hint,
-			candidates,
-			forget,
-			..
-		} = &self.0
-		else {
+	pub(crate) fn take_offer(&self) -> Option<PipeHandle> {
+		let State::Offered { forget, .. } = &self.0 else {
 			return None;
 		};
 		forget.lock().ok().and_then(|mut f| f.take())?;
-		Some(crate::generated::PipeHandle {
-			id: id.0,
-			hint: hint.clone(),
-			candidates: candidates
-				.iter()
-				.map(|c| crate::generated::PipeCandidate {
-					provider: c.provider.clone(),
-					ticket: c.ticket.clone(),
-				})
-				.collect(),
-		})
+		Some(self.handle().clone())
 	}
 }
 
 impl fmt::Debug for Pipe {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		let (id, hint, candidates) = self.parts();
+		let handle = self.handle();
 		f.debug_struct("Pipe")
-			.field("id", &id.0)
-			.field("hint", &hint)
+			.field("id", &handle.id.0)
+			.field("hint", &handle.hint)
 			.field(
 				"providers",
-				&candidates.iter().map(|c| &c.provider).collect::<Vec<_>>(),
+				&handle
+					.candidates
+					.iter()
+					.map(|c| &c.provider)
+					.collect::<Vec<_>>(),
 			)
 			.finish()
 	}
@@ -315,20 +280,18 @@ impl Drop for Pipe {
 				}
 			}
 			State::Received {
-				id,
+				handle,
 				host,
 				armed: true,
-				..
-			} => host.pipe_report(*id, Err("dropped without connecting")),
+			} => host.pipe_report(handle.id, Err("dropped without connecting")),
 			State::Received { .. } => {}
 			State::End {
-				candidates,
+				handle,
 				host,
 				armed,
-				..
 			} => {
 				if *armed.get_mut() {
-					host.pipe_leave(&candidates[0].ticket)
+					host.pipe_leave(&handle.candidates[0].ticket)
 				}
 			}
 		}
@@ -457,34 +420,19 @@ pub mod wire {
 
 	use super::rendezvous::RENDEZVOUS;
 	use super::{Pipe, State};
-	use crate::generated::{self, view};
-	use crate::pds::{Error, Input, Output, Result};
-	use crate::resource;
+	use crate::context::{DecodeBacking, EncodeSink};
+	use crate::generated;
+	use crate::pds::{Error, Output, Result};
 
-	fn handle(pipe: &Pipe) -> view::PipeHandle<'_> {
-		let (id, hint, candidates) = pipe.parts();
-		view::PipeHandle {
-			id: id.0,
-			hint,
-			candidates: candidates
-				.iter()
-				.map(|c| view::PipeCandidate {
-					provider: &c.provider,
-					ticket: &c.ticket,
-				})
-				.collect(),
-		}
-	}
-
-	pub fn serialize(pipe: &Pipe, output: &mut Output) -> Result<()> {
+	pub fn serialize<S: EncodeSink>(pipe: &Pipe, output: &mut Output<S>) -> Result<()> {
+		let destination = output.sink_mut().encode_context().destination();
 		if let State::End {
-			candidates,
+			handle,
 			host,
 			armed,
-			..
 		} = &pipe.0
 		{
-			let Some(destination) = resource::destination(|dest| dest.map(|d| d.to_vec())) else {
+			let Some(destination) = destination.map(<[u8]>::to_vec) else {
 				warn!("Pipe can only be serialized inside a bifrostlink message");
 				return Err(Error::InvalidValue);
 			};
@@ -492,14 +440,14 @@ pub mod wire {
 				warn!("pipe end already sent or connected");
 				return Err(Error::InvalidValue);
 			}
-			host.pipe_sent(&candidates[0].ticket, &destination);
-			return view::pipe_handle::serialize(&handle(pipe), output);
+			host.pipe_sent(&handle.candidates[0].ticket, &destination);
+			return generated::pipe_handle::serialize(handle, output);
 		}
 		let State::Offered { to, forget, .. } = &pipe.0 else {
 			warn!("a received pipe can't be sent on");
 			return Err(Error::InvalidValue);
 		};
-		match resource::destination(|dest| dest.map(|dest| dest == to.as_slice())) {
+		match destination.map(|dest| dest == to.as_slice()) {
 			None => {
 				warn!("Pipe can only be serialized inside a bifrostlink message");
 				return Err(Error::InvalidValue);
@@ -514,16 +462,18 @@ pub mod wire {
 			warn!("pipe already sent");
 			return Err(Error::InvalidValue);
 		}
-		view::pipe_handle::serialize(&handle(pipe), output)
+		generated::pipe_handle::serialize(pipe.handle(), output)
 	}
 
 	pub fn size_of(pipe: &Pipe) -> usize {
-		view::pipe_handle::size_of(&handle(pipe))
+		generated::pipe_handle::size_of(pipe.handle())
 	}
 
-	pub fn deserialize(input: &mut Input<'_>) -> Result<Pipe> {
+	pub fn deserialize<B: crate::pds::Backing<'static> + DecodeBacking>(
+		input: &mut crate::pds::Input<'static, B>,
+	) -> Result<Pipe> {
 		let handle = generated::pipe_handle::deserialize(input)?;
-		let Some(host) = resource::pipe_host() else {
+		let Some(host) = input.backing().decode_context().decode_peer().cloned() else {
 			warn!("Pipe can only be deserialized inside a bifrostlink message");
 			return Err(Error::InvalidValue);
 		};
@@ -542,13 +492,21 @@ mod tests {
 	use std::time::Duration;
 
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	use tokio::time::{sleep, timeout};
 
 	use super::{Pipe, PipeStream};
+	#[cfg(not(madsim))]
+	use crate::testing::clock::{manual_clock, settle};
 	use crate::testing::generated::test::{IoFailed, Stdio, piper};
-	use crate::testing::{FailingProvider, MemCarrier, MemProvider, TestConfig, link, linked};
+	#[cfg(madsim)]
+	use crate::testing::link;
+	#[cfg(madsim)]
+	use crate::testing::time::{now, sleep, timeout};
+	#[cfg(madsim)]
+	use crate::testing::{FailingProvider, MemCarrier};
+	use crate::testing::{MemProvider, TestConfig, linked};
 	use crate::{Rpc, WeakRpc};
 
+	#[cfg(madsim)]
 	const WAIT: Duration = Duration::from_secs(5);
 
 	#[derive(Default)]
@@ -624,6 +582,7 @@ mod tests {
 		(0..len).map(|i| (i * 131 + i / 7) as u8).collect()
 	}
 
+	#[cfg(madsim)]
 	async fn echo_transfer(
 		a: &Rpc<TestConfig>,
 		to: u32,
@@ -682,6 +641,7 @@ mod tests {
 		(a, b, mem)
 	}
 
+	#[cfg(madsim)]
 	async fn round_trip(stream: &mut PipeStream, payload: &[u8]) -> Vec<u8> {
 		stream.write_all(payload).await.expect("write");
 		stream.shutdown().await.expect("shutdown");
@@ -693,6 +653,7 @@ mod tests {
 		got
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn echo_over_provider() {
 		let (a, b, _mem) = with_mem();
@@ -706,6 +667,7 @@ mod tests {
 		assert_eq!(round_trip(&mut stream, b"hello").await, b"hello");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn dropped_pipe_fails_accept() {
 		let (a, b, _mem) = with_mem();
@@ -719,6 +681,7 @@ mod tests {
 		assert!(e.to_string().contains("dropped without connecting"), "{e}");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn failed_provider_falls_back_to_the_session() {
 		let (a, b) = linked();
@@ -734,6 +697,7 @@ mod tests {
 		assert_eq!(round_trip(&mut stream, b"fallback").await, b"fallback");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn unknown_provider_falls_back_to_the_session() {
 		let (a, b) = linked();
@@ -748,6 +712,7 @@ mod tests {
 		assert_eq!(round_trip(&mut stream, b"skipped").await, b"skipped");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn unsent_pipe_fails_accept() {
 		let (a, _b, _mem) = with_mem();
@@ -763,6 +728,7 @@ mod tests {
 		);
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn unreachable_fails_pending_accept() {
 		let (a, b, _mem) = with_mem();
@@ -778,6 +744,7 @@ mod tests {
 		assert!(e.to_string().contains("unreachable"), "{e}");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn connected_stream_survives_reconnect() {
 		let (a, b, _mem) = with_mem();
@@ -795,6 +762,7 @@ mod tests {
 		assert_eq!(round_trip(&mut stream, b"still here").await, b"still here");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn late_stream_after_connected_report() {
 		let (a, b) = linked();
@@ -815,6 +783,7 @@ mod tests {
 		assert_eq!(round_trip(&mut stream, b"late").await, b"late");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn pipe_in_response() {
 		let (a, b, _mem) = with_mem();
@@ -827,6 +796,7 @@ mod tests {
 		assert_eq!(round_trip(&mut stream, b"back").await, b"back");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn pipe_inside_a_union() {
 		let (a, b, _mem) = with_mem();
@@ -858,6 +828,7 @@ mod tests {
 		client(&a, 2).echo(pipe).await.expect_err("encoding fails");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn session_needs_no_provider() {
 		let (a, b) = linked();
@@ -880,6 +851,7 @@ mod tests {
 		a.add_pipe_provider("mem", 1, MemProvider::default());
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn session_over_two_hops() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -895,6 +867,7 @@ mod tests {
 		assert!(got == pattern(1 << 20));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn large_session_transfer_keeps_rpc_answering() {
 		let (a, b) = linked();
@@ -921,6 +894,7 @@ mod tests {
 		);
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn dropped_accept_resets_the_connector() {
 		let (a, b) = linked();
@@ -938,6 +912,7 @@ mod tests {
 		);
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn one_way_session_cleans_up() {
 		let (a, b) = linked();
@@ -964,6 +939,35 @@ mod tests {
 		}
 	}
 
+	#[cfg(not(madsim))]
+	#[tokio::test]
+	async fn closed_session_lingers_until_the_clock_is_advanced() {
+		let (a, b) = linked();
+		serve(&b);
+		let (pipe, accept) = a.remote(2).pipe("one way").await.expect("offered");
+		assert_eq!(
+			client(&a, 2).send(pipe, 1 << 10).await.expect("send"),
+			1 << 10
+		);
+		let mut stream = accept.accept().await.expect("stream");
+		let mut got = Vec::new();
+		stream.read_to_end(&mut got).await.expect("read");
+		assert!(got == pattern(1 << 10));
+		drop(stream);
+		settle().await;
+		manual_clock().advance(Duration::from_secs(1));
+		settle().await;
+		for rpc in [&a, &b] {
+			assert!(!rpc.inner.read().unwrap().sessions_empty());
+		}
+		manual_clock().advance(Duration::from_secs(1));
+		settle().await;
+		for rpc in [&a, &b] {
+			assert!(rpc.inner.read().unwrap().sessions_empty());
+		}
+	}
+
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn session_moves_between_carriers() {
 		let (a, b) = linked();
@@ -988,6 +992,7 @@ mod tests {
 		assert!(mem_a.bytes() > 0, "the carrier was never used");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn session_survives_a_killed_carrier() {
 		let (a, b) = linked();
@@ -1010,6 +1015,7 @@ mod tests {
 		assert!(killed && mem_a.bytes() > 0);
 	}
 
+	#[cfg(madsim)]
 	fn short_grace(rpc: &Rpc<TestConfig>) {
 		rpc.set_session_config(super::session::SessionConfig {
 			max_frame: 16 << 10,
@@ -1019,6 +1025,7 @@ mod tests {
 		});
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn session_survives_a_short_outage() {
 		let (a, b) = linked();
@@ -1044,6 +1051,7 @@ mod tests {
 		assert!(cut && got == pattern(len));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn session_fails_after_grace() {
 		let (a, b) = linked();
@@ -1064,6 +1072,7 @@ mod tests {
 		assert!(e.to_string().contains("no transport"), "{e}");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn probes_on_a_slow_link_resend_nothing() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -1103,6 +1112,7 @@ mod tests {
 		assert_eq!(resent, 0, "a slow lossless link resent {resent} bytes");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn shell_is_not_stuck_behind_a_bulk_pipe() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -1137,7 +1147,7 @@ mod tests {
 			.expect("stream");
 		let mut byte = [0u8];
 		for _ in 0..3 {
-			let started = std::time::Instant::now();
+			let started = now();
 			shell.write_all(b"x").await.expect("write");
 			timeout(WAIT, shell.read_exact(&mut byte))
 				.await
@@ -1151,6 +1161,7 @@ mod tests {
 		}
 	}
 
+	#[cfg(madsim)]
 	fn isolated() -> (Rpc<TestConfig>, Rpc<TestConfig>, Rpc<TestConfig>) {
 		let hub = Rpc::<TestConfig>::new(1);
 		let a = Rpc::<TestConfig>::new(9101);
@@ -1160,6 +1171,7 @@ mod tests {
 		(hub, a, b)
 	}
 
+	#[cfg(madsim)]
 	async fn settled(rpcs: &[&Rpc<TestConfig>]) {
 		let idle = || {
 			rpcs.iter().all(|rpc| {
@@ -1176,6 +1188,7 @@ mod tests {
 		panic!("rendezvous state left behind");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn brokered_pipe_crosses_a_refusing_hub() {
 		let (hub, a, b) = isolated();
@@ -1211,6 +1224,7 @@ mod tests {
 		settled(&[&hub, &a, &b]).await;
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn brokered_pipe_carries_both_directions() {
 		let (hub, a, b) = isolated();
@@ -1233,6 +1247,7 @@ mod tests {
 		settled(&[&hub, &a, &b]).await;
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn one_end_stays_with_the_creator() {
 		let (a, b) = linked();
@@ -1249,6 +1264,7 @@ mod tests {
 		settled(&[&a, &b]).await;
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn both_ends_connect_locally() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -1262,6 +1278,7 @@ mod tests {
 		settled(&[&a]).await;
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn an_end_can_be_passed_on() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -1285,6 +1302,7 @@ mod tests {
 		settled(&[&a, &b, &c]).await;
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn a_dropped_end_fails_the_other() {
 		let (a, b) = linked();
@@ -1303,6 +1321,7 @@ mod tests {
 		settled(&[&a, &b]).await;
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn an_abandoned_connect_fails_the_other() {
 		let (a, b) = linked();
@@ -1318,6 +1337,7 @@ mod tests {
 		settled(&[&a, &b]).await;
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn an_unreachable_holder_fails_the_other() {
 		let (a, b) = linked();
@@ -1332,6 +1352,7 @@ mod tests {
 		settled(&[&a]).await;
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn an_unreachable_rendezvous_fails_the_join() {
 		let (a, b) = linked();
@@ -1346,6 +1367,7 @@ mod tests {
 		assert!(refused.expect("joined").is_err());
 	}
 
+	#[cfg(madsim)]
 	async fn brokered(
 		hub: &Rpc<TestConfig>,
 		a: &Rpc<TestConfig>,
@@ -1363,6 +1385,7 @@ mod tests {
 		(x.expect("stream"), y.expect("stream"))
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn a_revoked_grant_resets_both_ends() {
 		let (hub, a, b) = isolated();
@@ -1388,6 +1411,7 @@ mod tests {
 		assert!(failed.is_err());
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn a_brokered_stream_survives_reconnect() {
 		let (hub, a, b) = isolated();
@@ -1400,6 +1424,7 @@ mod tests {
 		assert_eq!(round_trip(&mut x, b"still here").await, b"still here");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn an_offerer_that_gives_up_fails_the_connector() {
 		for wait in [0, 1, 2, 5, 20] {
@@ -1424,6 +1449,7 @@ mod tests {
 		}
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn a_holder_of_both_ends_may_abandon_one() {
 		let (a, b) = linked();

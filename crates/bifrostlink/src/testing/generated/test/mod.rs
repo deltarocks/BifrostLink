@@ -116,15 +116,15 @@ impl ::core::convert::From<::bifrostlink::RpcError> for Error {
 
 impl Error {
 	#[doc(hidden)]
-	pub fn __into_wire(self) -> ::bifrostlink::__private::HandlerError {
+	pub fn __into_wire(self) -> ::bifrostlink::pds::HandlerError {
 		match self {
-			Self::Denied(__e) => ::bifrostlink::__private::HandlerError::thrown(
+			Self::Denied(__e) => ::bifrostlink::pds::HandlerError::thrown(
 				self::Denied::ERROR_ID,
 				self::Denied::ERROR_NAME,
 				&__e,
-				|__v, __output| self::denied::serialize(__v, __output),
+				|__v, __output| self::denied::serialize_bytes(__v, __output),
 			),
-			Self::Rpc(__e) => ::bifrostlink::__private::HandlerError::Rpc(__e),
+			Self::Rpc(__e) => ::bifrostlink::pds::HandlerError::Rpc(__e),
 		}
 	}
 
@@ -133,10 +133,10 @@ impl Error {
 		id: u32,
 		name: ::std::string::String,
 		message: ::std::string::String,
-		body: ::bifrostlink::__private::Bytes,
+		body: ::bifrostlink::pds::Bytes,
 	) -> Self {
 		match id {
-			self::Denied::ERROR_ID => match ::bifrostlink::__private::decode_error(body.as_ref(), |__input| self::denied::deserialize(__input)) {
+			self::Denied::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| self::denied::deserialize_bytes(__input)) {
 				::core::result::Result::Ok(__e) => Self::Denied(__e),
 				::core::result::Result::Err(()) => {
 					Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })

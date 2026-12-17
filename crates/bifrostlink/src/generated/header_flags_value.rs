@@ -10,33 +10,38 @@ pub enum HeaderFlagsValue {
 	B(super::HeaderFlagsValueResponse),
 }
 
-pub fn serialize(_0: &Ty, output: &mut Output) -> Result<()> {
+pub fn serialize_bits(_0: &Ty, output: &mut Output) -> Result<()> {
 	match _0 {
 		Ty::A(v) => {
 			write_bits(output, bits!("0"));
-			super::header_flags_value_request::serialize(v, output)?;
+			super::header_flags_value_request::serialize_bits(v, output)?;
 		}
 		Ty::B(v) => {
 			write_bits(output, bits!("1"));
-			super::header_flags_value_response::serialize(v, output)?;
+			super::header_flags_value_response::serialize_bits(v, output)?;
 		}
 	}
 	Ok(())
 }
 
-pub fn deserialize(input: &mut Input) -> Result<Ty> {
+pub fn deserialize_bits(input: &mut Input) -> Result<Ty> {
 	Ok(match choose(input, &[bits!("0"), bits!("1")])? {
-		0 => Ty::A(super::header_flags_value_request::deserialize(input)?),
-		1 => Ty::B(super::header_flags_value_response::deserialize(input)?),
+		0 => Ty::A(super::header_flags_value_request::deserialize_bits(input)?),
+		1 => Ty::B(super::header_flags_value_response::deserialize_bits(input)?),
 		_ => return Err(Error::InvalidValue),
 	})
 }
 
-pub fn size_of(_0: &Ty) -> usize {
+pub fn size_of_bits(_0: &Ty) -> usize {
 	match _0 {
-		Ty::A(v) => 1 + super::header_flags_value_request::size_of(v),
-		Ty::B(v) => 1 + super::header_flags_value_response::size_of(v),
+		Ty::A(v) => 1 + super::header_flags_value_request::size_of_bits(v),
+		Ty::B(v) => 1 + super::header_flags_value_response::size_of_bits(v),
 	}
 }
+
+pub use self::{
+	deserialize_bits as deserialize, serialize_bits as serialize,
+	size_of_bits as size_of,
+};
 
 pub type Ty = HeaderFlagsValue;

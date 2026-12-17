@@ -7,21 +7,29 @@ import type { Input, Output } from "../pds.ts";
 
 export type Ty = pds$PipeHandle.Ty | null;
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$bool.serialize(_0 !== null, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$bool.serialize_bytes(_0 !== null, output);
 	if (_0 !== null) {
-		pds$PipeHandle.serialize(_0, output);
+		pds$PipeHandle.serialize_bytes(_0, output);
 	}
 }
 
-export function deserialize(input: Input): Ty {
-	return pds$bool.deserialize(input) ? pds$PipeHandle.deserialize(input) : null;
+export function deserialize_bytes(input: Input): Ty {
+	return pds$bool.deserialize_bytes(input)
+		? pds$PipeHandle.deserialize_bytes(input)
+		: null;
 }
 
-export function size_of(_0: Ty): number {
-	let n = pds$bool.size_of(_0 !== null);
+export function size_of_bytes(_0: Ty): number {
+	let n = pds$bool.size_of_bytes(_0 !== null);
 	if (_0 !== null) {
-		n += pds$PipeHandle.size_of(_0);
+		n += pds$PipeHandle.size_of_bytes(_0);
 	}
 	return n;
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

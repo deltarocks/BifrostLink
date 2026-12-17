@@ -4,8 +4,8 @@ use crate::pds::{Error, Input, Output, Result};
 
 pub type Ty<'i> = &'i [u8];
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::varu32::serialize(
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::super::varu32::serialize_bytes(
 		&_0.len().try_into().map_err(|_| Error::InvalidValue)?,
 		output,
 	)?;
@@ -13,17 +13,18 @@ pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
-	let count: usize = super::super::varu32::deserialize(input)?
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+	let count: usize = super::super::varu32::deserialize_bytes(input)?
 		.try_into()
 		.map_err(|_| Error::InvalidValue)?;
-	input.bytes(count)
+	input.u8_slice(count)
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::super::varu32::size_of(&_0.len().try_into().unwrap_or_default()) + _0.len()
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::super::varu32::size_of_bytes(&_0.len().try_into().unwrap_or_default()) + _0.len()
 }
 
-pub fn view<'i>(_0: &'i super::super::BufferInlineVaru32) -> Ty<'i> {
-	_0.as_slice()
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

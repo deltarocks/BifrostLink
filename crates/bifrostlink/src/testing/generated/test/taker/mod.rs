@@ -40,15 +40,15 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::TAKE,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let self::take::Request {
 							res: __0,
-						} = __call.decode(self::take::request::deserialize)?;
+						} = __call.decode(self::take::request::deserialize_bytes)?;
 						let __response = __this.take(__from, __0).await.map_err(self::take::Error::__into_wire)?;
 						__call.encode(|__output| {
-							self::take::response::serialize(&__response, __output)
+							self::take::response::serialize_bytes(&__response, __output)
 						})
 					}
 				},
@@ -60,13 +60,13 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::ASK,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
-						let self::ask::Request {} = __call.decode(self::ask::request::deserialize)?;
+						let self::ask::Request {} = __call.decode(self::ask::request::deserialize_bytes)?;
 						let __response = __this.ask(__from).await.map_err(self::ask::Error::__into_wire)?;
 						__call.encode(|__output| {
-							self::ask::response::serialize(&__response, __output)
+							self::ask::response::serialize_bytes(&__response, __output)
 						})
 					}
 				},
@@ -113,8 +113,8 @@ impl<C: ::bifrostlink::Config> Client<C> {
 			.__request(
 				SERVICE_ID,
 				method::TAKE,
-				|__output| self::take::request::serialize(&__request, __output),
-				|__input| self::take::response::deserialize(__input),
+				|__output| self::take::request::serialize_bytes(&__request, __output),
+				|__input| self::take::response::deserialize_bytes(__input),
 				self::take::Error::__from_thrown,
 			)
 			.await
@@ -126,8 +126,8 @@ impl<C: ::bifrostlink::Config> Client<C> {
 			.__request(
 				SERVICE_ID,
 				method::ASK,
-				|__output| self::ask::request::serialize(&__request, __output),
-				|__input| self::ask::response::deserialize(__input),
+				|__output| self::ask::request::serialize_bytes(&__request, __output),
+				|__input| self::ask::response::deserialize_bytes(__input),
 				self::ask::Error::__from_thrown,
 			)
 			.await

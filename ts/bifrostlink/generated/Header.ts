@@ -6,16 +6,16 @@ import * as pds$Header_body from "./Header_body.ts";
 import * as pds$Header_body_request_rid from "./Header_body_request_rid.ts";
 import * as pds$Header_body_request_stream_credits from "./Header_body_request_stream_credits.ts";
 import * as pds$Header_body_request_target from "./Header_body_request_target.ts";
-import * as pds$Header_body_request_track_promise from "./Header_body_request_track_promise.ts";
 import * as pds$ResponseStatus from "./ResponseStatus.ts";
+import * as pds$TrackPromise from "./TrackPromise.ts";
 import { equal, type Input, type Output, PdsError } from "../pds.ts";
 
 export type Ty = {
 	body: pds$Header_body.Ty;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$HeaderFlags.serialize(
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$HeaderFlags.serialize_bytes(
 		(() => {
 			const __m = _0.body;
 			if (__m.kind === "request") {
@@ -26,7 +26,7 @@ export function serialize(_0: Ty, output: Output): void {
 						a: pds$Header_body_request_target.virtual_tag(b_r.target),
 						b: pds$Header_body_request_rid.virtual_tag(b_r.rid),
 						c: pds$Header_body_request_stream_credits.virtual_tag(b_r.stream_credits),
-						d: pds$Header_body_request_track_promise.virtual_tag(b_r.track_promise),
+						d: pds$TrackPromise.virtual_tag(b_r.track_promise),
 						e: null,
 					},
 				};
@@ -42,12 +42,12 @@ export function serialize(_0: Ty, output: Output): void {
 		})(),
 		output,
 	);
-	pds$Header_body.serialize(_0.body, output);
+	pds$Header_body.serialize_bytes(_0.body, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_flags = pds$HeaderFlags.deserialize(input);
-	const f_body = pds$Header_body.deserialize(input, f_flags);
+export function deserialize_bytes(input: Input): Ty {
+	const f_flags = pds$HeaderFlags.deserialize_bytes(input);
+	const f_body = pds$Header_body.deserialize_bytes(input, f_flags);
 	if (!equal(f_flags, (() => {
 		const __m = f_body;
 		if (__m.kind === "request") {
@@ -58,7 +58,7 @@ export function deserialize(input: Input): Ty {
 					a: pds$Header_body_request_target.virtual_tag(b_r.target),
 					b: pds$Header_body_request_rid.virtual_tag(b_r.rid),
 					c: pds$Header_body_request_stream_credits.virtual_tag(b_r.stream_credits),
-					d: pds$Header_body_request_track_promise.virtual_tag(b_r.track_promise),
+					d: pds$TrackPromise.virtual_tag(b_r.track_promise),
 					e: null,
 				},
 			};
@@ -80,8 +80,8 @@ export function deserialize(input: Input): Ty {
 	return { body: f_body };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$HeaderFlags.size_of((() => {
+export function size_of_bytes(_0: Ty): number {
+	return pds$HeaderFlags.size_of_bytes((() => {
 		const __m = _0.body;
 		if (__m.kind === "request") {
 			const b_r = __m.value;
@@ -91,7 +91,7 @@ export function size_of(_0: Ty): number {
 					a: pds$Header_body_request_target.virtual_tag(b_r.target),
 					b: pds$Header_body_request_rid.virtual_tag(b_r.rid),
 					c: pds$Header_body_request_stream_credits.virtual_tag(b_r.stream_credits),
-					d: pds$Header_body_request_track_promise.virtual_tag(b_r.track_promise),
+					d: pds$TrackPromise.virtual_tag(b_r.track_promise),
 					e: null,
 				},
 			};
@@ -105,5 +105,11 @@ export function size_of(_0: Ty): number {
 		}
 		throw new PdsError("InvalidValue", "no match arm matched");
 	})()) +
-		pds$Header_body.size_of(_0.body);
+		pds$Header_body.size_of_bytes(_0.body);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

@@ -3,7 +3,7 @@ import { StreamError } from './error.ts';
 import * as IteratorFrame from './generated/IteratorFrame.ts';
 import { decodeBody } from './internal.ts';
 import * as pipes from './pipe/mod.ts';
-import { encodePipePair, pushPump } from './resource.ts';
+import type { DecodeInput, EncodeOutput } from './resource.ts';
 import { AsyncQueue, ByteReader } from './stream.ts';
 
 const MAX_ITEM_BYTES = 64 * 1024 * 1024;
@@ -132,28 +132,22 @@ async function pumpInputStream<T>(
 
 export function serialize<T>(
 	stream: InputStream<T>,
-	output: Output,
+	output: EncodeOutput,
 	encode: (value: T, output: Output) => void,
 ): void {
-	const pair = encodePipePair(PIPE_HINT);
-	if (pair === null) {
+	if (output.pipePair === null) {
 		throw new PdsError(
 			'InvalidValue',
 			'an InputStream can only be serialized inside a bifrostlink message',
 		);
 	}
-	const [local, remote] = pair;
+	const [local, remote] = output.pipePair(PIPE_HINT);
 	pipes.serialize(remote, output);
-	if (!pushPump((signal) => pumpInputStream(local, stream, encode, signal))) {
-		throw new PdsError(
-			'InvalidValue',
-			'InputStream serialized outside encode context',
-		);
-	}
+	output.pumps.push((signal) => pumpInputStream(local, stream, encode, signal));
 }
 
 export function deserialize<T>(
-	input: Input,
+	input: DecodeInput,
 	decode: (input: Input) => T,
 ): InputStream<T> {
 	const pipe = pipes.deserialize(input);

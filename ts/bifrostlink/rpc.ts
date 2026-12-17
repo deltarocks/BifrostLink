@@ -18,6 +18,7 @@ import {
 	RpcError,
 } from './error.ts';
 import * as Header from './generated/Header.ts';
+import type { Ty as CapId } from './generated/CapId.ts';
 import type * as ResponseStatus from './generated/ResponseStatus.ts';
 import type * as RpcFailure from './generated/RpcFailure.ts';
 import type * as ThrownError from './generated/ThrownError.ts';
@@ -77,13 +78,13 @@ import {
 	type CapDecodeHost,
 	type CapEncodeHost,
 	type Cleanup,
-	nextResourceId,
+	DecodeInput,
+	EncodeOutput,
 	type Parked,
 	type PipePairFn,
 	type Pump,
 	type ResourceId,
-	withDecode,
-	withEncode,
+	ResourceIds,
 } from './resource.ts';
 import { type RouteEvent, RouteSet } from './route.ts';
 import {
@@ -177,7 +178,7 @@ type Endpoint<A> =
 		kind: 'stream';
 		errorEncoders: ReadonlyMap<number, ErrorEncoder>;
 		handler: StreamHandler<A, unknown>;
-		encodeItem: (item: unknown, output: Output) => void;
+		encodeItem: (item: unknown, output: EncodeOutput) => void;
 	}
 	| {
 		kind: 'notification';
@@ -350,21 +351,24 @@ function errorMessage(e: unknown): string {
 
 function encodeWith(
 	destination: Uint8Array,
-	serialize: (output: Output) => void,
-	pipePair: PipePairFn | null = null,
-	capHost: CapEncodeHost | null = null,
+	serialize: (output: EncodeOutput) => void,
+	pipePair: PipePairFn,
+	capHost: CapEncodeHost,
+	resourceIds: ResourceIds,
 ): Encoded {
-	const { result, parked, pumps, afterSend } = withEncode(
+	const output = EncodeOutput.peer(
 		destination,
-		() => {
-			const output = new Output();
-			serialize(output);
-			return output.into_inner();
-		},
 		pipePair,
 		capHost,
+		resourceIds,
 	);
-	return { body: result, parked, pumps, afterSend };
+	const body = output.encode(serialize);
+	return {
+		body,
+		parked: output.parked,
+		pumps: output.pumps,
+		afterSend: output.afterSend,
+	};
 }
 
 function runAfterSend(encoded: Encoded, extra?: () => void): void {
@@ -606,7 +610,7 @@ export class Call<A> implements DynCall {
 		this.#fromBytes = fromBytes;
 	}
 
-	decode<T>(deserialize: (input: Input) => T): T {
+	decode<T>(deserialize: (input: DecodeInput) => T): T {
 		try {
 			return this.#rpc.__decodeFrom(
 				this.#fromKey,
@@ -620,17 +624,18 @@ export class Call<A> implements DynCall {
 		}
 	}
 
-	encode(serialize: (output: Output) => void): Encoded {
+	encode(serialize: (output: EncodeOutput) => void): Encoded {
 		return encodeWith(
 			this.#fromBytes,
 			serialize,
 			(hint) => this.#rpc.pipePair(hint),
 			this.#rpc.__capEncodeHost(this.#fromKey),
+			this.#rpc.__resourceIds,
 		);
 	}
 
 	encodePromise(
-		serialize: (output: Output) => void,
+		serialize: (output: EncodeOutput) => void,
 		collect: (resolve: (path: number[], handle: CapHandle) => void) => void,
 	): Encoded {
 		const promiseCaps: Array<[number[], CapHandle]> = [];
@@ -643,6 +648,7 @@ export class Call<A> implements DynCall {
 				serialize,
 				(hint) => this.#rpc.pipePair(hint),
 				this.#rpc.__capEncodeHost(this.#fromKey),
+				this.#rpc.__resourceIds,
 			);
 			return { ...encoded, promiseCaps };
 		} catch (e) {
@@ -676,8 +682,8 @@ export class Remote<A> {
 	request<T>(
 		service: number,
 		method: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
 		signal?: AbortSignal,
 	): Promise<T> {
@@ -695,8 +701,8 @@ export class Remote<A> {
 	requestPipelined<T>(
 		service: number,
 		method: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
 		extractCaps: (
 			value: T,
@@ -719,8 +725,8 @@ export class Remote<A> {
 	requestStream<T>(
 		service: number,
 		method: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
 		options?: StreamOptions,
 	): OutputStream<T> {
@@ -739,7 +745,7 @@ export class Remote<A> {
 	notify(
 		service: number,
 		method: number,
-		serialize: (output: Output) => void,
+		serialize: (output: EncodeOutput) => void,
 	): void {
 		this.rpc.__notify(this.address, service, method, serialize);
 	}
@@ -769,6 +775,7 @@ export class Rpc<A> {
 	#resources = new Map<ResourceId, { holder: Key; cleanup: Cleanup }>();
 	#exportedCaps = new Map<string, ExportedCap>();
 	#nextCapId = 1;
+	readonly __resourceIds = new ResourceIds();
 	#promises = new Map<string, PromiseSlot>();
 	#parked = new Map<Key, Held[]>();
 	#waiters = new Map<
@@ -1124,13 +1131,13 @@ export class Rpc<A> {
 		method: number,
 		errorEncoders: ReadonlyMap<number, ErrorEncoder>,
 		handler: StreamHandler<A, T>,
-		encodeItem: (item: T, output: Output) => void,
+		encodeItem: (item: T, output: EncodeOutput) => void,
 	): void {
 		this.#registerEndpoint(service, method, {
 			kind: 'stream',
 			errorEncoders,
 			handler: handler as StreamHandler<A, unknown>,
-			encodeItem: encodeItem as (item: unknown, output: Output) => void,
+			encodeItem: encodeItem as (item: unknown, output: EncodeOutput) => void,
 		});
 	}
 
@@ -1327,9 +1334,9 @@ export class Rpc<A> {
 		holder: Key,
 		server: DynCapServer,
 		raw: unknown,
-	): { id: number; rollback: Cleanup } {
+	): { id: CapId; rollback: Cleanup } {
 		while (true) {
-			const id = this.#nextCapId;
+			const id = this.#nextCapId as CapId;
 			this.#nextCapId = (this.#nextCapId + 1) >>> 0;
 			if (this.#nextCapId === 0) {
 				this.#nextCapId = 1;
@@ -1499,14 +1506,14 @@ export class Rpc<A> {
 		fromKey: Key,
 		fromBytes: Uint8Array,
 		body: Uint8Array,
-		deserialize: (input: Input) => T,
+		deserialize: (input: DecodeInput) => T,
 	): T {
-		return withDecode(
+		return new DecodeInput(
+			body,
 			this.#makeDrop(fromKey),
 			this.#pipeHost(fromKey, fromBytes),
-			() => internal.decodeBody(body, deserialize),
 			this.#capDecodeHost(fromKey, fromBytes),
-		);
+		).decode(deserialize);
 	}
 
 	#startPumps(pumps: Pump[], signal: AbortSignal): void {
@@ -1521,8 +1528,8 @@ export class Rpc<A> {
 		to: A,
 		service: number,
 		method: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
 		signal?: AbortSignal,
 	): Promise<T> {
@@ -1544,8 +1551,8 @@ export class Rpc<A> {
 		to: A,
 		service: number,
 		method: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
 		extractCaps: (
 			value: T,
@@ -1573,8 +1580,8 @@ export class Rpc<A> {
 		toBytes: Uint8Array,
 		target: CallTarget,
 		method: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
 		signal?: AbortSignal,
 		afterDeliver?: () => void,
@@ -1594,6 +1601,7 @@ export class Rpc<A> {
 				serialize,
 				(hint) => this.pipePair(hint),
 				this.__capEncodeHost(toKey),
+				this.__resourceIds,
 			);
 		} catch (e) {
 			afterDeliver?.();
@@ -1648,8 +1656,8 @@ export class Rpc<A> {
 		toBytes: Uint8Array,
 		target: CallTarget,
 		method: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
 		extractCaps: (
 			value: T,
@@ -1676,6 +1684,7 @@ export class Rpc<A> {
 				serialize,
 				(hint) => this.pipePair(hint),
 				this.__capEncodeHost(toKey),
+				this.__resourceIds,
 			);
 		} catch (e) {
 			afterDeliver?.();
@@ -1754,8 +1763,8 @@ export class Rpc<A> {
 		to: A,
 		service: number,
 		method: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
 		window = DEFAULT_STREAM_WINDOW,
 		signal?: AbortSignal,
@@ -1780,8 +1789,8 @@ export class Rpc<A> {
 		toBytes: Uint8Array,
 		target: CallTarget,
 		method: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
 		window = DEFAULT_STREAM_WINDOW,
 		signal?: AbortSignal,
@@ -1806,6 +1815,7 @@ export class Rpc<A> {
 				serialize,
 				(hint) => this.pipePair(hint),
 				this.__capEncodeHost(toKey),
+				this.__resourceIds,
 			);
 		} catch (e) {
 			afterDeliver?.();
@@ -1890,7 +1900,7 @@ export class Rpc<A> {
 		to: A,
 		service: number,
 		method: number,
-		serialize: (output: Output) => void,
+		serialize: (output: EncodeOutput) => void,
 	): void {
 		const toBytes = this.#encodeAddress(to);
 		const toKey = keyOf(toBytes);
@@ -1908,7 +1918,7 @@ export class Rpc<A> {
 		toBytes: Uint8Array,
 		target: CallTarget,
 		method: number,
-		serialize: (output: Output) => void,
+		serialize: (output: EncodeOutput) => void,
 		afterDeliver?: () => void,
 	): void {
 		if (this.#closed) {
@@ -1922,6 +1932,7 @@ export class Rpc<A> {
 				serialize,
 				(hint) => this.pipePair(hint),
 				this.__capEncodeHost(toKey),
+				this.__resourceIds,
 			);
 		} catch (e) {
 			afterDeliver?.();
@@ -2129,7 +2140,7 @@ export class Rpc<A> {
 				log.warn(`pipe provider ${name} could not offer a pipe`, to, e);
 			}
 		}
-		const id = nextResourceId();
+		const id = this.__resourceIds.next();
 		const outcome = new AsyncQueue<Outcome>();
 		let acceptSession!: (stream: PipeStream) => void;
 		let abandonSession!: (e: Error) => void;
@@ -2960,7 +2971,7 @@ export class Rpc<A> {
 			source,
 			internal.pipeFrame(id, !fromOfferer, {
 				kind: 'reset',
-				error: 'no such pipe',
+				value: 'no such pipe',
 			}),
 		);
 	}
@@ -3020,7 +3031,7 @@ export class Rpc<A> {
 				return;
 			}
 			case 'finish_promise': {
-				const key = `${source}:${Number(incoming.rid)}`;
+				const key = `${source}:${incoming.rid}`;
 				const slot = this.#promises.get(key);
 				if (slot !== undefined) {
 					this.#promises.delete(key);
@@ -3159,7 +3170,7 @@ export class Rpc<A> {
 				return;
 			}
 			if (origin === this.#meKey) {
-				const rid = Number(response.rid);
+				const rid = response.rid;
 				if (senderIndex === PEER && this.#acked(connection, rid)) {
 					return;
 				}
@@ -3187,11 +3198,11 @@ export class Rpc<A> {
 			return;
 		}
 		const request = header.body.value;
-		const rid = request.rid.kind === 'some' ? Number(request.rid.value) : null;
+		const rid = request.rid.kind === 'some' ? request.rid.value : null;
 		const streamCredits = request.stream_credits.kind === 'some'
 			? request.stream_credits.value
 			: null;
-		const trackPromise = request.track_promise.kind === 'yes';
+		const trackPromise = request.track_promise;
 		if (!this.#set.mayBeForwarderFor(packetSource, senderKey)) {
 			log.warn('request came through a peer which can not forward it');
 			return;
@@ -3296,7 +3307,7 @@ export class Rpc<A> {
 			);
 		}
 		if (target.kind === 'promise') {
-			const promiseRid = Number(target.value.rid);
+			const promiseRid = target.value.rid;
 			const promisePath = target.value.path;
 			const slot = this.#promises.get(`${senderKey}:${promiseRid}`);
 			if (slot === undefined) {
@@ -3566,7 +3577,7 @@ export class Rpc<A> {
 	): DynCall {
 		return {
 			body,
-			decode: <T>(deserialize: (input: Input) => T): T => {
+			decode: <T>(deserialize: (input: DecodeInput) => T): T => {
 				try {
 					return this.__decodeFrom(senderKey, senderBytes, body, deserialize);
 				} catch (e) {
@@ -3574,16 +3585,17 @@ export class Rpc<A> {
 					throw new BadRequestError(errorMessage(e), e);
 				}
 			},
-			encode: (serialize: (output: Output) => void): Encoded => {
+			encode: (serialize: (output: EncodeOutput) => void): Encoded => {
 				return encodeWith(
 					senderBytes,
 					serialize,
 					(hint) => this.pipePair(hint),
 					this.__capEncodeHost(senderKey),
+					this.__resourceIds,
 				);
 			},
 			encodePromise: (
-				serialize: (output: Output) => void,
+				serialize: (output: EncodeOutput) => void,
 				collect: (resolve: (path: number[], handle: CapHandle) => void) => void,
 			): Encoded => {
 				const promiseCaps: Array<[number[], CapHandle]> = [];
@@ -3596,6 +3608,7 @@ export class Rpc<A> {
 						serialize,
 						(hint) => this.pipePair(hint),
 						this.__capEncodeHost(senderKey),
+						this.__resourceIds,
 					);
 					return { ...encoded, promiseCaps };
 				} catch (e) {
@@ -4257,7 +4270,7 @@ export class Rpc<A> {
 		endpoint: {
 			errorEncoders: ReadonlyMap<number, ErrorEncoder>;
 			handler: StreamHandler<A, unknown>;
-			encodeItem: (item: unknown, output: Output) => void;
+			encodeItem: (item: unknown, output: EncodeOutput) => void;
 		},
 		sender: A,
 		senderKey: Key,

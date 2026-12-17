@@ -4,25 +4,31 @@
 import * as pds$pstring_varu32 from "../pstring_varu32.ts";
 import type * as pds$varu64 from "../varu64.ts";
 import * as pds$varu64_iterator from "../varu64_iterator.ts";
-import type { Input, InputStream, Output } from "../../pds.ts";
+import type { DecodeInput, EncodeOutput, Input, InputStream, Output } from "../../pds.ts";
 
 export type Ty = {
 	label: string;
 	values: InputStream<pds$varu64.Ty>;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$pstring_varu32.serialize(_0.label, output);
-	pds$varu64_iterator.serialize(_0.values, output);
+export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
+	pds$pstring_varu32.serialize_bytes(_0.label, output);
+	pds$varu64_iterator.serialize_bytes(_0.values, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_label = pds$pstring_varu32.deserialize(input);
-	const f_values = pds$varu64_iterator.deserialize(input);
+export function deserialize_bytes(input: Input & DecodeInput): Ty {
+	const f_label = pds$pstring_varu32.deserialize_bytes(input);
+	const f_values = pds$varu64_iterator.deserialize_bytes(input);
 	return { label: f_label, values: f_values };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$pstring_varu32.size_of(_0.label) +
-		pds$varu64_iterator.size_of(_0.values);
+export function size_of_bytes(_0: Ty): number {
+	return pds$pstring_varu32.size_of_bytes(_0.label) +
+		pds$varu64_iterator.size_of_bytes(_0.values);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

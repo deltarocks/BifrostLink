@@ -10,18 +10,24 @@ export type Ty = {
 	b: pds$HeaderFlags_Value_response_reserved.Ty;
 };
 
-export function serialize(_0: Ty, output: bits.Output): void {
-	pds$ResponseStatusKind.serialize(_0.a, output);
-	pds$HeaderFlags_Value_response_reserved.serialize(_0.b, output);
+export function serialize_bits(_0: Ty, output: bits.Output): void {
+	pds$ResponseStatusKind.serialize_bits(_0.a, output);
+	pds$HeaderFlags_Value_response_reserved.serialize_bits(_0.b, output);
 }
 
-export function deserialize(input: bits.Input): Ty {
-	const f_status = pds$ResponseStatusKind.deserialize(input);
-	const f_reserved = pds$HeaderFlags_Value_response_reserved.deserialize(input);
+export function deserialize_bits(input: bits.Input): Ty {
+	const f_status = pds$ResponseStatusKind.deserialize_bits(input);
+	const f_reserved = pds$HeaderFlags_Value_response_reserved.deserialize_bits(input);
 	return { a: f_status, b: f_reserved };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$ResponseStatusKind.size_of(_0.a) +
-		pds$HeaderFlags_Value_response_reserved.size_of(_0.b);
+export function size_of_bits(_0: Ty): number {
+	return pds$ResponseStatusKind.size_of_bits(_0.a) +
+		pds$HeaderFlags_Value_response_reserved.size_of_bits(_0.b);
 }
+
+export {
+	deserialize_bits as deserialize,
+	serialize_bits as serialize,
+	size_of_bits as size_of,
+};

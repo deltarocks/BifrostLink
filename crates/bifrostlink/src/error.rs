@@ -5,7 +5,7 @@ use std::io;
 use bytes::Bytes;
 use thiserror::Error;
 
-use crate::{decode_body, pds};
+use crate::pds;
 
 /// Transport, protocol, or codec error returned by BifrostLink RPC calls.
 #[derive(Debug, Error)]
@@ -143,7 +143,7 @@ impl From<RpcError> for HandlerError {
 #[doc(hidden)]
 pub fn decode_error<T>(
 	body: &[u8],
-	decode: impl FnOnce(&mut pds::Input<'_>) -> pds::Result<T>,
+	decode: impl FnOnce(&mut pds::BytesInput) -> pds::Result<T>,
 ) -> Result<T, ()> {
-	decode_body(body, decode).map_err(|_| ())
+	crate::decode_shared(&bytes::Bytes::copy_from_slice(body), decode).map_err(|_| ())
 }

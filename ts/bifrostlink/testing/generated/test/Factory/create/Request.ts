@@ -10,17 +10,23 @@ export type Ty = {
 	fail: pds$bool.Ty;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$varu64.serialize(_0.initial, output);
-	pds$bool.serialize(_0.fail, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$varu64.serialize_bytes(_0.initial, output);
+	pds$bool.serialize_bytes(_0.fail, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_initial = pds$varu64.deserialize(input);
-	const f_fail = pds$bool.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_initial = pds$varu64.deserialize_bytes(input);
+	const f_fail = pds$bool.deserialize_bytes(input);
 	return { initial: f_initial, fail: f_fail };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$varu64.size_of(_0.initial) + pds$bool.size_of(_0.fail);
+export function size_of_bytes(_0: Ty): number {
+	return pds$varu64.size_of_bytes(_0.initial) + pds$bool.size_of_bytes(_0.fail);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

@@ -6,14 +6,20 @@ import type { Input, Output } from "../pds.ts";
 
 export type Ty = Uint8Array;
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$buffer_inline_varu32.serialize(_0, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$buffer_inline_varu32.serialize_bytes(_0, output);
 }
 
-export function deserialize(input: Input): Ty {
-	return pds$buffer_inline_varu32.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	return pds$buffer_inline_varu32.deserialize_bytes(input);
 }
 
-export function size_of(_0: Ty): number {
-	return pds$buffer_inline_varu32.size_of(_0);
+export function size_of_bytes(_0: Ty): number {
+	return pds$buffer_inline_varu32.size_of_bytes(_0);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

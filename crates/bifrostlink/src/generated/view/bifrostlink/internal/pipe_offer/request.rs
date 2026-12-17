@@ -8,32 +8,30 @@ pub struct Request<'i> {
 	pub handle: super::super::super::super::PipeHandle<'i>,
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::super::super::buffer_inline_varu32::serialize(&_0.token, output)?;
-	super::super::super::super::pipe_handle::serialize(&_0.handle, output)?;
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::super::super::super::buffer_inline_varu32::serialize_bytes(&_0.token, output)?;
+	super::super::super::super::pipe_handle::serialize_bytes(&_0.handle, output)?;
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	input.expect(4)?;
-	let f_token = super::super::super::super::buffer_inline_varu32::deserialize(input)?;
-	let f_handle = super::super::super::super::pipe_handle::deserialize(input)?;
+	let f_token = super::super::super::super::buffer_inline_varu32::deserialize_bytes(input)?;
+	let f_handle = super::super::super::super::pipe_handle::deserialize_bytes(input)?;
 	Ok(Ty {
 		token: f_token,
 		handle: f_handle,
 	})
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::super::super::super::buffer_inline_varu32::size_of(&_0.token)
-		+ super::super::super::super::pipe_handle::size_of(&_0.handle)
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::super::super::super::buffer_inline_varu32::size_of_bytes(&_0.token)
+		+ super::super::super::super::pipe_handle::size_of_bytes(&_0.handle)
 }
 
-pub fn view<'i>(_0: &'i super::super::super::super::super::bifrostlink::internal::pipe_offer::Request) -> Ty<'i> {
-	Ty {
-		token: super::super::super::super::buffer_inline_varu32::view(&_0.token),
-		handle: super::super::super::super::pipe_handle::view(&_0.handle),
-	}
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = Request<'i>;

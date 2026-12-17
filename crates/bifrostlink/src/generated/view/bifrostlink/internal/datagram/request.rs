@@ -8,32 +8,30 @@ pub struct Request<'i> {
 	pub payload: super::super::super::super::RestBuffer<'i>,
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::super::super::super::varu64::serialize(&_0.channel, output)?;
-	super::super::super::super::rest_buffer::serialize(&_0.payload, output)?;
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::super::super::super::super::varu64::serialize_bytes(&_0.channel, output)?;
+	super::super::super::super::rest_buffer::serialize_bytes(&_0.payload, output)?;
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	input.expect(1)?;
-	let f_channel = super::super::super::super::super::varu64::deserialize(input)?;
-	let f_payload = super::super::super::super::rest_buffer::deserialize(input)?;
+	let f_channel = super::super::super::super::super::varu64::deserialize_bytes(input)?;
+	let f_payload = super::super::super::super::rest_buffer::deserialize_bytes(input)?;
 	Ok(Ty {
 		channel: f_channel,
 		payload: f_payload,
 	})
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::super::super::super::super::varu64::size_of(&_0.channel)
-		+ super::super::super::super::rest_buffer::size_of(&_0.payload)
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::super::super::super::super::varu64::size_of_bytes(&_0.channel)
+		+ super::super::super::super::rest_buffer::size_of_bytes(&_0.payload)
 }
 
-pub fn view<'i>(_0: &'i super::super::super::super::super::bifrostlink::internal::datagram::Request) -> Ty<'i> {
-	Ty {
-		channel: ::core::clone::Clone::clone(&_0.channel),
-		payload: super::super::super::super::rest_buffer::view(&_0.payload),
-	}
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = Request<'i>;

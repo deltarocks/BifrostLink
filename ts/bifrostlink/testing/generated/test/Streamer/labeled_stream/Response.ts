@@ -2,18 +2,24 @@
 // deno-fmt-ignore-file
 // deno-lint-ignore-file
 import * as pds$test$LabeledStream from "../../LabeledStream.ts";
-import type { Input, Output } from "../../../../pds.ts";
+import type { DecodeInput, EncodeOutput, Input, Output } from "../../../../pds.ts";
 
 export type Ty = pds$test$LabeledStream.Ty;
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$test$LabeledStream.serialize(_0, output);
+export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
+	pds$test$LabeledStream.serialize_bytes(_0, output);
 }
 
-export function deserialize(input: Input): Ty {
-	return pds$test$LabeledStream.deserialize(input);
+export function deserialize_bytes(input: Input & DecodeInput): Ty {
+	return pds$test$LabeledStream.deserialize_bytes(input);
 }
 
-export function size_of(_0: Ty): number {
-	return pds$test$LabeledStream.size_of(_0);
+export function size_of_bytes(_0: Ty): number {
+	return pds$test$LabeledStream.size_of_bytes(_0);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

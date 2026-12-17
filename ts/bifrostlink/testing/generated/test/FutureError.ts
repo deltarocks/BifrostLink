@@ -9,18 +9,24 @@ export type Ty = {
 	detail: string;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$pstring_varu32.serialize(_0.detail, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$pstring_varu32.serialize_bytes(_0.detail, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_detail = pds$pstring_varu32.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_detail = pds$pstring_varu32.deserialize_bytes(input);
 	return { detail: f_detail };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$pstring_varu32.size_of(_0.detail);
+export function size_of_bytes(_0: Ty): number {
+	return pds$pstring_varu32.size_of_bytes(_0.detail);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 export const ERROR_ID = 0x853e8e40;
 export const ERROR_NAME = "test::FutureError";

@@ -15,70 +15,6 @@ pub enum RpcFailure<'i> {
 	BrokenPromise(super::PstringVaru32<'i>),
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::u8::serialize(&virtual_tag(_0), output)?;
-	match _0 {
-		Ty::UnknownService => Ok(()),
-		Ty::UnknownMethod => Ok(()),
-		Ty::BadRequest(__v) => super::pstring_varu32::serialize(__v, output),
-		Ty::Cancelled => Ok(()),
-		Ty::Internal(__v) => super::pstring_varu32::serialize(__v, output),
-		Ty::NotStreaming => Ok(()),
-		Ty::Protocol(__v) => super::pstring_varu32::serialize(__v, output),
-		Ty::UnknownCapability => Ok(()),
-		Ty::BrokenPromise(__v) => super::pstring_varu32::serialize(__v, output),
-	}
-}
-
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
-	input.expect(1)?;
-	let __tagv = super::super::u8::deserialize(input)?;
-	let __tag = &__tagv;
-	if *__tag == 0_u8 {
-		return Ok(Ty::UnknownService);
-	}
-	if *__tag == 1_u8 {
-		return Ok(Ty::UnknownMethod);
-	}
-	if *__tag == 2_u8 {
-		return Ok(Ty::BadRequest(super::pstring_varu32::deserialize(input)?));
-	}
-	if *__tag == 3_u8 {
-		return Ok(Ty::Cancelled);
-	}
-	if *__tag == 4_u8 {
-		return Ok(Ty::Internal(super::pstring_varu32::deserialize(input)?));
-	}
-	if *__tag == 5_u8 {
-		return Ok(Ty::NotStreaming);
-	}
-	if *__tag == 6_u8 {
-		return Ok(Ty::Protocol(super::pstring_varu32::deserialize(input)?));
-	}
-	if *__tag == 7_u8 {
-		return Ok(Ty::UnknownCapability);
-	}
-	if *__tag == 8_u8 {
-		return Ok(Ty::BrokenPromise(super::pstring_varu32::deserialize(input)?));
-	}
-	Err(Error::InvalidValue)
-}
-
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::super::u8::size_of(&virtual_tag(_0))
-		+ match _0 {
-			Ty::UnknownService => 0,
-			Ty::UnknownMethod => 0,
-			Ty::BadRequest(__v) => super::pstring_varu32::size_of(__v),
-			Ty::Cancelled => 0,
-			Ty::Internal(__v) => super::pstring_varu32::size_of(__v),
-			Ty::NotStreaming => 0,
-			Ty::Protocol(__v) => super::pstring_varu32::size_of(__v),
-			Ty::UnknownCapability => 0,
-			Ty::BrokenPromise(__v) => super::pstring_varu32::size_of(__v),
-		}
-}
-
 pub fn name<'i>(_0: &Ty<'i>) -> &'static str {
 	match _0 {
 		Ty::UnknownService => "unknown_service",
@@ -107,22 +43,73 @@ pub fn virtual_tag<'i>(_0: &Ty<'i>) -> super::super::U8 {
 	}
 }
 
-pub fn view<'i>(_0: &'i super::super::RpcFailure) -> Ty<'i> {
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::super::u8::serialize_bytes(&virtual_tag(_0), output)?;
 	match _0 {
-		super::super::RpcFailure::UnknownService => Ty::UnknownService,
-		super::super::RpcFailure::UnknownMethod => Ty::UnknownMethod,
-		super::super::RpcFailure::BadRequest(__v) => {
-			Ty::BadRequest(super::pstring_varu32::view(__v))
-		}
-		super::super::RpcFailure::Cancelled => Ty::Cancelled,
-		super::super::RpcFailure::Internal(__v) => Ty::Internal(super::pstring_varu32::view(__v)),
-		super::super::RpcFailure::NotStreaming => Ty::NotStreaming,
-		super::super::RpcFailure::Protocol(__v) => Ty::Protocol(super::pstring_varu32::view(__v)),
-		super::super::RpcFailure::UnknownCapability => Ty::UnknownCapability,
-		super::super::RpcFailure::BrokenPromise(__v) => {
-			Ty::BrokenPromise(super::pstring_varu32::view(__v))
-		}
+		Ty::UnknownService => Ok(()),
+		Ty::UnknownMethod => Ok(()),
+		Ty::BadRequest(__v) => super::pstring_varu32::serialize_bytes(__v, output),
+		Ty::Cancelled => Ok(()),
+		Ty::Internal(__v) => super::pstring_varu32::serialize_bytes(__v, output),
+		Ty::NotStreaming => Ok(()),
+		Ty::Protocol(__v) => super::pstring_varu32::serialize_bytes(__v, output),
+		Ty::UnknownCapability => Ok(()),
+		Ty::BrokenPromise(__v) => super::pstring_varu32::serialize_bytes(__v, output),
 	}
 }
+
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+	input.expect(1)?;
+	let __tagv = super::super::u8::deserialize_bytes(input)?;
+	let __tag = &__tagv;
+	if *__tag == 0_u8 {
+		return Ok(Ty::UnknownService);
+	}
+	if *__tag == 1_u8 {
+		return Ok(Ty::UnknownMethod);
+	}
+	if *__tag == 2_u8 {
+		return Ok(Ty::BadRequest(super::pstring_varu32::deserialize_bytes(input)?));
+	}
+	if *__tag == 3_u8 {
+		return Ok(Ty::Cancelled);
+	}
+	if *__tag == 4_u8 {
+		return Ok(Ty::Internal(super::pstring_varu32::deserialize_bytes(input)?));
+	}
+	if *__tag == 5_u8 {
+		return Ok(Ty::NotStreaming);
+	}
+	if *__tag == 6_u8 {
+		return Ok(Ty::Protocol(super::pstring_varu32::deserialize_bytes(input)?));
+	}
+	if *__tag == 7_u8 {
+		return Ok(Ty::UnknownCapability);
+	}
+	if *__tag == 8_u8 {
+		return Ok(Ty::BrokenPromise(super::pstring_varu32::deserialize_bytes(input)?));
+	}
+	Err(Error::InvalidValue)
+}
+
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::super::u8::size_of_bytes(&virtual_tag(_0))
+		+ match _0 {
+			Ty::UnknownService => 0,
+			Ty::UnknownMethod => 0,
+			Ty::BadRequest(__v) => super::pstring_varu32::size_of_bytes(__v),
+			Ty::Cancelled => 0,
+			Ty::Internal(__v) => super::pstring_varu32::size_of_bytes(__v),
+			Ty::NotStreaming => 0,
+			Ty::Protocol(__v) => super::pstring_varu32::size_of_bytes(__v),
+			Ty::UnknownCapability => 0,
+			Ty::BrokenPromise(__v) => super::pstring_varu32::size_of_bytes(__v),
+		}
+}
+
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = RpcFailure<'i>;

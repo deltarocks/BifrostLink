@@ -1,5 +1,6 @@
 import { PdsError } from '@deltarocks/pds-bytes-runtime';
 import type * as PipeHandle from '../generated/PipeHandle.ts';
+import type { Ty as ResourceId } from '../generated/ResourceId.ts';
 import { type Key, keyOf } from '../key.ts';
 
 export const RENDEZVOUS = 'rendezvous';
@@ -54,7 +55,7 @@ export type Message =
 	| { kind: 'join_failed'; token: Uint8Array; offerer: boolean; error: string }
 	| { kind: 'offer'; token: Uint8Array; handle: PipeHandle.Ty }
 	| { kind: 'leave'; token: Uint8Array; offerer: boolean }
-	| { kind: 'release'; id: bigint };
+	| { kind: 'release'; id: ResourceId };
 
 export type Outgoing = Array<[Key, Message]>;
 

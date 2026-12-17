@@ -2,42 +2,12 @@
 // deno-fmt-ignore-file
 // deno-lint-ignore-file
 import type * as pds$HeaderFlags_Value_request_has_rid from "./HeaderFlags_Value_request_has_rid.ts";
-import * as pds$varu64 from "./varu64.ts";
+import * as pds$RequestId from "./RequestId.ts";
 import { type Input, type Output, PdsError } from "../pds.ts";
 
 export type Ty =
 	| { kind: "none" }
-	| { kind: "some"; value: pds$varu64.Ty };
-
-export function serialize(_0: Ty, output: Output): void {
-	switch (_0.kind) {
-		case "none":
-			return;
-		case "some":
-			pds$varu64.serialize(_0.value, output);
-			return;
-	}
-}
-
-export function deserialize(input: Input, a_f_has_rid: pds$HeaderFlags_Value_request_has_rid.Ty): Ty {
-	const __tag = a_f_has_rid;
-	if (__tag === false) {
-		return { kind: "none" };
-	}
-	if (__tag === true) {
-		return { kind: "some", value: pds$varu64.deserialize(input) };
-	}
-	throw new PdsError("InvalidValue", "no union arm matches the tag");
-}
-
-export function size_of(_0: Ty): number {
-	switch (_0.kind) {
-		case "none":
-			return 0;
-		case "some":
-			return pds$varu64.size_of(_0.value);
-	}
-}
+	| { kind: "some"; value: pds$RequestId.Ty };
 
 export function assert_tag(_0: Ty, __tag: pds$HeaderFlags_Value_request_has_rid.Ty): void {
 	let ok = true;
@@ -65,3 +35,39 @@ export function virtual_tag(_0: Ty): pds$HeaderFlags_Value_request_has_rid.Ty {
 			return true;
 	}
 }
+
+export function serialize_bytes(_0: Ty, output: Output): void {
+	switch (_0.kind) {
+		case "none":
+			return;
+		case "some":
+			pds$RequestId.serialize_bytes(_0.value, output);
+			return;
+	}
+}
+
+export function deserialize_bytes(input: Input, a_f_has_rid: pds$HeaderFlags_Value_request_has_rid.Ty): Ty {
+	const __tag = a_f_has_rid;
+	if (__tag === false) {
+		return { kind: "none" };
+	}
+	if (__tag === true) {
+		return { kind: "some", value: pds$RequestId.deserialize_bytes(input) };
+	}
+	throw new PdsError("InvalidValue", "no union arm matches the tag");
+}
+
+export function size_of_bytes(_0: Ty): number {
+	switch (_0.kind) {
+		case "none":
+			return 0;
+		case "some":
+			return pds$RequestId.size_of_bytes(_0.value);
+	}
+}
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

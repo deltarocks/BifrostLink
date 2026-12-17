@@ -4,26 +4,26 @@ use crate::pds::{Input, Output, Result};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThrownError<'i> {
-	pub id: super::super::U32,
+	pub id: super::super::U32be,
 	pub name: super::PstringVaru32<'i>,
 	pub message: super::PstringVaru32<'i>,
 	pub body: super::RestBuffer<'i>,
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::u32::serialize(&_0.id, output)?;
-	super::pstring_varu32::serialize(&_0.name, output)?;
-	super::pstring_varu32::serialize(&_0.message, output)?;
-	super::rest_buffer::serialize(&_0.body, output)?;
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::super::u32be::serialize_bytes(&_0.id, output)?;
+	super::pstring_varu32::serialize_bytes(&_0.name, output)?;
+	super::pstring_varu32::serialize_bytes(&_0.message, output)?;
+	super::rest_buffer::serialize_bytes(&_0.body, output)?;
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	input.expect(6)?;
-	let f_id = super::super::u32::deserialize(input)?;
-	let f_name = super::pstring_varu32::deserialize(input)?;
-	let f_message = super::pstring_varu32::deserialize(input)?;
-	let f_body = super::rest_buffer::deserialize(input)?;
+	let f_id = super::super::u32be::deserialize_bytes(input)?;
+	let f_name = super::pstring_varu32::deserialize_bytes(input)?;
+	let f_message = super::pstring_varu32::deserialize_bytes(input)?;
+	let f_body = super::rest_buffer::deserialize_bytes(input)?;
 	Ok(Ty {
 		id: f_id,
 		name: f_name,
@@ -32,20 +32,16 @@ pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	})
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::super::u32::size_of(&_0.id)
-		+ super::pstring_varu32::size_of(&_0.name)
-		+ super::pstring_varu32::size_of(&_0.message)
-		+ super::rest_buffer::size_of(&_0.body)
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::super::u32be::size_of_bytes(&_0.id)
+		+ super::pstring_varu32::size_of_bytes(&_0.name)
+		+ super::pstring_varu32::size_of_bytes(&_0.message)
+		+ super::rest_buffer::size_of_bytes(&_0.body)
 }
 
-pub fn view<'i>(_0: &'i super::super::ThrownError) -> Ty<'i> {
-	Ty {
-		id: ::core::clone::Clone::clone(&_0.id),
-		name: super::pstring_varu32::view(&_0.name),
-		message: super::pstring_varu32::view(&_0.message),
-		body: super::rest_buffer::view(&_0.body),
-	}
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = ThrownError<'i>;

@@ -8,26 +8,25 @@ pub struct Args<'a> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeaderBodyResponse<'i> {
-	pub rid: super::super::Varu64,
+	pub rid: super::RequestId,
 	pub from: super::AddressIndex<'i>,
 	pub to: super::AddressIndex<'i>,
 	pub status: super::ResponseStatus<'i>,
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::varu64::serialize(&_0.rid, output)?;
-	super::address_index::serialize(&_0.from, output)?;
-	super::address_index::serialize(&_0.to, output)?;
-	super::response_status::serialize(&_0.status, output)?;
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::request_id::serialize_bytes(&_0.rid, output)?;
+	super::address_index::serialize_bytes(&_0.from, output)?;
+	super::address_index::serialize_bytes(&_0.to, output)?;
+	super::response_status::serialize_bytes(&_0.status, output)?;
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>, args: Args<'_>) -> Result<Ty<'i>> {
-	input.expect(1)?;
-	let f_rid = super::super::varu64::deserialize(input)?;
-	let f_from = super::address_index::deserialize(input)?;
-	let f_to = super::address_index::deserialize(input)?;
-	let f_status = super::response_status::deserialize(
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>, args: Args<'_>) -> Result<Ty<'i>> {
+	let f_rid = super::request_id::deserialize_bytes(input)?;
+	let f_from = super::address_index::deserialize_bytes(input)?;
+	let f_to = super::address_index::deserialize_bytes(input)?;
+	let f_status = super::response_status::deserialize_bytes(
 		input,
 		super::response_status::Args { tag: args.f_status },
 	)?;
@@ -39,20 +38,16 @@ pub fn deserialize<'i>(input: &mut Input<'i>, args: Args<'_>) -> Result<Ty<'i>> 
 	})
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::super::varu64::size_of(&_0.rid)
-		+ super::address_index::size_of(&_0.from)
-		+ super::address_index::size_of(&_0.to)
-		+ super::response_status::size_of(&_0.status)
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::request_id::size_of_bytes(&_0.rid)
+		+ super::address_index::size_of_bytes(&_0.from)
+		+ super::address_index::size_of_bytes(&_0.to)
+		+ super::response_status::size_of_bytes(&_0.status)
 }
 
-pub fn view<'i>(_0: &'i super::super::HeaderBodyResponse) -> Ty<'i> {
-	Ty {
-		rid: ::core::clone::Clone::clone(&_0.rid),
-		from: super::address_index::view(&_0.from),
-		to: super::address_index::view(&_0.to),
-		status: super::response_status::view(&_0.status),
-	}
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = HeaderBodyResponse<'i>;

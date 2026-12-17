@@ -63,21 +63,21 @@ impl ::core::convert::From<super::Error> for Error {
 
 impl Error {
 	#[doc(hidden)]
-	pub fn __into_wire(self) -> ::bifrostlink::__private::HandlerError {
+	pub fn __into_wire(self) -> ::bifrostlink::pds::HandlerError {
 		match self {
-			Self::Denied(__e) => ::bifrostlink::__private::HandlerError::thrown(
+			Self::Denied(__e) => ::bifrostlink::pds::HandlerError::thrown(
 				super::Denied::ERROR_ID,
 				super::Denied::ERROR_NAME,
 				&__e,
-				|__v, __output| super::denied::serialize(__v, __output),
+				|__v, __output| super::denied::serialize_bytes(__v, __output),
 			),
-			Self::IoFailed(__e) => ::bifrostlink::__private::HandlerError::thrown(
+			Self::IoFailed(__e) => ::bifrostlink::pds::HandlerError::thrown(
 				super::IoFailed::ERROR_ID,
 				super::IoFailed::ERROR_NAME,
 				&__e,
-				|__v, __output| super::io_failed::serialize(__v, __output),
+				|__v, __output| super::io_failed::serialize_bytes(__v, __output),
 			),
-			Self::Rpc(__e) => ::bifrostlink::__private::HandlerError::Rpc(__e),
+			Self::Rpc(__e) => ::bifrostlink::pds::HandlerError::Rpc(__e),
 		}
 	}
 
@@ -86,16 +86,16 @@ impl Error {
 		id: u32,
 		name: ::std::string::String,
 		message: ::std::string::String,
-		body: ::bifrostlink::__private::Bytes,
+		body: ::bifrostlink::pds::Bytes,
 	) -> Self {
 		match id {
-			super::Denied::ERROR_ID => match ::bifrostlink::__private::decode_error(body.as_ref(), |__input| super::denied::deserialize(__input)) {
+			super::Denied::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| super::denied::deserialize_bytes(__input)) {
 				::core::result::Result::Ok(__e) => Self::Denied(__e),
 				::core::result::Result::Err(()) => {
 					Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })
 				}
 			},
-			super::IoFailed::ERROR_ID => match ::bifrostlink::__private::decode_error(body.as_ref(), |__input| super::io_failed::deserialize(__input)) {
+			super::IoFailed::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| super::io_failed::deserialize_bytes(__input)) {
 				::core::result::Result::Ok(__e) => Self::IoFailed(__e),
 				::core::result::Result::Err(()) => {
 					Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })
@@ -151,15 +151,15 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::OK_OR_SERVICE_ERR,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let self::ok_or_service_err::Request {
 							mode: __0,
-						} = __call.decode(self::ok_or_service_err::request::deserialize)?;
+						} = __call.decode(self::ok_or_service_err::request::deserialize_bytes)?;
 						let __response = __this.ok_or_service_err(__from, __0).await.map_err(self::ok_or_service_err::Error::__into_wire)?;
 						__call.encode(|__output| {
-							self::ok_or_service_err::response::serialize(&__response, __output)
+							self::ok_or_service_err::response::serialize_bytes(&__response, __output)
 						})
 					}
 				},
@@ -171,15 +171,15 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::LOOKUP,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let self::lookup::Request {
 							key: __0,
-						} = __call.decode(self::lookup::request::deserialize)?;
+						} = __call.decode(self::lookup::request::deserialize_bytes)?;
 						let __response = __this.lookup(__from, __0).await.map_err(self::lookup::Error::__into_wire)?;
 						__call.encode(|__output| {
-							self::lookup::response::serialize(&__response, __output)
+							self::lookup::response::serialize_bytes(&__response, __output)
 						})
 					}
 				},
@@ -191,13 +191,13 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::UNKNOWN_ERR,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
-						let self::unknown_err::Request {} = __call.decode(self::unknown_err::request::deserialize)?;
+						let self::unknown_err::Request {} = __call.decode(self::unknown_err::request::deserialize_bytes)?;
 						let __response = __this.unknown_err(__from).await.map_err(self::unknown_err::Error::__into_wire)?;
 						__call.encode(|__output| {
-							self::unknown_err::response::serialize(&__response, __output)
+							self::unknown_err::response::serialize_bytes(&__response, __output)
 						})
 					}
 				},
@@ -244,8 +244,8 @@ impl<C: ::bifrostlink::Config> Client<C> {
 			.__request(
 				SERVICE_ID,
 				method::OK_OR_SERVICE_ERR,
-				|__output| self::ok_or_service_err::request::serialize(&__request, __output),
-				|__input| self::ok_or_service_err::response::deserialize(__input),
+				|__output| self::ok_or_service_err::request::serialize_bytes(&__request, __output),
+				|__input| self::ok_or_service_err::response::deserialize_bytes(__input),
 				self::ok_or_service_err::Error::__from_thrown,
 			)
 			.await
@@ -260,8 +260,8 @@ impl<C: ::bifrostlink::Config> Client<C> {
 			.__request(
 				SERVICE_ID,
 				method::LOOKUP,
-				|__output| self::lookup::request::serialize(&__request, __output),
-				|__input| self::lookup::response::deserialize(__input),
+				|__output| self::lookup::request::serialize_bytes(&__request, __output),
+				|__input| self::lookup::response::deserialize_bytes(__input),
 				self::lookup::Error::__from_thrown,
 			)
 			.await
@@ -275,8 +275,8 @@ impl<C: ::bifrostlink::Config> Client<C> {
 			.__request(
 				SERVICE_ID,
 				method::UNKNOWN_ERR,
-				|__output| self::unknown_err::request::serialize(&__request, __output),
-				|__input| self::unknown_err::response::deserialize(__input),
+				|__output| self::unknown_err::request::serialize_bytes(&__request, __output),
+				|__input| self::unknown_err::response::deserialize_bytes(__input),
 				self::unknown_err::Error::__from_thrown,
 			)
 			.await

@@ -3,30 +3,37 @@
 // deno-lint-ignore-file
 import type * as pds$PipeCandidate from "./PipeCandidate.ts";
 import * as pds$PipeCandidate_array_inline_varu32 from "./PipeCandidate_array_inline_varu32.ts";
+import * as pds$ResourceId from "./ResourceId.ts";
 import * as pds$pstring_varu32 from "./pstring_varu32.ts";
-import * as pds$varu64 from "./varu64.ts";
 import type { Input, Output } from "../pds.ts";
 
 export type Ty = {
-	id: pds$varu64.Ty;
+	id: pds$ResourceId.Ty;
 	hint: string;
 	candidates: Array<pds$PipeCandidate.Ty>;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$varu64.serialize(_0.id, output);
-	pds$pstring_varu32.serialize(_0.hint, output);
-	pds$PipeCandidate_array_inline_varu32.serialize(_0.candidates, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$ResourceId.serialize_bytes(_0.id, output);
+	pds$pstring_varu32.serialize_bytes(_0.hint, output);
+	pds$PipeCandidate_array_inline_varu32.serialize_bytes(_0.candidates, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_id = pds$varu64.deserialize(input);
-	const f_hint = pds$pstring_varu32.deserialize(input);
-	const f_candidates = pds$PipeCandidate_array_inline_varu32.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_id = pds$ResourceId.deserialize_bytes(input);
+	const f_hint = pds$pstring_varu32.deserialize_bytes(input);
+	const f_candidates = pds$PipeCandidate_array_inline_varu32.deserialize_bytes(input);
 	return { id: f_id, hint: f_hint, candidates: f_candidates };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$varu64.size_of(_0.id) + pds$pstring_varu32.size_of(_0.hint) +
-		pds$PipeCandidate_array_inline_varu32.size_of(_0.candidates);
+export function size_of_bytes(_0: Ty): number {
+	return pds$ResourceId.size_of_bytes(_0.id) +
+		pds$pstring_varu32.size_of_bytes(_0.hint) +
+		pds$PipeCandidate_array_inline_varu32.size_of_bytes(_0.candidates);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

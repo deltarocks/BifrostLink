@@ -4,36 +4,34 @@ use crate::pds::{Input, Output, Result};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request<'i> {
-	pub id: super::super::super::super::super::Varu64,
+	pub id: super::super::super::super::ResourceId,
 	pub error: super::super::super::super::PstringVaru32<'i>,
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::super::super::super::varu64::serialize(&_0.id, output)?;
-	super::super::super::super::pstring_varu32::serialize(&_0.error, output)?;
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::super::super::super::resource_id::serialize_bytes(&_0.id, output)?;
+	super::super::super::super::pstring_varu32::serialize_bytes(&_0.error, output)?;
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	input.expect(2)?;
-	let f_id = super::super::super::super::super::varu64::deserialize(input)?;
-	let f_error = super::super::super::super::pstring_varu32::deserialize(input)?;
+	let f_id = super::super::super::super::resource_id::deserialize_bytes(input)?;
+	let f_error = super::super::super::super::pstring_varu32::deserialize_bytes(input)?;
 	Ok(Ty {
 		id: f_id,
 		error: f_error,
 	})
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::super::super::super::super::varu64::size_of(&_0.id)
-		+ super::super::super::super::pstring_varu32::size_of(&_0.error)
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::super::super::super::resource_id::size_of_bytes(&_0.id)
+		+ super::super::super::super::pstring_varu32::size_of_bytes(&_0.error)
 }
 
-pub fn view<'i>(_0: &'i super::super::super::super::super::bifrostlink::internal::pipe_failed::Request) -> Ty<'i> {
-	Ty {
-		id: ::core::clone::Clone::clone(&_0.id),
-		error: super::super::super::super::pstring_varu32::view(&_0.error),
-	}
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = Request<'i>;

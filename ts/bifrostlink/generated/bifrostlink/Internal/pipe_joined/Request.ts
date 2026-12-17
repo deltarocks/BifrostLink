@@ -15,23 +15,29 @@ export type Ty = {
 	handle: pds$PipeHandle.Ty | null;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$buffer_inline_varu32.serialize(_0.token, output);
-	pds$bool.serialize(_0.offerer, output);
-	pds$Address.serialize(_0.peer, output);
-	pds$PipeHandle_option.serialize(_0.handle, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$buffer_inline_varu32.serialize_bytes(_0.token, output);
+	pds$bool.serialize_bytes(_0.offerer, output);
+	pds$Address.serialize_bytes(_0.peer, output);
+	pds$PipeHandle_option.serialize_bytes(_0.handle, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_token = pds$buffer_inline_varu32.deserialize(input);
-	const f_offerer = pds$bool.deserialize(input);
-	const f_peer = pds$Address.deserialize(input);
-	const f_handle = pds$PipeHandle_option.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_token = pds$buffer_inline_varu32.deserialize_bytes(input);
+	const f_offerer = pds$bool.deserialize_bytes(input);
+	const f_peer = pds$Address.deserialize_bytes(input);
+	const f_handle = pds$PipeHandle_option.deserialize_bytes(input);
 	return { token: f_token, offerer: f_offerer, peer: f_peer, handle: f_handle };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$buffer_inline_varu32.size_of(_0.token) +
-		pds$bool.size_of(_0.offerer) + pds$Address.size_of(_0.peer) +
-		pds$PipeHandle_option.size_of(_0.handle);
+export function size_of_bytes(_0: Ty): number {
+	return pds$buffer_inline_varu32.size_of_bytes(_0.token) +
+		pds$bool.size_of_bytes(_0.offerer) + pds$Address.size_of_bytes(_0.peer) +
+		pds$PipeHandle_option.size_of_bytes(_0.handle);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

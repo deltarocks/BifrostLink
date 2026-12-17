@@ -39,15 +39,15 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::PING,
 				true,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let self::ping::Request {
 							value: __0,
-						} = __call.decode(self::ping::request::deserialize)?;
+						} = __call.decode(self::ping::request::deserialize_bytes)?;
 						let __response = __this.ping(__from, __0).await.map_err(self::ping::Error::__into_wire)?;
 						__call.encode(|__output| {
-							self::ping::response::serialize(&__response, __output)
+							self::ping::response::serialize_bytes(&__response, __output)
 						})
 					}
 				},
@@ -59,12 +59,12 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::SEEN,
 				true,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::seen::Request {
 							value: __0,
-						}) = __call.decode(self::seen::request::deserialize)
+						}) = __call.decode(self::seen::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -114,8 +114,8 @@ impl<C: ::bifrostlink::Config> Client<C> {
 			.__request(
 				SERVICE_ID,
 				method::PING,
-				|__output| self::ping::request::serialize(&__request, __output),
-				|__input| self::ping::response::deserialize(__input),
+				|__output| self::ping::request::serialize_bytes(&__request, __output),
+				|__input| self::ping::response::deserialize_bytes(__input),
 				self::ping::Error::__from_thrown,
 			)
 			.await
@@ -128,7 +128,7 @@ impl<C: ::bifrostlink::Config> Client<C> {
 		let __request = self::seen::Request { value };
 		self.remote
 			.__notify(SERVICE_ID, method::SEEN, |__output| {
-				self::seen::request::serialize(&__request, __output)
+				self::seen::request::serialize_bytes(&__request, __output)
 			})
 	}
 }

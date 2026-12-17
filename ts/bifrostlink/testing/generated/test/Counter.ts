@@ -14,7 +14,7 @@ import * as pds$test$Counter__rpc$inc$Request from "./Counter__rpc/inc/Request.t
 import * as pds$test$Counter__rpc$inc$Response from "./Counter__rpc/inc/Response.ts";
 import * as pds$test$Denied from "./Denied.ts";
 import * as pds$test$IoFailed from "./IoFailed.ts";
-import { cap, CapHandle, type CapMethodFlags, type CapPromise, DEFAULT_STREAM_WINDOW, type DynCall, type DynCapServer, type Encoded, type ErrorDecoder, type ErrorEncoder, type Input, type Output, type OutputStream, RpcError, type StreamOptions } from "../../pds.ts";
+import { cap, CapHandle, type CapMethodFlags, type CapPromise, type DecodeInput, DEFAULT_STREAM_WINDOW, type DynCall, type DynCapServer, type Encoded, type EncodeOutput, type ErrorDecoder, type ErrorEncoder, type Input, type Output, type OutputStream, RpcError, type StreamOptions } from "../../pds.ts";
 
 export const INTERFACE_NAME = "test::Counter";
 export const INTERFACE_ID = 0xb1935117;
@@ -313,14 +313,20 @@ export function __attachPipeline<T>(
 
 export type Ty = Client;
 
-export function serialize(_0: Ty, output: Output): void {
+export function serialize(_0: Ty, output: Output & EncodeOutput): void {
 	cap.serialize(_0.__handle(), output);
 }
 
-export function deserialize(input: Input): Ty {
+export function deserialize(input: Input & DecodeInput): Ty {
 	return Client.__fromHandle(cap.deserialize(input));
 }
 
 export function size_of(_0: Ty): number {
 	return cap.size_of(_0.__handle());
 }
+
+export {
+	deserialize as deserialize_bytes,
+	serialize as serialize_bytes,
+	size_of as size_of_bytes,
+};

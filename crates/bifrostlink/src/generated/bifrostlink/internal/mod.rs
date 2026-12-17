@@ -49,7 +49,7 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 	fn add_forwarded(
 		&self,
 		from: C::Address,
-		index: super::super::U16,
+		index: super::super::U16be,
 		to: super::super::Address,
 		rtt: super::super::Varu32,
 		path: Vec<super::super::Address>,
@@ -57,43 +57,43 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 	fn update_forwarded(
 		&self,
 		from: C::Address,
-		index: super::super::U16,
+		index: super::super::U16be,
 		rtt: super::super::Varu32,
 		path: Vec<super::super::Address>,
 	) -> impl ::core::future::Future<Output = ()> + Send;
 	fn remove_forwarded(
 		&self,
 		from: C::Address,
-		index: super::super::U16,
+		index: super::super::U16be,
 	) -> impl ::core::future::Future<
 		Output = ::core::result::Result<self::remove_forwarded::Response, self::remove_forwarded::Error>,
 	> + Send;
 	fn cancel_request(
 		&self,
 		from: C::Address,
-		rid: super::super::Varu64,
+		rid: super::super::RequestId,
 	) -> impl ::core::future::Future<Output = ()> + Send;
 	fn resource_dropped(
 		&self,
 		from: C::Address,
-		id: super::super::Varu64,
+		id: super::super::ResourceId,
 	) -> impl ::core::future::Future<Output = ()> + Send;
 	fn pipe_connected(
 		&self,
 		from: C::Address,
-		id: super::super::Varu64,
+		id: super::super::ResourceId,
 		provider: String,
 	) -> impl ::core::future::Future<Output = ()> + Send;
 	fn pipe_failed(
 		&self,
 		from: C::Address,
-		id: super::super::Varu64,
+		id: super::super::ResourceId,
 		error: String,
 	) -> impl ::core::future::Future<Output = ()> + Send;
 	fn pipe_frame(
 		&self,
 		from: C::Address,
-		id: super::super::Varu64,
+		id: super::super::ResourceId,
 		from_offerer: super::super::Bool,
 		frame: super::super::PipeFrame,
 	) -> impl ::core::future::Future<Output = ()> + Send;
@@ -139,24 +139,24 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 	fn pipe_release(
 		&self,
 		from: C::Address,
-		id: super::super::Varu64,
+		id: super::super::ResourceId,
 	) -> impl ::core::future::Future<Output = ()> + Send;
 	fn stream_credit(
 		&self,
 		from: C::Address,
-		rid: super::super::Varu64,
+		rid: super::super::RequestId,
 		credits: super::super::Varu32,
 	) -> impl ::core::future::Future<Output = ()> + Send;
 	fn cap_release(
 		&self,
 		from: C::Address,
-		id: super::super::Varu32,
+		id: super::super::CapId,
 		count: super::super::Varu32,
 	) -> impl ::core::future::Future<Output = ()> + Send;
 	fn finish_promise(
 		&self,
 		from: C::Address,
-		rid: super::super::Varu64,
+		rid: super::super::RequestId,
 	) -> impl ::core::future::Future<Output = ()> + Send;
 
 	fn register_endpoints(self, rpc: &::bifrostlink::Rpc<C>)
@@ -171,7 +171,7 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::ADD_FORWARDED,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::add_forwarded::Request {
@@ -179,7 +179,7 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 							to: __1,
 							rtt: __2,
 							path: __3,
-						}) = __call.decode(self::add_forwarded::request::deserialize)
+						}) = __call.decode(self::add_forwarded::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -194,14 +194,14 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::UPDATE_FORWARDED,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::update_forwarded::Request {
 							index: __0,
 							rtt: __1,
 							path: __2,
-						}) = __call.decode(self::update_forwarded::request::deserialize)
+						}) = __call.decode(self::update_forwarded::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -216,15 +216,15 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::REMOVE_FORWARDED,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let self::remove_forwarded::Request {
 							index: __0,
-						} = __call.decode(self::remove_forwarded::request::deserialize)?;
+						} = __call.decode(self::remove_forwarded::request::deserialize_bytes)?;
 						let __response = __this.remove_forwarded(__from, __0).await.map_err(self::remove_forwarded::Error::__into_wire)?;
 						__call.encode(|__output| {
-							self::remove_forwarded::response::serialize(&__response, __output)
+							self::remove_forwarded::response::serialize_bytes(&__response, __output)
 						})
 					}
 				},
@@ -236,12 +236,12 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::CANCEL_REQUEST,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::cancel_request::Request {
 							rid: __0,
-						}) = __call.decode(self::cancel_request::request::deserialize)
+						}) = __call.decode(self::cancel_request::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -256,12 +256,12 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::RESOURCE_DROPPED,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::resource_dropped::Request {
 							id: __0,
-						}) = __call.decode(self::resource_dropped::request::deserialize)
+						}) = __call.decode(self::resource_dropped::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -276,13 +276,13 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::PIPE_CONNECTED,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::pipe_connected::Request {
 							id: __0,
 							provider: __1,
-						}) = __call.decode(self::pipe_connected::request::deserialize)
+						}) = __call.decode(self::pipe_connected::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -297,13 +297,13 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::PIPE_FAILED,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::pipe_failed::Request {
 							id: __0,
 							error: __1,
-						}) = __call.decode(self::pipe_failed::request::deserialize)
+						}) = __call.decode(self::pipe_failed::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -318,14 +318,14 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::PIPE_FRAME,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::pipe_frame::Request {
 							id: __0,
 							from_offerer: __1,
 							frame: __2,
-						}) = __call.decode(self::pipe_frame::request::deserialize)
+						}) = __call.decode(self::pipe_frame::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -340,13 +340,13 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::DATAGRAM,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::datagram::Request {
 							channel: __0,
 							payload: __1,
-						}) = __call.decode(self::datagram::request::deserialize)
+						}) = __call.decode(self::datagram::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -361,13 +361,13 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::PIPE_JOIN,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::pipe_join::Request {
 							token: __0,
 							offerer: __1,
-						}) = __call.decode(self::pipe_join::request::deserialize)
+						}) = __call.decode(self::pipe_join::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -382,7 +382,7 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::PIPE_JOINED,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::pipe_joined::Request {
@@ -390,7 +390,7 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 							offerer: __1,
 							peer: __2,
 							handle: __3,
-						}) = __call.decode(self::pipe_joined::request::deserialize)
+						}) = __call.decode(self::pipe_joined::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -405,14 +405,14 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::PIPE_JOIN_FAILED,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::pipe_join_failed::Request {
 							token: __0,
 							offerer: __1,
 							error: __2,
-						}) = __call.decode(self::pipe_join_failed::request::deserialize)
+						}) = __call.decode(self::pipe_join_failed::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -427,13 +427,13 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::PIPE_OFFER,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::pipe_offer::Request {
 							token: __0,
 							handle: __1,
-						}) = __call.decode(self::pipe_offer::request::deserialize)
+						}) = __call.decode(self::pipe_offer::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -448,13 +448,13 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::PIPE_LEAVE,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::pipe_leave::Request {
 							token: __0,
 							offerer: __1,
-						}) = __call.decode(self::pipe_leave::request::deserialize)
+						}) = __call.decode(self::pipe_leave::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -469,12 +469,12 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::PIPE_RELEASE,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::pipe_release::Request {
 							id: __0,
-						}) = __call.decode(self::pipe_release::request::deserialize)
+						}) = __call.decode(self::pipe_release::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -489,13 +489,13 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::STREAM_CREDIT,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::stream_credit::Request {
 							rid: __0,
 							credits: __1,
-						}) = __call.decode(self::stream_credit::request::deserialize)
+						}) = __call.decode(self::stream_credit::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -510,13 +510,13 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::CAP_RELEASE,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::cap_release::Request {
 							id: __0,
 							count: __1,
-						}) = __call.decode(self::cap_release::request::deserialize)
+						}) = __call.decode(self::cap_release::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -531,12 +531,12 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::FINISH_PROMISE,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::finish_promise::Request {
 							rid: __0,
-						}) = __call.decode(self::finish_promise::request::deserialize)
+						}) = __call.decode(self::finish_promise::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -579,7 +579,7 @@ impl<C: ::bifrostlink::Config> Client<C> {
 
 	pub fn add_forwarded(
 		&self,
-		index: super::super::U16,
+		index: super::super::U16be,
 		to: super::super::Address,
 		rtt: super::super::Varu32,
 		path: Vec<super::super::Address>,
@@ -592,34 +592,34 @@ impl<C: ::bifrostlink::Config> Client<C> {
 		};
 		self.remote
 			.__notify(SERVICE_ID, method::ADD_FORWARDED, |__output| {
-				self::add_forwarded::request::serialize(&__request, __output)
+				self::add_forwarded::request::serialize_bytes(&__request, __output)
 			})
 	}
 
 	pub fn update_forwarded(
 		&self,
-		index: super::super::U16,
+		index: super::super::U16be,
 		rtt: super::super::Varu32,
 		path: Vec<super::super::Address>,
 	) -> ::core::result::Result<(), ::bifrostlink::RpcError> {
 		let __request = self::update_forwarded::Request { index, rtt, path };
 		self.remote
 			.__notify(SERVICE_ID, method::UPDATE_FORWARDED, |__output| {
-				self::update_forwarded::request::serialize(&__request, __output)
+				self::update_forwarded::request::serialize_bytes(&__request, __output)
 			})
 	}
 
 	pub async fn remove_forwarded(
 		&self,
-		index: super::super::U16,
+		index: super::super::U16be,
 	) -> ::core::result::Result<self::remove_forwarded::Response, self::remove_forwarded::Error> {
 		let __request = self::remove_forwarded::Request { index };
 		self.remote
 			.__request(
 				SERVICE_ID,
 				method::REMOVE_FORWARDED,
-				|__output| self::remove_forwarded::request::serialize(&__request, __output),
-				|__input| self::remove_forwarded::response::deserialize(__input),
+				|__output| self::remove_forwarded::request::serialize_bytes(&__request, __output),
+				|__input| self::remove_forwarded::response::deserialize_bytes(__input),
 				self::remove_forwarded::Error::__from_thrown,
 			)
 			.await
@@ -627,53 +627,53 @@ impl<C: ::bifrostlink::Config> Client<C> {
 
 	pub fn cancel_request(
 		&self,
-		rid: super::super::Varu64,
+		rid: super::super::RequestId,
 	) -> ::core::result::Result<(), ::bifrostlink::RpcError> {
 		let __request = self::cancel_request::Request { rid };
 		self.remote
 			.__notify(SERVICE_ID, method::CANCEL_REQUEST, |__output| {
-				self::cancel_request::request::serialize(&__request, __output)
+				self::cancel_request::request::serialize_bytes(&__request, __output)
 			})
 	}
 
 	pub fn resource_dropped(
 		&self,
-		id: super::super::Varu64,
+		id: super::super::ResourceId,
 	) -> ::core::result::Result<(), ::bifrostlink::RpcError> {
 		let __request = self::resource_dropped::Request { id };
 		self.remote
 			.__notify(SERVICE_ID, method::RESOURCE_DROPPED, |__output| {
-				self::resource_dropped::request::serialize(&__request, __output)
+				self::resource_dropped::request::serialize_bytes(&__request, __output)
 			})
 	}
 
 	pub fn pipe_connected(
 		&self,
-		id: super::super::Varu64,
+		id: super::super::ResourceId,
 		provider: String,
 	) -> ::core::result::Result<(), ::bifrostlink::RpcError> {
 		let __request = self::pipe_connected::Request { id, provider };
 		self.remote
 			.__notify(SERVICE_ID, method::PIPE_CONNECTED, |__output| {
-				self::pipe_connected::request::serialize(&__request, __output)
+				self::pipe_connected::request::serialize_bytes(&__request, __output)
 			})
 	}
 
 	pub fn pipe_failed(
 		&self,
-		id: super::super::Varu64,
+		id: super::super::ResourceId,
 		error: String,
 	) -> ::core::result::Result<(), ::bifrostlink::RpcError> {
 		let __request = self::pipe_failed::Request { id, error };
 		self.remote
 			.__notify(SERVICE_ID, method::PIPE_FAILED, |__output| {
-				self::pipe_failed::request::serialize(&__request, __output)
+				self::pipe_failed::request::serialize_bytes(&__request, __output)
 			})
 	}
 
 	pub fn pipe_frame(
 		&self,
-		id: super::super::Varu64,
+		id: super::super::ResourceId,
 		from_offerer: super::super::Bool,
 		frame: super::super::PipeFrame,
 	) -> ::core::result::Result<(), ::bifrostlink::RpcError> {
@@ -684,7 +684,7 @@ impl<C: ::bifrostlink::Config> Client<C> {
 		};
 		self.remote
 			.__notify(SERVICE_ID, method::PIPE_FRAME, |__output| {
-				self::pipe_frame::request::serialize(&__request, __output)
+				self::pipe_frame::request::serialize_bytes(&__request, __output)
 			})
 	}
 
@@ -696,7 +696,7 @@ impl<C: ::bifrostlink::Config> Client<C> {
 		let __request = self::datagram::Request { channel, payload };
 		self.remote
 			.__notify(SERVICE_ID, method::DATAGRAM, |__output| {
-				self::datagram::request::serialize(&__request, __output)
+				self::datagram::request::serialize_bytes(&__request, __output)
 			})
 	}
 
@@ -708,7 +708,7 @@ impl<C: ::bifrostlink::Config> Client<C> {
 		let __request = self::pipe_join::Request { token, offerer };
 		self.remote
 			.__notify(SERVICE_ID, method::PIPE_JOIN, |__output| {
-				self::pipe_join::request::serialize(&__request, __output)
+				self::pipe_join::request::serialize_bytes(&__request, __output)
 			})
 	}
 
@@ -727,7 +727,7 @@ impl<C: ::bifrostlink::Config> Client<C> {
 		};
 		self.remote
 			.__notify(SERVICE_ID, method::PIPE_JOINED, |__output| {
-				self::pipe_joined::request::serialize(&__request, __output)
+				self::pipe_joined::request::serialize_bytes(&__request, __output)
 			})
 	}
 
@@ -744,7 +744,7 @@ impl<C: ::bifrostlink::Config> Client<C> {
 		};
 		self.remote
 			.__notify(SERVICE_ID, method::PIPE_JOIN_FAILED, |__output| {
-				self::pipe_join_failed::request::serialize(&__request, __output)
+				self::pipe_join_failed::request::serialize_bytes(&__request, __output)
 			})
 	}
 
@@ -756,7 +756,7 @@ impl<C: ::bifrostlink::Config> Client<C> {
 		let __request = self::pipe_offer::Request { token, handle };
 		self.remote
 			.__notify(SERVICE_ID, method::PIPE_OFFER, |__output| {
-				self::pipe_offer::request::serialize(&__request, __output)
+				self::pipe_offer::request::serialize_bytes(&__request, __output)
 			})
 	}
 
@@ -768,53 +768,53 @@ impl<C: ::bifrostlink::Config> Client<C> {
 		let __request = self::pipe_leave::Request { token, offerer };
 		self.remote
 			.__notify(SERVICE_ID, method::PIPE_LEAVE, |__output| {
-				self::pipe_leave::request::serialize(&__request, __output)
+				self::pipe_leave::request::serialize_bytes(&__request, __output)
 			})
 	}
 
 	pub fn pipe_release(
 		&self,
-		id: super::super::Varu64,
+		id: super::super::ResourceId,
 	) -> ::core::result::Result<(), ::bifrostlink::RpcError> {
 		let __request = self::pipe_release::Request { id };
 		self.remote
 			.__notify(SERVICE_ID, method::PIPE_RELEASE, |__output| {
-				self::pipe_release::request::serialize(&__request, __output)
+				self::pipe_release::request::serialize_bytes(&__request, __output)
 			})
 	}
 
 	pub fn stream_credit(
 		&self,
-		rid: super::super::Varu64,
+		rid: super::super::RequestId,
 		credits: super::super::Varu32,
 	) -> ::core::result::Result<(), ::bifrostlink::RpcError> {
 		let __request = self::stream_credit::Request { rid, credits };
 		self.remote
 			.__notify(SERVICE_ID, method::STREAM_CREDIT, |__output| {
-				self::stream_credit::request::serialize(&__request, __output)
+				self::stream_credit::request::serialize_bytes(&__request, __output)
 			})
 	}
 
 	pub fn cap_release(
 		&self,
-		id: super::super::Varu32,
+		id: super::super::CapId,
 		count: super::super::Varu32,
 	) -> ::core::result::Result<(), ::bifrostlink::RpcError> {
 		let __request = self::cap_release::Request { id, count };
 		self.remote
 			.__notify(SERVICE_ID, method::CAP_RELEASE, |__output| {
-				self::cap_release::request::serialize(&__request, __output)
+				self::cap_release::request::serialize_bytes(&__request, __output)
 			})
 	}
 
 	pub fn finish_promise(
 		&self,
-		rid: super::super::Varu64,
+		rid: super::super::RequestId,
 	) -> ::core::result::Result<(), ::bifrostlink::RpcError> {
 		let __request = self::finish_promise::Request { rid };
 		self.remote
 			.__notify(SERVICE_ID, method::FINISH_PROMISE, |__output| {
-				self::finish_promise::request::serialize(&__request, __output)
+				self::finish_promise::request::serialize_bytes(&__request, __output)
 			})
 	}
 }

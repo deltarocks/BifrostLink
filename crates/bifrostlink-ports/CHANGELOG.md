@@ -2,6 +2,16 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.4.7] 2026-12-17
+
+### Other changes
+
+- refactor: Implement features in pds2
+
+### Dependencies
+
+- Updated `bifrostlink` to 0.6.7
+
 ## [v0.4.6] 2026-12-16
 
 ### Added features

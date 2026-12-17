@@ -1,9 +1,11 @@
+use crate::generated::{PipeData, PipeFrame};
 use std::time::{Duration, Instant};
 
 use rand::rngs::StdRng;
 use rand::{Rng as _, RngExt as _, SeedableRng as _};
 
-use super::{CarrierId, Events, Frame, Read, Session, SessionConfig, Write};
+use super::{CarrierId, Events, Read, Session, SessionConfig, Write};
+use crate::testing::clock::base;
 
 fn bytes(rng: &mut StdRng, n: usize) -> Vec<u8> {
 	let mut out = vec![0u8; n];
@@ -38,16 +40,16 @@ impl Default for Impair {
 	}
 }
 
-fn frame_size(frame: &Frame) -> usize {
+fn frame_size(frame: &PipeFrame) -> usize {
 	match frame {
-		Frame::Data { data, .. } => data.len() + 16,
+		PipeFrame::Data(data) => data.data.len() + 16,
 		_ => 16,
 	}
 }
 
 #[derive(Default)]
 struct Lane {
-	queue: Vec<(Instant, u64, Frame)>,
+	queue: Vec<(Instant, u64, PipeFrame)>,
 	busy_until: Option<Instant>,
 	queued: usize,
 	seq: u64,
@@ -64,10 +66,10 @@ struct Link {
 }
 
 impl Link {
-	fn push(&mut self, lane: usize, frame: Frame, now: Instant, rng: &mut StdRng) {
+	fn push(&mut self, lane: usize, frame: PipeFrame, now: Instant, rng: &mut StdRng) {
 		let impair = &self.impair;
 		let lane = &mut self.lanes[lane];
-		if matches!(frame, Frame::Data { .. }) && lane.drop_next_data {
+		if matches!(frame, PipeFrame::Data(_)) && lane.drop_next_data {
 			lane.drop_next_data = false;
 			return;
 		}
@@ -85,7 +87,7 @@ impl Link {
 			let transmit = impair.bytes_per_ms.map_or(Duration::ZERO, |rate| {
 				Duration::from_micros((size * 1000 / rate) as u64)
 			});
-			if matches!(frame, Frame::Data { .. }) {
+			if matches!(frame, PipeFrame::Data(_)) {
 				lane.waits.push((now, start - now));
 			}
 			let busy = start + transmit;
@@ -98,7 +100,7 @@ impl Link {
 		}
 	}
 
-	fn pop(&mut self, lane: usize, now: Instant, rng: &mut StdRng) -> Option<Frame> {
+	fn pop(&mut self, lane: usize, now: Instant, rng: &mut StdRng) -> Option<PipeFrame> {
 		let reorder = self.impair.reorder;
 		let lane = &mut self.lanes[lane];
 		let ready: Vec<usize> = (0..lane.queue.len())
@@ -214,7 +216,7 @@ struct Net {
 
 impl Net {
 	fn new(cfg: SessionConfig, seed: u64, a: Vec<u8>, b: Vec<u8>) -> Self {
-		let now = Instant::now();
+		let now = base();
 		Self {
 			seed,
 			start: now,
@@ -305,7 +307,7 @@ impl Net {
 			for side in 0..2 {
 				while let Some(frame) = self.links[l].pop(side, now, &mut self.rng) {
 					let receiver = &mut self.ends[1 - side].s;
-					if let Frame::Data { offset, data, .. } = &frame {
+					if let PipeFrame::Data(PipeData { offset, data, .. }) = &frame {
 						assert!(
 							offset + data.len() as u64 <= receiver.consumed + receiver.recv_window,
 							"flow control limit exceeded"

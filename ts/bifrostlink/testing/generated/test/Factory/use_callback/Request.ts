@@ -3,24 +3,31 @@
 // deno-lint-ignore-file
 import * as pds$varu64 from "../../../varu64.ts";
 import * as pds$test$Counter from "../../Counter.ts";
-import type { Input, Output } from "../../../../pds.ts";
+import type { DecodeInput, EncodeOutput, Input, Output } from "../../../../pds.ts";
 
 export type Ty = {
 	cb: pds$test$Counter.Ty;
 	by: pds$varu64.Ty;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$test$Counter.serialize(_0.cb, output);
-	pds$varu64.serialize(_0.by, output);
+export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
+	pds$test$Counter.serialize_bytes(_0.cb, output);
+	pds$varu64.serialize_bytes(_0.by, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_cb = pds$test$Counter.deserialize(input);
-	const f_by = pds$varu64.deserialize(input);
+export function deserialize_bytes(input: Input & DecodeInput): Ty {
+	const f_cb = pds$test$Counter.deserialize_bytes(input);
+	const f_by = pds$varu64.deserialize_bytes(input);
 	return { cb: f_cb, by: f_by };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$test$Counter.size_of(_0.cb) + pds$varu64.size_of(_0.by);
+export function size_of_bytes(_0: Ty): number {
+	return pds$test$Counter.size_of_bytes(_0.cb) +
+		pds$varu64.size_of_bytes(_0.by);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

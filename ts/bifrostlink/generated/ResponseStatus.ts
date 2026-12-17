@@ -16,76 +16,6 @@ export type Ty =
 	| { kind: "stream_thrown"; value: pds$ThrownError.Ty }
 	| { kind: "stream_failed"; value: pds$RpcFailure.Ty };
 
-export function serialize(_0: Ty, output: Output): void {
-	switch (_0.kind) {
-		case "ok":
-			pds$restBuffer.serialize(_0.value, output);
-			return;
-		case "thrown":
-			pds$ThrownError.serialize(_0.value, output);
-			return;
-		case "failed":
-			pds$RpcFailure.serialize(_0.value, output);
-			return;
-		case "item":
-			pds$restBuffer.serialize(_0.value, output);
-			return;
-		case "stream_end":
-			return;
-		case "stream_thrown":
-			pds$ThrownError.serialize(_0.value, output);
-			return;
-		case "stream_failed":
-			pds$RpcFailure.serialize(_0.value, output);
-			return;
-	}
-}
-
-export function deserialize(input: Input, a_tag: pds$ResponseStatusKind.Ty): Ty {
-	const __tag = a_tag;
-	if (equal(__tag, { kind: "ok" })) {
-		return { kind: "ok", value: pds$restBuffer.deserialize(input) };
-	}
-	if (equal(__tag, { kind: "thrown" })) {
-		return { kind: "thrown", value: pds$ThrownError.deserialize(input) };
-	}
-	if (equal(__tag, { kind: "failed" })) {
-		return { kind: "failed", value: pds$RpcFailure.deserialize(input) };
-	}
-	if (equal(__tag, { kind: "item" })) {
-		return { kind: "item", value: pds$restBuffer.deserialize(input) };
-	}
-	if (equal(__tag, { kind: "stream_end" })) {
-		return { kind: "stream_end" };
-	}
-	if (equal(__tag, { kind: "stream_thrown" })) {
-		return { kind: "stream_thrown", value: pds$ThrownError.deserialize(input) };
-	}
-	if (equal(__tag, { kind: "stream_failed" })) {
-		return { kind: "stream_failed", value: pds$RpcFailure.deserialize(input) };
-	}
-	throw new PdsError("InvalidValue", "no union arm matches the tag");
-}
-
-export function size_of(_0: Ty): number {
-	switch (_0.kind) {
-		case "ok":
-			return pds$restBuffer.size_of(_0.value);
-		case "thrown":
-			return pds$ThrownError.size_of(_0.value);
-		case "failed":
-			return pds$RpcFailure.size_of(_0.value);
-		case "item":
-			return pds$restBuffer.size_of(_0.value);
-		case "stream_end":
-			return 0;
-		case "stream_thrown":
-			return pds$ThrownError.size_of(_0.value);
-		case "stream_failed":
-			return pds$RpcFailure.size_of(_0.value);
-	}
-}
-
 export function assert_tag(_0: Ty, __tag: pds$ResponseStatusKind.Ty): void {
 	let ok = true;
 	switch (_0.kind) {
@@ -137,3 +67,85 @@ export function virtual_tag(_0: Ty): pds$ResponseStatusKind.Ty {
 			return { kind: "stream_failed" };
 	}
 }
+
+export function serialize_bytes(_0: Ty, output: Output): void {
+	switch (_0.kind) {
+		case "ok":
+			pds$restBuffer.serialize_bytes(_0.value, output);
+			return;
+		case "thrown":
+			pds$ThrownError.serialize_bytes(_0.value, output);
+			return;
+		case "failed":
+			pds$RpcFailure.serialize_bytes(_0.value, output);
+			return;
+		case "item":
+			pds$restBuffer.serialize_bytes(_0.value, output);
+			return;
+		case "stream_end":
+			return;
+		case "stream_thrown":
+			pds$ThrownError.serialize_bytes(_0.value, output);
+			return;
+		case "stream_failed":
+			pds$RpcFailure.serialize_bytes(_0.value, output);
+			return;
+	}
+}
+
+export function deserialize_bytes(input: Input, a_tag: pds$ResponseStatusKind.Ty): Ty {
+	const __tag = a_tag;
+	if (equal(__tag, { kind: "ok" })) {
+		return { kind: "ok", value: pds$restBuffer.deserialize_bytes(input) };
+	}
+	if (equal(__tag, { kind: "thrown" })) {
+		return { kind: "thrown", value: pds$ThrownError.deserialize_bytes(input) };
+	}
+	if (equal(__tag, { kind: "failed" })) {
+		return { kind: "failed", value: pds$RpcFailure.deserialize_bytes(input) };
+	}
+	if (equal(__tag, { kind: "item" })) {
+		return { kind: "item", value: pds$restBuffer.deserialize_bytes(input) };
+	}
+	if (equal(__tag, { kind: "stream_end" })) {
+		return { kind: "stream_end" };
+	}
+	if (equal(__tag, { kind: "stream_thrown" })) {
+		return {
+			kind: "stream_thrown",
+			value: pds$ThrownError.deserialize_bytes(input),
+		};
+	}
+	if (equal(__tag, { kind: "stream_failed" })) {
+		return {
+			kind: "stream_failed",
+			value: pds$RpcFailure.deserialize_bytes(input),
+		};
+	}
+	throw new PdsError("InvalidValue", "no union arm matches the tag");
+}
+
+export function size_of_bytes(_0: Ty): number {
+	switch (_0.kind) {
+		case "ok":
+			return pds$restBuffer.size_of_bytes(_0.value);
+		case "thrown":
+			return pds$ThrownError.size_of_bytes(_0.value);
+		case "failed":
+			return pds$RpcFailure.size_of_bytes(_0.value);
+		case "item":
+			return pds$restBuffer.size_of_bytes(_0.value);
+		case "stream_end":
+			return 0;
+		case "stream_thrown":
+			return pds$ThrownError.size_of_bytes(_0.value);
+		case "stream_failed":
+			return pds$RpcFailure.size_of_bytes(_0.value);
+	}
+}
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

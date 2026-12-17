@@ -3,32 +3,40 @@
 // deno-lint-ignore-file
 import * as pds$pstring_varu32 from "./pstring_varu32.ts";
 import * as pds$restBuffer from "./restBuffer.ts";
-import * as pds$u32 from "./u32.ts";
+import * as pds$u32be from "./u32be.ts";
 import type { Input, Output } from "../pds.ts";
 
 export type Ty = {
-	id: pds$u32.Ty;
+	id: pds$u32be.Ty;
 	name: string;
 	message: string;
 	body: pds$restBuffer.Ty;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$u32.serialize(_0.id, output);
-	pds$pstring_varu32.serialize(_0.name, output);
-	pds$pstring_varu32.serialize(_0.message, output);
-	pds$restBuffer.serialize(_0.body, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$u32be.serialize_bytes(_0.id, output);
+	pds$pstring_varu32.serialize_bytes(_0.name, output);
+	pds$pstring_varu32.serialize_bytes(_0.message, output);
+	pds$restBuffer.serialize_bytes(_0.body, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_id = pds$u32.deserialize(input);
-	const f_name = pds$pstring_varu32.deserialize(input);
-	const f_message = pds$pstring_varu32.deserialize(input);
-	const f_body = pds$restBuffer.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_id = pds$u32be.deserialize_bytes(input);
+	const f_name = pds$pstring_varu32.deserialize_bytes(input);
+	const f_message = pds$pstring_varu32.deserialize_bytes(input);
+	const f_body = pds$restBuffer.deserialize_bytes(input);
 	return { id: f_id, name: f_name, message: f_message, body: f_body };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$u32.size_of(_0.id) + pds$pstring_varu32.size_of(_0.name) +
-		pds$pstring_varu32.size_of(_0.message) + pds$restBuffer.size_of(_0.body);
+export function size_of_bytes(_0: Ty): number {
+	return pds$u32be.size_of_bytes(_0.id) +
+		pds$pstring_varu32.size_of_bytes(_0.name) +
+		pds$pstring_varu32.size_of_bytes(_0.message) +
+		pds$restBuffer.size_of_bytes(_0.body);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

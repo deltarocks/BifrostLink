@@ -3,3 +3,12 @@
 use crate::pds_native::pds_void;
 
 pub use pds_void::*;
+
+pub use self::{
+	deserialize as deserialize_bytes, serialize as serialize_bytes,
+	size_of as size_of_bytes,
+};
+pub use self::{
+	deserialize as deserialize_bits, serialize as serialize_bits,
+	size_of as size_of_bits,
+};

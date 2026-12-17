@@ -4,37 +4,38 @@ use crate::pds::{Error, Input, Output, Result};
 
 pub type Ty<'i> = Vec<super::PipeCandidate<'i>>;
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::varu32::serialize(
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::super::varu32::serialize_bytes(
 		&_0.len().try_into().map_err(|_| Error::InvalidValue)?,
 		output,
 	)?;
 	for e in _0.iter() {
-		super::pipe_candidate::serialize(e, output)?;
+		super::pipe_candidate::serialize_bytes(e, output)?;
 	}
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
-	let count: usize = super::super::varu32::deserialize(input)?
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+	let count: usize = super::super::varu32::deserialize_bytes(input)?
 		.try_into()
 		.map_err(|_| Error::InvalidValue)?;
 	input.expect(count.saturating_mul(2))?;
 	let mut out = Vec::with_capacity(count.min(input.remaining()));
 	for _ in 0..count {
-		out.push(super::pipe_candidate::deserialize(input)?);
+		out.push(super::pipe_candidate::deserialize_bytes(input)?);
 	}
 	Ok(out)
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	let mut n = super::super::varu32::size_of(&_0.len().try_into().unwrap_or_default());
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	let mut n = super::super::varu32::size_of_bytes(&_0.len().try_into().unwrap_or_default());
 	for e in _0.iter() {
-		n += super::pipe_candidate::size_of(e);
+		n += super::pipe_candidate::size_of_bytes(e);
 	}
 	n
 }
 
-pub fn view<'i>(_0: &'i super::super::PipeCandidateArrayInlineVaru32) -> Ty<'i> {
-	_0.iter().map(|e| super::pipe_candidate::view(e)).collect()
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

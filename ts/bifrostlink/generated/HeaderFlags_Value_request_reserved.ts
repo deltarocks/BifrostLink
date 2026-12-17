@@ -5,15 +5,21 @@ import { bits } from "../pds.ts";
 
 export type Ty = null;
 
-export function serialize(_0: Ty, output: bits.Output): void {
+export function serialize_bits(_0: Ty, output: bits.Output): void {
 	bits.csn1.write_zeros(output, 2);
 }
 
-export function deserialize(input: bits.Input): Ty {
+export function deserialize_bits(input: bits.Input): Ty {
 	input.skip(2);
 	return null;
 }
 
-export function size_of(_0: Ty): number {
+export function size_of_bits(_0: Ty): number {
 	return 2;
 }
+
+export {
+	deserialize_bits as deserialize,
+	serialize_bits as serialize,
+	size_of_bits as size_of,
+};

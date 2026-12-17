@@ -5,80 +5,16 @@ import * as pds$PipeAck from "./PipeAck.ts";
 import * as pds$PipeData from "./PipeData.ts";
 import * as pds$pstring_varu32 from "./pstring_varu32.ts";
 import * as pds$u8 from "./u8.ts";
-import * as pds$varu64 from "./varu64.ts";
+import * as pds$varu53 from "./varu53.ts";
 import { type Input, type Output, PdsError } from "../pds.ts";
 
 export type Ty =
 	| { kind: "data"; value: pds$PipeData.Ty }
-	| { kind: "probe"; value: pds$varu64.Ty }
+	| { kind: "probe"; value: pds$varu53.Ty }
 	| { kind: "ack"; value: pds$PipeAck.Ty }
 	| { kind: "stop" }
 	| { kind: "reset"; value: string }
-	| { kind: "blocked"; value: pds$varu64.Ty };
-
-export function serialize(_0: Ty, output: Output): void {
-	pds$u8.serialize(virtual_tag(_0), output);
-	switch (_0.kind) {
-		case "data":
-			pds$PipeData.serialize(_0.value, output);
-			return;
-		case "probe":
-			pds$varu64.serialize(_0.value, output);
-			return;
-		case "ack":
-			pds$PipeAck.serialize(_0.value, output);
-			return;
-		case "stop":
-			return;
-		case "reset":
-			pds$pstring_varu32.serialize(_0.value, output);
-			return;
-		case "blocked":
-			pds$varu64.serialize(_0.value, output);
-			return;
-	}
-}
-
-export function deserialize(input: Input): Ty {
-	const __tag = pds$u8.deserialize(input);
-	if (__tag === 0) {
-		return { kind: "data", value: pds$PipeData.deserialize(input) };
-	}
-	if (__tag === 1) {
-		return { kind: "probe", value: pds$varu64.deserialize(input) };
-	}
-	if (__tag === 2) {
-		return { kind: "ack", value: pds$PipeAck.deserialize(input) };
-	}
-	if (__tag === 3) {
-		return { kind: "stop" };
-	}
-	if (__tag === 4) {
-		return { kind: "reset", value: pds$pstring_varu32.deserialize(input) };
-	}
-	if (__tag === 5) {
-		return { kind: "blocked", value: pds$varu64.deserialize(input) };
-	}
-	throw new PdsError("InvalidValue", "no union arm matches the tag");
-}
-
-export function size_of(_0: Ty): number {
-	switch (_0.kind) {
-		case "data":
-			return pds$u8.size_of(virtual_tag(_0)) + pds$PipeData.size_of(_0.value);
-		case "probe":
-			return pds$u8.size_of(virtual_tag(_0)) + pds$varu64.size_of(_0.value);
-		case "ack":
-			return pds$u8.size_of(virtual_tag(_0)) + pds$PipeAck.size_of(_0.value);
-		case "stop":
-			return pds$u8.size_of(virtual_tag(_0));
-		case "reset":
-			return pds$u8.size_of(virtual_tag(_0)) +
-				pds$pstring_varu32.size_of(_0.value);
-		case "blocked":
-			return pds$u8.size_of(virtual_tag(_0)) + pds$varu64.size_of(_0.value);
-	}
-}
+	| { kind: "blocked"; value: pds$varu53.Ty };
 
 export function virtual_tag(_0: Ty): pds$u8.Ty {
 	switch (_0.kind) {
@@ -96,3 +32,80 @@ export function virtual_tag(_0: Ty): pds$u8.Ty {
 			return 5;
 	}
 }
+
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$u8.serialize_bytes(virtual_tag(_0), output);
+	switch (_0.kind) {
+		case "data":
+			pds$PipeData.serialize_bytes(_0.value, output);
+			return;
+		case "probe":
+			pds$varu53.serialize_bytes(_0.value, output);
+			return;
+		case "ack":
+			pds$PipeAck.serialize_bytes(_0.value, output);
+			return;
+		case "stop":
+			return;
+		case "reset":
+			pds$pstring_varu32.serialize_bytes(_0.value, output);
+			return;
+		case "blocked":
+			pds$varu53.serialize_bytes(_0.value, output);
+			return;
+	}
+}
+
+export function deserialize_bytes(input: Input): Ty {
+	const __tag = pds$u8.deserialize_bytes(input);
+	if (__tag === 0) {
+		return { kind: "data", value: pds$PipeData.deserialize_bytes(input) };
+	}
+	if (__tag === 1) {
+		return { kind: "probe", value: pds$varu53.deserialize_bytes(input) };
+	}
+	if (__tag === 2) {
+		return { kind: "ack", value: pds$PipeAck.deserialize_bytes(input) };
+	}
+	if (__tag === 3) {
+		return { kind: "stop" };
+	}
+	if (__tag === 4) {
+		return {
+			kind: "reset",
+			value: pds$pstring_varu32.deserialize_bytes(input),
+		};
+	}
+	if (__tag === 5) {
+		return { kind: "blocked", value: pds$varu53.deserialize_bytes(input) };
+	}
+	throw new PdsError("InvalidValue", "no union arm matches the tag");
+}
+
+export function size_of_bytes(_0: Ty): number {
+	switch (_0.kind) {
+		case "data":
+			return pds$u8.size_of_bytes(virtual_tag(_0)) +
+				pds$PipeData.size_of_bytes(_0.value);
+		case "probe":
+			return pds$u8.size_of_bytes(virtual_tag(_0)) +
+				pds$varu53.size_of_bytes(_0.value);
+		case "ack":
+			return pds$u8.size_of_bytes(virtual_tag(_0)) +
+				pds$PipeAck.size_of_bytes(_0.value);
+		case "stop":
+			return pds$u8.size_of_bytes(virtual_tag(_0));
+		case "reset":
+			return pds$u8.size_of_bytes(virtual_tag(_0)) +
+				pds$pstring_varu32.size_of_bytes(_0.value);
+		case "blocked":
+			return pds$u8.size_of_bytes(virtual_tag(_0)) +
+				pds$varu53.size_of_bytes(_0.value);
+	}
+}
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

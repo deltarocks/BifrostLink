@@ -3,32 +3,32 @@
 // deno-lint-ignore-file
 import * as pds$bool from "./bool.ts";
 import * as pds$varu32 from "./varu32.ts";
-import * as pds$varu64 from "./varu64.ts";
-import * as pds$varu64_option from "./varu64_option.ts";
+import * as pds$varu53 from "./varu53.ts";
+import * as pds$varu53_option from "./varu53_option.ts";
 import type { Input, Output } from "../pds.ts";
 
 export type Ty = {
-	offset: pds$varu64.Ty;
-	limit: pds$varu64.Ty;
+	offset: pds$varu53.Ty;
+	limit: pds$varu53.Ty;
 	fin: pds$bool.Ty;
-	probe: pds$varu64.Ty | null;
+	probe: pds$varu53.Ty | null;
 	delay: pds$varu32.Ty;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$varu64.serialize(_0.offset, output);
-	pds$varu64.serialize(_0.limit, output);
-	pds$bool.serialize(_0.fin, output);
-	pds$varu64_option.serialize(_0.probe, output);
-	pds$varu32.serialize(_0.delay, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$varu53.serialize_bytes(_0.offset, output);
+	pds$varu53.serialize_bytes(_0.limit, output);
+	pds$bool.serialize_bytes(_0.fin, output);
+	pds$varu53_option.serialize_bytes(_0.probe, output);
+	pds$varu32.serialize_bytes(_0.delay, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_offset = pds$varu64.deserialize(input);
-	const f_limit = pds$varu64.deserialize(input);
-	const f_fin = pds$bool.deserialize(input);
-	const f_probe = pds$varu64_option.deserialize(input);
-	const f_delay = pds$varu32.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_offset = pds$varu53.deserialize_bytes(input);
+	const f_limit = pds$varu53.deserialize_bytes(input);
+	const f_fin = pds$bool.deserialize_bytes(input);
+	const f_probe = pds$varu53_option.deserialize_bytes(input);
+	const f_delay = pds$varu32.deserialize_bytes(input);
 	return {
 		offset: f_offset,
 		limit: f_limit,
@@ -38,8 +38,15 @@ export function deserialize(input: Input): Ty {
 	};
 }
 
-export function size_of(_0: Ty): number {
-	return pds$varu64.size_of(_0.offset) + pds$varu64.size_of(_0.limit) +
-		pds$bool.size_of(_0.fin) + pds$varu64_option.size_of(_0.probe) +
-		pds$varu32.size_of(_0.delay);
+export function size_of_bytes(_0: Ty): number {
+	return pds$varu53.size_of_bytes(_0.offset) +
+		pds$varu53.size_of_bytes(_0.limit) + pds$bool.size_of_bytes(_0.fin) +
+		pds$varu53_option.size_of_bytes(_0.probe) +
+		pds$varu32.size_of_bytes(_0.delay);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

@@ -4,23 +4,23 @@ use crate::pds::{Input, Output, Result};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request<'i> {
-	pub id: super::super::super::super::super::Varu64,
+	pub id: super::super::super::super::ResourceId,
 	pub from_offerer: super::super::super::super::super::Bool,
 	pub frame: super::super::super::super::PipeFrame<'i>,
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::super::super::super::varu64::serialize(&_0.id, output)?;
-	super::super::super::super::super::bool::serialize(&_0.from_offerer, output)?;
-	super::super::super::super::pipe_frame::serialize(&_0.frame, output)?;
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::super::super::super::resource_id::serialize_bytes(&_0.id, output)?;
+	super::super::super::super::super::bool::serialize_bytes(&_0.from_offerer, output)?;
+	super::super::super::super::pipe_frame::serialize_bytes(&_0.frame, output)?;
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	input.expect(3)?;
-	let f_id = super::super::super::super::super::varu64::deserialize(input)?;
-	let f_from_offerer = super::super::super::super::super::bool::deserialize(input)?;
-	let f_frame = super::super::super::super::pipe_frame::deserialize(input)?;
+	let f_id = super::super::super::super::resource_id::deserialize_bytes(input)?;
+	let f_from_offerer = super::super::super::super::super::bool::deserialize_bytes(input)?;
+	let f_frame = super::super::super::super::pipe_frame::deserialize_bytes(input)?;
 	Ok(Ty {
 		id: f_id,
 		from_offerer: f_from_offerer,
@@ -28,18 +28,15 @@ pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	})
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::super::super::super::super::varu64::size_of(&_0.id)
-		+ super::super::super::super::super::bool::size_of(&_0.from_offerer)
-		+ super::super::super::super::pipe_frame::size_of(&_0.frame)
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::super::super::super::resource_id::size_of_bytes(&_0.id)
+		+ super::super::super::super::super::bool::size_of_bytes(&_0.from_offerer)
+		+ super::super::super::super::pipe_frame::size_of_bytes(&_0.frame)
 }
 
-pub fn view<'i>(_0: &'i super::super::super::super::super::bifrostlink::internal::pipe_frame::Request) -> Ty<'i> {
-	Ty {
-		id: ::core::clone::Clone::clone(&_0.id),
-		from_offerer: ::core::clone::Clone::clone(&_0.from_offerer),
-		frame: super::super::super::super::pipe_frame::view(&_0.frame),
-	}
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = Request<'i>;

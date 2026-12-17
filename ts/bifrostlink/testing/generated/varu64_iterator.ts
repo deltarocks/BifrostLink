@@ -2,18 +2,24 @@
 // deno-fmt-ignore-file
 // deno-lint-ignore-file
 import * as pds$varu64 from "./varu64.ts";
-import { type Input, type InputStream, iterator, type Output } from "../pds.ts";
+import { type DecodeInput, type EncodeOutput, type Input, type InputStream, iterator, type Output } from "../pds.ts";
 
 export type Ty = InputStream<pds$varu64.Ty>;
 
-export function serialize(_0: Ty, output: Output): void {
-	iterator.serialize(_0, output, pds$varu64.serialize);
+export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
+	iterator.serialize(_0, output, pds$varu64.serialize_bytes);
 }
 
-export function deserialize(input: Input): Ty {
-	return iterator.deserialize(input, (input) => pds$varu64.deserialize(input));
+export function deserialize_bytes(input: Input & DecodeInput): Ty {
+	return iterator.deserialize(input, (input) => pds$varu64.deserialize_bytes(input));
 }
 
-export function size_of(_0: Ty): number {
+export function size_of_bytes(_0: Ty): number {
 	return iterator.size_of(_0);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

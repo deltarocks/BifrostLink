@@ -342,7 +342,7 @@ impl<Address> Outbox<Address> {
 		freed.await
 	}
 
-	#[cfg(test)]
+	#[cfg(all(test, madsim))]
 	pub(crate) fn bulk_bytes(&self) -> usize {
 		self.state.lock().expect("not poisoned").bulk_bytes
 	}
@@ -415,14 +415,20 @@ impl<Address> Outbox<Address> {
 
 #[cfg(test)]
 mod tests {
+	#[cfg(madsim)]
 	use std::sync::Arc;
+	#[cfg(madsim)]
 	use std::time::Duration;
 
 	use bytes::Bytes;
-	use tokio::time::timeout;
 
-	use super::{Addressing, BulkPush, CONTROL_HIGH, FLOW_HIGH, Lane, Outbox};
+	use super::{Addressing, BulkPush, Lane, Outbox};
+	#[cfg(madsim)]
+	use super::{CONTROL_HIGH, FLOW_HIGH};
+	use crate::generated::TrackPromise;
 	use crate::link::CAPACITY;
+	#[cfg(madsim)]
+	use crate::testing::time::timeout;
 
 	fn msg(tag: &str) -> Bytes {
 		Bytes::copy_from_slice(tag.as_bytes())
@@ -446,6 +452,7 @@ mod tests {
 		assert_eq!(got, ["a", "b", "x1", "y1", "x2", "y2", "x3"].map(msg));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn each_flow_has_its_own_budget() {
 		let outbox = Arc::new(Outbox::new(0u32, CAPACITY));
@@ -471,6 +478,7 @@ mod tests {
 		assert!(outbox.bulk_writable(1));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn control_overflow_closes() {
 		let outbox = Arc::new(Outbox::new(0u32, CAPACITY));
@@ -503,7 +511,7 @@ mod tests {
 			0,
 			None,
 			None,
-			false,
+			TrackPromise::No,
 			b"x",
 		)
 		.message

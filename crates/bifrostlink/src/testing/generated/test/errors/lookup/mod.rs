@@ -81,27 +81,27 @@ impl ::core::convert::From<super::super::Error> for Error {
 
 impl Error {
 	#[doc(hidden)]
-	pub fn __into_wire(self) -> ::bifrostlink::__private::HandlerError {
+	pub fn __into_wire(self) -> ::bifrostlink::pds::HandlerError {
 		match self {
-			Self::Denied(__e) => ::bifrostlink::__private::HandlerError::thrown(
+			Self::Denied(__e) => ::bifrostlink::pds::HandlerError::thrown(
 				super::super::Denied::ERROR_ID,
 				super::super::Denied::ERROR_NAME,
 				&__e,
-				|__v, __output| super::super::denied::serialize(__v, __output),
+				|__v, __output| super::super::denied::serialize_bytes(__v, __output),
 			),
-			Self::IoFailed(__e) => ::bifrostlink::__private::HandlerError::thrown(
+			Self::IoFailed(__e) => ::bifrostlink::pds::HandlerError::thrown(
 				super::super::IoFailed::ERROR_ID,
 				super::super::IoFailed::ERROR_NAME,
 				&__e,
-				|__v, __output| super::super::io_failed::serialize(__v, __output),
+				|__v, __output| super::super::io_failed::serialize_bytes(__v, __output),
 			),
-			Self::NotFound(__e) => ::bifrostlink::__private::HandlerError::thrown(
+			Self::NotFound(__e) => ::bifrostlink::pds::HandlerError::thrown(
 				super::super::NotFound::ERROR_ID,
 				super::super::NotFound::ERROR_NAME,
 				&__e,
-				|__v, __output| super::super::not_found::serialize(__v, __output),
+				|__v, __output| super::super::not_found::serialize_bytes(__v, __output),
 			),
-			Self::Rpc(__e) => ::bifrostlink::__private::HandlerError::Rpc(__e),
+			Self::Rpc(__e) => ::bifrostlink::pds::HandlerError::Rpc(__e),
 		}
 	}
 
@@ -110,22 +110,22 @@ impl Error {
 		id: u32,
 		name: ::std::string::String,
 		message: ::std::string::String,
-		body: ::bifrostlink::__private::Bytes,
+		body: ::bifrostlink::pds::Bytes,
 	) -> Self {
 		match id {
-			super::super::Denied::ERROR_ID => match ::bifrostlink::__private::decode_error(body.as_ref(), |__input| super::super::denied::deserialize(__input)) {
+			super::super::Denied::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| super::super::denied::deserialize_bytes(__input)) {
 				::core::result::Result::Ok(__e) => Self::Denied(__e),
 				::core::result::Result::Err(()) => {
 					Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })
 				}
 			},
-			super::super::IoFailed::ERROR_ID => match ::bifrostlink::__private::decode_error(body.as_ref(), |__input| super::super::io_failed::deserialize(__input)) {
+			super::super::IoFailed::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| super::super::io_failed::deserialize_bytes(__input)) {
 				::core::result::Result::Ok(__e) => Self::IoFailed(__e),
 				::core::result::Result::Err(()) => {
 					Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })
 				}
 			},
-			super::super::NotFound::ERROR_ID => match ::bifrostlink::__private::decode_error(body.as_ref(), |__input| super::super::not_found::deserialize(__input)) {
+			super::super::NotFound::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| super::super::not_found::deserialize_bytes(__input)) {
 				::core::result::Result::Ok(__e) => Self::NotFound(__e),
 				::core::result::Result::Err(()) => {
 					Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })

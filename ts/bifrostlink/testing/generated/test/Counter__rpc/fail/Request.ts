@@ -8,15 +8,21 @@ export type Ty = {
 	msg: string;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$pstring_varu32.serialize(_0.msg, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$pstring_varu32.serialize_bytes(_0.msg, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_msg = pds$pstring_varu32.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_msg = pds$pstring_varu32.deserialize_bytes(input);
 	return { msg: f_msg };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$pstring_varu32.size_of(_0.msg);
+export function size_of_bytes(_0: Ty): number {
+	return pds$pstring_varu32.size_of_bytes(_0.msg);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

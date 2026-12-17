@@ -2,30 +2,37 @@
 // deno-fmt-ignore-file
 // deno-lint-ignore-file
 import * as pds$PipeFrame from "../../../PipeFrame.ts";
+import * as pds$ResourceId from "../../../ResourceId.ts";
 import * as pds$bool from "../../../bool.ts";
-import * as pds$varu64 from "../../../varu64.ts";
 import type { Input, Output } from "../../../../pds.ts";
 
 export type Ty = {
-	id: pds$varu64.Ty;
+	id: pds$ResourceId.Ty;
 	from_offerer: pds$bool.Ty;
 	frame: pds$PipeFrame.Ty;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$varu64.serialize(_0.id, output);
-	pds$bool.serialize(_0.from_offerer, output);
-	pds$PipeFrame.serialize(_0.frame, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$ResourceId.serialize_bytes(_0.id, output);
+	pds$bool.serialize_bytes(_0.from_offerer, output);
+	pds$PipeFrame.serialize_bytes(_0.frame, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_id = pds$varu64.deserialize(input);
-	const f_from_offerer = pds$bool.deserialize(input);
-	const f_frame = pds$PipeFrame.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_id = pds$ResourceId.deserialize_bytes(input);
+	const f_from_offerer = pds$bool.deserialize_bytes(input);
+	const f_frame = pds$PipeFrame.deserialize_bytes(input);
 	return { id: f_id, from_offerer: f_from_offerer, frame: f_frame };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$varu64.size_of(_0.id) + pds$bool.size_of(_0.from_offerer) +
-		pds$PipeFrame.size_of(_0.frame);
+export function size_of_bytes(_0: Ty): number {
+	return pds$ResourceId.size_of_bytes(_0.id) +
+		pds$bool.size_of_bytes(_0.from_offerer) +
+		pds$PipeFrame.size_of_bytes(_0.frame);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

@@ -9,24 +9,29 @@ pub struct HeaderFlagsValueResponse {
 	pub b: super::HeaderFlagsValueResponseReserved,
 }
 
-pub fn serialize(_0: &Ty, output: &mut Output) -> Result<()> {
-	super::response_status_kind::serialize(&_0.a, output)?;
-	super::header_flags_value_response_reserved::serialize(&_0.b, output)?;
+pub fn serialize_bits(_0: &Ty, output: &mut Output) -> Result<()> {
+	super::response_status_kind::serialize_bits(&_0.a, output)?;
+	super::header_flags_value_response_reserved::serialize_bits(&_0.b, output)?;
 	Ok(())
 }
 
-pub fn deserialize(input: &mut Input) -> Result<Ty> {
-	let f_status = super::response_status_kind::deserialize(input)?;
-	let f_reserved = super::header_flags_value_response_reserved::deserialize(input)?;
+pub fn deserialize_bits(input: &mut Input) -> Result<Ty> {
+	let f_status = super::response_status_kind::deserialize_bits(input)?;
+	let f_reserved = super::header_flags_value_response_reserved::deserialize_bits(input)?;
 	Ok(Ty {
 		a: f_status,
 		b: f_reserved,
 	})
 }
 
-pub fn size_of(_0: &Ty) -> usize {
-	super::response_status_kind::size_of(&_0.a)
-		+ super::header_flags_value_response_reserved::size_of(&_0.b)
+pub fn size_of_bits(_0: &Ty) -> usize {
+	super::response_status_kind::size_of_bits(&_0.a)
+		+ super::header_flags_value_response_reserved::size_of_bits(&_0.b)
 }
+
+pub use self::{
+	deserialize_bits as deserialize, serialize_bits as serialize,
+	size_of_bits as size_of,
+};
 
 pub type Ty = HeaderFlagsValueResponse;

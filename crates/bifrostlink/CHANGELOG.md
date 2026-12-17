@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.6.7] 2026-12-17
+
+### Other changes
+
+- refactor: Implement features in pds2
+
 ## [v0.6.6] 2026-12-16
 
 ### Added features

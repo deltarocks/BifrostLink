@@ -10,17 +10,24 @@ export type Ty = {
 	count: pds$varu64.Ty;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$pstring_varu32.serialize(_0.label, output);
-	pds$varu64.serialize(_0.count, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$pstring_varu32.serialize_bytes(_0.label, output);
+	pds$varu64.serialize_bytes(_0.count, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_label = pds$pstring_varu32.deserialize(input);
-	const f_count = pds$varu64.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_label = pds$pstring_varu32.deserialize_bytes(input);
+	const f_count = pds$varu64.deserialize_bytes(input);
 	return { label: f_label, count: f_count };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$pstring_varu32.size_of(_0.label) + pds$varu64.size_of(_0.count);
+export function size_of_bytes(_0: Ty): number {
+	return pds$pstring_varu32.size_of_bytes(_0.label) +
+		pds$varu64.size_of_bytes(_0.count);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

@@ -16,20 +16,20 @@ export type Ty = {
 	e: pds$HeaderFlags_Value_request_reserved.Ty;
 };
 
-export function serialize(_0: Ty, output: bits.Output): void {
-	pds$HeaderFlags_Value_request_target.serialize(_0.a, output);
-	pds$HeaderFlags_Value_request_has_rid.serialize(_0.b, output);
-	pds$HeaderFlags_Value_request_has_credits.serialize(_0.c, output);
-	pds$HeaderFlags_Value_request_track_promise.serialize(_0.d, output);
-	pds$HeaderFlags_Value_request_reserved.serialize(_0.e, output);
+export function serialize_bits(_0: Ty, output: bits.Output): void {
+	pds$HeaderFlags_Value_request_target.serialize_bits(_0.a, output);
+	pds$HeaderFlags_Value_request_has_rid.serialize_bits(_0.b, output);
+	pds$HeaderFlags_Value_request_has_credits.serialize_bits(_0.c, output);
+	pds$HeaderFlags_Value_request_track_promise.serialize_bits(_0.d, output);
+	pds$HeaderFlags_Value_request_reserved.serialize_bits(_0.e, output);
 }
 
-export function deserialize(input: bits.Input): Ty {
-	const f_target = pds$HeaderFlags_Value_request_target.deserialize(input);
-	const f_has_rid = pds$HeaderFlags_Value_request_has_rid.deserialize(input);
-	const f_has_credits = pds$HeaderFlags_Value_request_has_credits.deserialize(input);
-	const f_track_promise = pds$HeaderFlags_Value_request_track_promise.deserialize(input);
-	const f_reserved = pds$HeaderFlags_Value_request_reserved.deserialize(input);
+export function deserialize_bits(input: bits.Input): Ty {
+	const f_target = pds$HeaderFlags_Value_request_target.deserialize_bits(input);
+	const f_has_rid = pds$HeaderFlags_Value_request_has_rid.deserialize_bits(input);
+	const f_has_credits = pds$HeaderFlags_Value_request_has_credits.deserialize_bits(input);
+	const f_track_promise = pds$HeaderFlags_Value_request_track_promise.deserialize_bits(input);
+	const f_reserved = pds$HeaderFlags_Value_request_reserved.deserialize_bits(input);
 	return {
 		a: f_target,
 		b: f_has_rid,
@@ -39,10 +39,16 @@ export function deserialize(input: bits.Input): Ty {
 	};
 }
 
-export function size_of(_0: Ty): number {
-	return pds$HeaderFlags_Value_request_target.size_of(_0.a) +
-		pds$HeaderFlags_Value_request_has_rid.size_of(_0.b) +
-		pds$HeaderFlags_Value_request_has_credits.size_of(_0.c) +
-		pds$HeaderFlags_Value_request_track_promise.size_of(_0.d) +
-		pds$HeaderFlags_Value_request_reserved.size_of(_0.e);
+export function size_of_bits(_0: Ty): number {
+	return pds$HeaderFlags_Value_request_target.size_of_bits(_0.a) +
+		pds$HeaderFlags_Value_request_has_rid.size_of_bits(_0.b) +
+		pds$HeaderFlags_Value_request_has_credits.size_of_bits(_0.c) +
+		pds$HeaderFlags_Value_request_track_promise.size_of_bits(_0.d) +
+		pds$HeaderFlags_Value_request_reserved.size_of_bits(_0.e);
 }
+
+export {
+	deserialize_bits as deserialize,
+	serialize_bits as serialize,
+	size_of_bits as size_of,
+};

@@ -17,56 +17,6 @@ pub enum ResponseStatus<'i> {
 	StreamFailed(super::RpcFailure<'i>),
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	match _0 {
-		Ty::Ok(__v) => super::rest_buffer::serialize(__v, output),
-		Ty::Thrown(__v) => super::thrown_error::serialize(__v, output),
-		Ty::Failed(__v) => super::rpc_failure::serialize(__v, output),
-		Ty::Item(__v) => super::rest_buffer::serialize(__v, output),
-		Ty::StreamEnd => Ok(()),
-		Ty::StreamThrown(__v) => super::thrown_error::serialize(__v, output),
-		Ty::StreamFailed(__v) => super::rpc_failure::serialize(__v, output),
-	}
-}
-
-pub fn deserialize<'i>(input: &mut Input<'i>, args: Args<'_>) -> Result<Ty<'i>> {
-	let __tag = args.tag;
-	if *__tag == super::super::ResponseStatusKind::Ok {
-		return Ok(Ty::Ok(super::rest_buffer::deserialize(input)?));
-	}
-	if *__tag == super::super::ResponseStatusKind::Thrown {
-		return Ok(Ty::Thrown(super::thrown_error::deserialize(input)?));
-	}
-	if *__tag == super::super::ResponseStatusKind::Failed {
-		return Ok(Ty::Failed(super::rpc_failure::deserialize(input)?));
-	}
-	if *__tag == super::super::ResponseStatusKind::Item {
-		return Ok(Ty::Item(super::rest_buffer::deserialize(input)?));
-	}
-	if *__tag == super::super::ResponseStatusKind::StreamEnd {
-		return Ok(Ty::StreamEnd);
-	}
-	if *__tag == super::super::ResponseStatusKind::StreamThrown {
-		return Ok(Ty::StreamThrown(super::thrown_error::deserialize(input)?));
-	}
-	if *__tag == super::super::ResponseStatusKind::StreamFailed {
-		return Ok(Ty::StreamFailed(super::rpc_failure::deserialize(input)?));
-	}
-	Err(Error::InvalidValue)
-}
-
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	match _0 {
-		Ty::Ok(__v) => super::rest_buffer::size_of(__v),
-		Ty::Thrown(__v) => super::thrown_error::size_of(__v),
-		Ty::Failed(__v) => super::rpc_failure::size_of(__v),
-		Ty::Item(__v) => super::rest_buffer::size_of(__v),
-		Ty::StreamEnd => 0,
-		Ty::StreamThrown(__v) => super::thrown_error::size_of(__v),
-		Ty::StreamFailed(__v) => super::rpc_failure::size_of(__v),
-	}
-}
-
 pub fn name<'i>(_0: &Ty<'i>) -> &'static str {
 	match _0 {
 		Ty::Ok(_) => "ok",
@@ -79,7 +29,7 @@ pub fn name<'i>(_0: &Ty<'i>) -> &'static str {
 	}
 }
 
-pub fn debug_assert_tag<'i>(_0: &Ty<'i>, __tag: &super::super::ResponseStatusKind) {
+pub fn debug_assert_tag<'i>(_0: &Ty<'i>, __tag: &super::ResponseStatusKind) {
 	debug_assert!(
 		match _0 {
 			Ty::Ok(_) => *__tag == super::super::ResponseStatusKind::Ok,
@@ -94,7 +44,7 @@ pub fn debug_assert_tag<'i>(_0: &Ty<'i>, __tag: &super::super::ResponseStatusKin
 	);
 }
 
-pub fn virtual_tag<'i>(_0: &Ty<'i>) -> super::super::ResponseStatusKind {
+pub fn virtual_tag<'i>(_0: &Ty<'i>) -> super::ResponseStatusKind {
 	match _0 {
 		Ty::Ok(_) => super::super::ResponseStatusKind::Ok,
 		Ty::Thrown(_) => super::super::ResponseStatusKind::Thrown,
@@ -106,20 +56,59 @@ pub fn virtual_tag<'i>(_0: &Ty<'i>) -> super::super::ResponseStatusKind {
 	}
 }
 
-pub fn view<'i>(_0: &'i super::super::ResponseStatus) -> Ty<'i> {
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
 	match _0 {
-		super::super::ResponseStatus::Ok(__v) => Ty::Ok(super::rest_buffer::view(__v)),
-		super::super::ResponseStatus::Thrown(__v) => Ty::Thrown(super::thrown_error::view(__v)),
-		super::super::ResponseStatus::Failed(__v) => Ty::Failed(super::rpc_failure::view(__v)),
-		super::super::ResponseStatus::Item(__v) => Ty::Item(super::rest_buffer::view(__v)),
-		super::super::ResponseStatus::StreamEnd => Ty::StreamEnd,
-		super::super::ResponseStatus::StreamThrown(__v) => {
-			Ty::StreamThrown(super::thrown_error::view(__v))
-		}
-		super::super::ResponseStatus::StreamFailed(__v) => {
-			Ty::StreamFailed(super::rpc_failure::view(__v))
-		}
+		Ty::Ok(__v) => super::rest_buffer::serialize_bytes(__v, output),
+		Ty::Thrown(__v) => super::thrown_error::serialize_bytes(__v, output),
+		Ty::Failed(__v) => super::rpc_failure::serialize_bytes(__v, output),
+		Ty::Item(__v) => super::rest_buffer::serialize_bytes(__v, output),
+		Ty::StreamEnd => Ok(()),
+		Ty::StreamThrown(__v) => super::thrown_error::serialize_bytes(__v, output),
+		Ty::StreamFailed(__v) => super::rpc_failure::serialize_bytes(__v, output),
 	}
 }
+
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>, args: Args<'_>) -> Result<Ty<'i>> {
+	let __tag = args.tag;
+	if *__tag == super::super::ResponseStatusKind::Ok {
+		return Ok(Ty::Ok(super::rest_buffer::deserialize_bytes(input)?));
+	}
+	if *__tag == super::super::ResponseStatusKind::Thrown {
+		return Ok(Ty::Thrown(super::thrown_error::deserialize_bytes(input)?));
+	}
+	if *__tag == super::super::ResponseStatusKind::Failed {
+		return Ok(Ty::Failed(super::rpc_failure::deserialize_bytes(input)?));
+	}
+	if *__tag == super::super::ResponseStatusKind::Item {
+		return Ok(Ty::Item(super::rest_buffer::deserialize_bytes(input)?));
+	}
+	if *__tag == super::super::ResponseStatusKind::StreamEnd {
+		return Ok(Ty::StreamEnd);
+	}
+	if *__tag == super::super::ResponseStatusKind::StreamThrown {
+		return Ok(Ty::StreamThrown(super::thrown_error::deserialize_bytes(input)?));
+	}
+	if *__tag == super::super::ResponseStatusKind::StreamFailed {
+		return Ok(Ty::StreamFailed(super::rpc_failure::deserialize_bytes(input)?));
+	}
+	Err(Error::InvalidValue)
+}
+
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	match _0 {
+		Ty::Ok(__v) => super::rest_buffer::size_of_bytes(__v),
+		Ty::Thrown(__v) => super::thrown_error::size_of_bytes(__v),
+		Ty::Failed(__v) => super::rpc_failure::size_of_bytes(__v),
+		Ty::Item(__v) => super::rest_buffer::size_of_bytes(__v),
+		Ty::StreamEnd => 0,
+		Ty::StreamThrown(__v) => super::thrown_error::size_of_bytes(__v),
+		Ty::StreamFailed(__v) => super::rpc_failure::size_of_bytes(__v),
+	}
+}
+
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = ResponseStatus<'i>;

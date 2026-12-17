@@ -6,15 +6,15 @@ import { type Input, type Output, PdsError } from "../pds.ts";
 
 export type Ty = Uint32Array;
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$varu32.serialize(_0.length, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$varu32.serialize_bytes(_0.length, output);
 	for (const e of _0) {
-		pds$varu32.serialize(e, output);
+		pds$varu32.serialize_bytes(e, output);
 	}
 }
 
-export function deserialize(input: Input): Ty {
-	const count = Number(pds$varu32.deserialize(input));
+export function deserialize_bytes(input: Input): Ty {
+	const count = Number(pds$varu32.deserialize_bytes(input));
 	if (!Number.isSafeInteger(count) || count < 0) {
 		throw new PdsError("InvalidValue", "invalid length");
 	}
@@ -23,15 +23,21 @@ export function deserialize(input: Input): Ty {
 	}
 	const out = new Uint32Array(count);
 	for (let i = 0; i < count; i++) {
-		out[i] = pds$varu32.deserialize(input);
+		out[i] = pds$varu32.deserialize_bytes(input);
 	}
 	return out;
 }
 
-export function size_of(_0: Ty): number {
-	let n = pds$varu32.size_of(_0.length);
+export function size_of_bytes(_0: Ty): number {
+	let n = pds$varu32.size_of_bytes(_0.length);
 	for (const e of _0) {
-		n += pds$varu32.size_of(e);
+		n += pds$varu32.size_of_bytes(e);
 	}
 	return n;
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

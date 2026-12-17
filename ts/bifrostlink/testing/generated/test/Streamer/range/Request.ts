@@ -10,17 +10,24 @@ export type Ty = {
 	fail_at: pds$varu64.Ty | null;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$varu64.serialize(_0.count, output);
-	pds$varu64_option.serialize(_0.fail_at, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$varu64.serialize_bytes(_0.count, output);
+	pds$varu64_option.serialize_bytes(_0.fail_at, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_count = pds$varu64.deserialize(input);
-	const f_fail_at = pds$varu64_option.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_count = pds$varu64.deserialize_bytes(input);
+	const f_fail_at = pds$varu64_option.deserialize_bytes(input);
 	return { count: f_count, fail_at: f_fail_at };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$varu64.size_of(_0.count) + pds$varu64_option.size_of(_0.fail_at);
+export function size_of_bytes(_0: Ty): number {
+	return pds$varu64.size_of_bytes(_0.count) +
+		pds$varu64_option.size_of_bytes(_0.fail_at);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

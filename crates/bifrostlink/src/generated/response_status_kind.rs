@@ -15,7 +15,7 @@ pub enum ResponseStatusKind {
 	StreamFailed,
 }
 
-pub fn serialize(_0: &Ty, output: &mut Output) -> Result<()> {
+pub fn serialize_bits(_0: &Ty, output: &mut Output) -> Result<()> {
 	match _0 {
 		Ty::Ok => write_bits(output, bits!("000")),
 		Ty::Thrown => write_bits(output, bits!("001")),
@@ -28,7 +28,7 @@ pub fn serialize(_0: &Ty, output: &mut Output) -> Result<()> {
 	Ok(())
 }
 
-pub fn deserialize(input: &mut Input) -> Result<Ty> {
+pub fn deserialize_bits(input: &mut Input) -> Result<Ty> {
 	Ok(match choose(input, &[
 		bits!("000"),
 		bits!("001"),
@@ -49,7 +49,7 @@ pub fn deserialize(input: &mut Input) -> Result<Ty> {
 	})
 }
 
-pub fn size_of(_0: &Ty) -> usize {
+pub fn size_of_bits(_0: &Ty) -> usize {
 	match _0 {
 		Ty::Ok => 3,
 		Ty::Thrown => 3,
@@ -60,5 +60,10 @@ pub fn size_of(_0: &Ty) -> usize {
 		Ty::StreamFailed => 3,
 	}
 }
+
+pub use self::{
+	deserialize_bits as deserialize, serialize_bits as serialize,
+	size_of_bits as size_of,
+};
 
 pub type Ty = ResponseStatusKind;

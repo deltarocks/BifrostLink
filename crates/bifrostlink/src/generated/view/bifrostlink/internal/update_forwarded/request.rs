@@ -4,23 +4,23 @@ use crate::pds::{Input, Output, Result};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request<'i> {
-	pub index: super::super::super::super::super::U16,
+	pub index: super::super::super::super::super::U16be,
 	pub rtt: super::super::super::super::super::Varu32,
 	pub path: super::super::super::super::AddressArrayInlineVaru32<'i>,
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::super::super::super::u16::serialize(&_0.index, output)?;
-	super::super::super::super::super::varu32::serialize(&_0.rtt, output)?;
-	super::super::super::super::address_array_inline_varu32::serialize(&_0.path, output)?;
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::super::super::super::super::u16be::serialize_bytes(&_0.index, output)?;
+	super::super::super::super::super::varu32::serialize_bytes(&_0.rtt, output)?;
+	super::super::super::super::address_array_inline_varu32::serialize_bytes(&_0.path, output)?;
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	input.expect(4)?;
-	let f_index = super::super::super::super::super::u16::deserialize(input)?;
-	let f_rtt = super::super::super::super::super::varu32::deserialize(input)?;
-	let f_path = super::super::super::super::address_array_inline_varu32::deserialize(input)?;
+	let f_index = super::super::super::super::super::u16be::deserialize_bytes(input)?;
+	let f_rtt = super::super::super::super::super::varu32::deserialize_bytes(input)?;
+	let f_path = super::super::super::super::address_array_inline_varu32::deserialize_bytes(input)?;
 	Ok(Ty {
 		index: f_index,
 		rtt: f_rtt,
@@ -28,18 +28,15 @@ pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	})
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::super::super::super::super::u16::size_of(&_0.index)
-		+ super::super::super::super::super::varu32::size_of(&_0.rtt)
-		+ super::super::super::super::address_array_inline_varu32::size_of(&_0.path)
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::super::super::super::super::u16be::size_of_bytes(&_0.index)
+		+ super::super::super::super::super::varu32::size_of_bytes(&_0.rtt)
+		+ super::super::super::super::address_array_inline_varu32::size_of_bytes(&_0.path)
 }
 
-pub fn view<'i>(_0: &'i super::super::super::super::super::bifrostlink::internal::update_forwarded::Request) -> Ty<'i> {
-	Ty {
-		index: ::core::clone::Clone::clone(&_0.index),
-		rtt: ::core::clone::Clone::clone(&_0.rtt),
-		path: super::super::super::super::address_array_inline_varu32::view(&_0.path),
-	}
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = Request<'i>;

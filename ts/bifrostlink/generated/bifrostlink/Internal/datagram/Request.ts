@@ -10,17 +10,24 @@ export type Ty = {
 	payload: pds$restBuffer.Ty;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$varu64.serialize(_0.channel, output);
-	pds$restBuffer.serialize(_0.payload, output);
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$varu64.serialize_bytes(_0.channel, output);
+	pds$restBuffer.serialize_bytes(_0.payload, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_channel = pds$varu64.deserialize(input);
-	const f_payload = pds$restBuffer.deserialize(input);
+export function deserialize_bytes(input: Input): Ty {
+	const f_channel = pds$varu64.deserialize_bytes(input);
+	const f_payload = pds$restBuffer.deserialize_bytes(input);
 	return { channel: f_channel, payload: f_payload };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$varu64.size_of(_0.channel) + pds$restBuffer.size_of(_0.payload);
+export function size_of_bytes(_0: Ty): number {
+	return pds$varu64.size_of_bytes(_0.channel) +
+		pds$restBuffer.size_of_bytes(_0.payload);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

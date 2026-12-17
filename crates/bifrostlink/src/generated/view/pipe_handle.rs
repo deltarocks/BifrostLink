@@ -4,23 +4,23 @@ use crate::pds::{Input, Output, Result};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipeHandle<'i> {
-	pub id: super::super::Varu64,
+	pub id: super::ResourceId,
 	pub hint: super::PstringVaru32<'i>,
 	pub candidates: super::PipeCandidateArrayInlineVaru32<'i>,
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::varu64::serialize(&_0.id, output)?;
-	super::pstring_varu32::serialize(&_0.hint, output)?;
-	super::pipe_candidate_array_inline_varu32::serialize(&_0.candidates, output)?;
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::resource_id::serialize_bytes(&_0.id, output)?;
+	super::pstring_varu32::serialize_bytes(&_0.hint, output)?;
+	super::pipe_candidate_array_inline_varu32::serialize_bytes(&_0.candidates, output)?;
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	input.expect(3)?;
-	let f_id = super::super::varu64::deserialize(input)?;
-	let f_hint = super::pstring_varu32::deserialize(input)?;
-	let f_candidates = super::pipe_candidate_array_inline_varu32::deserialize(input)?;
+	let f_id = super::resource_id::deserialize_bytes(input)?;
+	let f_hint = super::pstring_varu32::deserialize_bytes(input)?;
+	let f_candidates = super::pipe_candidate_array_inline_varu32::deserialize_bytes(input)?;
 	Ok(Ty {
 		id: f_id,
 		hint: f_hint,
@@ -28,18 +28,15 @@ pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	})
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::super::varu64::size_of(&_0.id)
-		+ super::pstring_varu32::size_of(&_0.hint)
-		+ super::pipe_candidate_array_inline_varu32::size_of(&_0.candidates)
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::resource_id::size_of_bytes(&_0.id)
+		+ super::pstring_varu32::size_of_bytes(&_0.hint)
+		+ super::pipe_candidate_array_inline_varu32::size_of_bytes(&_0.candidates)
 }
 
-pub fn view<'i>(_0: &'i super::super::PipeHandle) -> Ty<'i> {
-	Ty {
-		id: ::core::clone::Clone::clone(&_0.id),
-		hint: super::pstring_varu32::view(&_0.hint),
-		candidates: super::pipe_candidate_array_inline_varu32::view(&_0.candidates),
-	}
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = PipeHandle<'i>;

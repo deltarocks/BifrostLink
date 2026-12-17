@@ -3,21 +3,27 @@
 // deno-lint-ignore-file
 import type * as pds$varu64 from "../../../varu64.ts";
 import * as pds$varu64_resource_array_inline_varu32 from "../../../varu64_resource_array_inline_varu32.ts";
-import type { Input, Output, Resource } from "../../../../pds.ts";
+import type { DecodeInput, EncodeOutput, Input, Output, Resource } from "../../../../pds.ts";
 
 export type Ty = {
 	res: Array<Resource<pds$varu64.Ty>>;
 };
 
-export function serialize(_0: Ty, output: Output): void {
-	pds$varu64_resource_array_inline_varu32.serialize(_0.res, output);
+export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
+	pds$varu64_resource_array_inline_varu32.serialize_bytes(_0.res, output);
 }
 
-export function deserialize(input: Input): Ty {
-	const f_res = pds$varu64_resource_array_inline_varu32.deserialize(input);
+export function deserialize_bytes(input: Input & DecodeInput): Ty {
+	const f_res = pds$varu64_resource_array_inline_varu32.deserialize_bytes(input);
 	return { res: f_res };
 }
 
-export function size_of(_0: Ty): number {
-	return pds$varu64_resource_array_inline_varu32.size_of(_0.res);
+export function size_of_bytes(_0: Ty, context: EncodeOutput): number {
+	return pds$varu64_resource_array_inline_varu32.size_of_bytes(_0.res, context);
 }
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

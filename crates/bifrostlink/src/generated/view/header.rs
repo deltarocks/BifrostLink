@@ -8,14 +8,14 @@ pub struct Header<'i> {
 	pub body: super::HeaderBody<'i>,
 }
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::header_flags::serialize(
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::header_flags::serialize_bytes(
 		&match &_0.body {
 			super::HeaderBody::Request(b_r) => super::super::HeaderFlagsValue::A(super::super::HeaderFlagsValueRequest {
-				a: super::super::header_body_request_target::virtual_tag(&b_r.target),
-				b: super::super::header_body_request_rid::virtual_tag(&b_r.rid),
-				c: super::super::header_body_request_stream_credits::virtual_tag(&b_r.stream_credits),
-				d: super::super::header_body_request_track_promise::virtual_tag(&b_r.track_promise),
+				a: super::header_body_request_target::virtual_tag(&b_r.target),
+				b: super::header_body_request_rid::virtual_tag(&b_r.rid),
+				c: super::header_body_request_stream_credits::virtual_tag(&b_r.stream_credits),
+				d: super::track_promise::virtual_tag(&b_r.track_promise),
 				e: (),
 			}),
 			super::HeaderBody::Response(b_r) => super::super::HeaderFlagsValue::B(super::super::HeaderFlagsValueResponse {
@@ -25,22 +25,21 @@ pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
 		},
 		output,
 	)?;
-	super::header_body::serialize(&_0.body, output)?;
+	super::header_body::serialize_bytes(&_0.body, output)?;
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
-	input.expect(1)?;
-	let f_flags = super::super::header_flags::deserialize(input)?;
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+	let f_flags = super::header_flags::deserialize_bytes(input)?;
 	let f_body =
-		super::header_body::deserialize(input, super::header_body::Args { flags: &f_flags })?;
+		super::header_body::deserialize_bytes(input, super::header_body::Args { flags: &f_flags })?;
 	debug_assert!(
 		f_flags == match &f_body {
 			super::HeaderBody::Request(b_r) => super::super::HeaderFlagsValue::A(super::super::HeaderFlagsValueRequest {
-				a: super::super::header_body_request_target::virtual_tag(&b_r.target),
-				b: super::super::header_body_request_rid::virtual_tag(&b_r.rid),
-				c: super::super::header_body_request_stream_credits::virtual_tag(&b_r.stream_credits),
-				d: super::super::header_body_request_track_promise::virtual_tag(&b_r.track_promise),
+				a: super::header_body_request_target::virtual_tag(&b_r.target),
+				b: super::header_body_request_rid::virtual_tag(&b_r.rid),
+				c: super::header_body_request_stream_credits::virtual_tag(&b_r.stream_credits),
+				d: super::track_promise::virtual_tag(&b_r.track_promise),
 				e: (),
 			}),
 			super::HeaderBody::Response(b_r) => super::super::HeaderFlagsValue::B(super::super::HeaderFlagsValueResponse {
@@ -53,13 +52,13 @@ pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
 	Ok(Ty { body: f_body })
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	super::super::header_flags::size_of(&match &_0.body {
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	super::header_flags::size_of_bytes(&match &_0.body {
 		super::HeaderBody::Request(b_r) => super::super::HeaderFlagsValue::A(super::super::HeaderFlagsValueRequest {
-			a: super::super::header_body_request_target::virtual_tag(&b_r.target),
-			b: super::super::header_body_request_rid::virtual_tag(&b_r.rid),
-			c: super::super::header_body_request_stream_credits::virtual_tag(&b_r.stream_credits),
-			d: super::super::header_body_request_track_promise::virtual_tag(&b_r.track_promise),
+			a: super::header_body_request_target::virtual_tag(&b_r.target),
+			b: super::header_body_request_rid::virtual_tag(&b_r.rid),
+			c: super::header_body_request_stream_credits::virtual_tag(&b_r.stream_credits),
+			d: super::track_promise::virtual_tag(&b_r.track_promise),
 			e: (),
 		}),
 		super::HeaderBody::Response(b_r) => super::super::HeaderFlagsValue::B(super::super::HeaderFlagsValueResponse {
@@ -67,19 +66,12 @@ pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
 			b: (),
 		}),
 	})
-		+ super::header_body::size_of(&_0.body)
+		+ super::header_body::size_of_bytes(&_0.body)
 }
 
-pub fn view<'i>(_0: &'i super::super::Header) -> Ty<'i> {
-	Ty {
-		body: super::header_body::view(&_0.body),
-	}
-}
-
-pub fn into_view<'i>(_0: &'i mut super::super::Header) -> Ty<'i> {
-	Ty {
-		body: super::header_body::into_view(&mut _0.body),
-	}
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
 
 pub type Ty<'i> = Header<'i>;

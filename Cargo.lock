@@ -67,7 +67,7 @@ checksum = "ba73fde82d895a41b0f864a3657264424d9804474e343edc5ca2a4a804218736"
 
 [[package]]
 name = "bifrostlink"
-version = "0.6.6"
+version = "0.6.7"
 dependencies = [
  "bytes",
  "futures",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "bifrostlink-ports"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "bifrostlink",
  "bytes",
@@ -548,19 +548,20 @@ checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
 
 [[package]]
 name = "pds-bits-runtime"
-version = "0.2.2"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c93dbc612c63a3dc0d5b069aa7a2cd7072a925d3b3de64f466b5a42d073e9f5f"
+checksum = "8fc17a0cf271440950e8e4477d2300fd20ff6110812c9ccb19368a99a1eba1fe"
 dependencies = [
  "pds-bytes-runtime",
 ]
 
 [[package]]
 name = "pds-bytes-runtime"
-version = "0.2.2"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0158ee8c21d3a9209d502e5f443c6928015500f850e6be2b712eb09ee171a9dc"
+checksum = "fe48bcc153ad7c5d53a9641c3aef0f8a5d42dd455e25f681fda304dfa1a395cd"
 dependencies = [
+ "bytes",
  "psm",
 ]
 

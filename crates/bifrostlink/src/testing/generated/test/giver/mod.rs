@@ -37,12 +37,12 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::GIVE,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::give::Request {
 							res: __0,
-						}) = __call.decode(self::give::request::deserialize)
+						}) = __call.decode(self::give::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -57,12 +57,12 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::GIVE_MANY,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let ::core::result::Result::Ok(self::give_many::Request {
 							res: __0,
-						}) = __call.decode(self::give_many::request::deserialize)
+						}) = __call.decode(self::give_many::request::deserialize_bytes)
 						else {
 							return;
 						};
@@ -110,7 +110,7 @@ impl<C: ::bifrostlink::Config> Client<C> {
 		let __request = self::give::Request { res };
 		self.remote
 			.__notify(SERVICE_ID, method::GIVE, |__output| {
-				self::give::request::serialize(&__request, __output)
+				self::give::request::serialize_bytes(&__request, __output)
 			})
 	}
 
@@ -121,7 +121,7 @@ impl<C: ::bifrostlink::Config> Client<C> {
 		let __request = self::give_many::Request { res };
 		self.remote
 			.__notify(SERVICE_ID, method::GIVE_MANY, |__output| {
-				self::give_many::request::serialize(&__request, __output)
+				self::give_many::request::serialize_bytes(&__request, __output)
 			})
 	}
 }

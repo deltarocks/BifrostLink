@@ -3,13 +3,14 @@ use std::hash::Hash;
 use bytes::{Bytes, BytesMut};
 
 use crate::error::RpcError;
+pub use crate::generated::RequestId;
 use crate::generated::view::{
 	Header, HeaderBody, HeaderBodyRequest, HeaderBodyResponse, ResponseStatus, RpcFailure,
 	ThrownError, header,
 };
 use crate::generated::{
-	HeaderBodyRequestRid, HeaderBodyRequestStreamCredits, HeaderBodyRequestTarget,
-	HeaderBodyRequestTrackPromise, PromiseRef,
+	HeaderBodyRequestRid, HeaderBodyRequestStreamCredits, HeaderBodyRequestTarget, PromiseRef,
+	TrackPromise,
 };
 use crate::link::PEER;
 use crate::outbox::{Lane, flow_of};
@@ -21,9 +22,6 @@ pub struct OutgoingMessage<Address> {
 	pub(crate) to: Address,
 	pub(crate) message: Bytes,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RequestId(pub u64);
 
 const UNSTAMPED: [u8; 2] = PEER.to_be_bytes();
 
@@ -39,29 +37,24 @@ pub(crate) fn request<A: AddressT>(
 	method: u32,
 	rid: Option<&RequestId>,
 	stream_credits: Option<u32>,
-	track_promise: bool,
+	track_promise: TrackPromise,
 	body: &[u8],
 ) -> OutgoingMessage<A> {
 	let target = match target {
 		CallTarget::Service(service) => HeaderBodyRequestTarget::Service(*service),
-		CallTarget::Cap(id) => HeaderBodyRequestTarget::Cap(id.0),
+		CallTarget::Cap(id) => HeaderBodyRequestTarget::Cap(*id),
 		CallTarget::Promise { rid, path } => HeaderBodyRequestTarget::Promise(PromiseRef {
-			rid: rid.0,
+			rid: rid.clone(),
 			path: path.clone(),
 		}),
 	};
 	let rid = match rid {
-		Some(r) => HeaderBodyRequestRid::Some(r.0),
+		Some(r) => HeaderBodyRequestRid::Some(r.clone()),
 		None => HeaderBodyRequestRid::None,
 	};
 	let stream_credits = match stream_credits {
 		Some(c) => HeaderBodyRequestStreamCredits::Some(c),
 		None => HeaderBodyRequestStreamCredits::None,
-	};
-	let track_promise = if track_promise {
-		HeaderBodyRequestTrackPromise::Yes
-	} else {
-		HeaderBodyRequestTrackPromise::No
 	};
 	OutgoingMessage {
 		to: receiver.clone(),
@@ -89,7 +82,7 @@ pub(crate) fn response<A: AddressT>(
 		to: to.clone(),
 		message: envelope(&Header {
 			body: HeaderBody::Response(HeaderBodyResponse {
-				rid: rid.0,
+				rid: rid.clone(),
 				from: &UNSTAMPED,
 				to: &UNSTAMPED,
 				status: status.clone(),

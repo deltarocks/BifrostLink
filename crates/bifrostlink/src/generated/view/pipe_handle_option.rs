@@ -4,30 +4,31 @@ use crate::pds::{Input, Output, Result};
 
 pub type Ty<'i> = Option<super::PipeHandle<'i>>;
 
-pub fn serialize<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
-	super::super::bool::serialize(&_0.is_some(), output)?;
+pub fn serialize_bytes<'i>(_0: &Ty<'i>, output: &mut Output) -> Result<()> {
+	super::super::bool::serialize_bytes(&_0.is_some(), output)?;
 	if let Some(v) = _0 {
-		super::pipe_handle::serialize(v, output)?;
+		super::pipe_handle::serialize_bytes(v, output)?;
 	}
 	Ok(())
 }
 
-pub fn deserialize<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
-	Ok(if super::super::bool::deserialize(input)? {
-		Some(super::pipe_handle::deserialize(input)?)
+pub fn deserialize_bytes<'i>(input: &mut Input<'i>) -> Result<Ty<'i>> {
+	Ok(if super::super::bool::deserialize_bytes(input)? {
+		Some(super::pipe_handle::deserialize_bytes(input)?)
 	} else {
 		None
 	})
 }
 
-pub fn size_of<'i>(_0: &Ty<'i>) -> usize {
-	let mut n = super::super::bool::size_of(&_0.is_some());
+pub fn size_of_bytes<'i>(_0: &Ty<'i>) -> usize {
+	let mut n = super::super::bool::size_of_bytes(&_0.is_some());
 	if let Some(v) = _0 {
-		n += super::pipe_handle::size_of(v);
+		n += super::pipe_handle::size_of_bytes(v);
 	}
 	n
 }
 
-pub fn view<'i>(_0: &'i super::super::PipeHandleOption) -> Ty<'i> {
-	_0.as_ref().map(|v| super::pipe_handle::view(v))
-}
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

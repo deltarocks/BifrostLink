@@ -66,21 +66,21 @@ impl ::core::convert::From<super::Error> for Error {
 
 impl Error {
 	#[doc(hidden)]
-	pub fn __into_wire(self) -> ::bifrostlink::__private::HandlerError {
+	pub fn __into_wire(self) -> ::bifrostlink::pds::HandlerError {
 		match self {
-			Self::Denied(__e) => ::bifrostlink::__private::HandlerError::thrown(
+			Self::Denied(__e) => ::bifrostlink::pds::HandlerError::thrown(
 				super::Denied::ERROR_ID,
 				super::Denied::ERROR_NAME,
 				&__e,
-				|__v, __output| super::denied::serialize(__v, __output),
+				|__v, __output| super::denied::serialize_bytes(__v, __output),
 			),
-			Self::IoFailed(__e) => ::bifrostlink::__private::HandlerError::thrown(
+			Self::IoFailed(__e) => ::bifrostlink::pds::HandlerError::thrown(
 				super::IoFailed::ERROR_ID,
 				super::IoFailed::ERROR_NAME,
 				&__e,
-				|__v, __output| super::io_failed::serialize(__v, __output),
+				|__v, __output| super::io_failed::serialize_bytes(__v, __output),
 			),
-			Self::Rpc(__e) => ::bifrostlink::__private::HandlerError::Rpc(__e),
+			Self::Rpc(__e) => ::bifrostlink::pds::HandlerError::Rpc(__e),
 		}
 	}
 
@@ -89,16 +89,16 @@ impl Error {
 		id: u32,
 		name: ::std::string::String,
 		message: ::std::string::String,
-		body: ::bifrostlink::__private::Bytes,
+		body: ::bifrostlink::pds::Bytes,
 	) -> Self {
 		match id {
-			super::Denied::ERROR_ID => match ::bifrostlink::__private::decode_error(body.as_ref(), |__input| super::denied::deserialize(__input)) {
+			super::Denied::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| super::denied::deserialize_bytes(__input)) {
 				::core::result::Result::Ok(__e) => Self::Denied(__e),
 				::core::result::Result::Err(()) => {
 					Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })
 				}
 			},
-			super::IoFailed::ERROR_ID => match ::bifrostlink::__private::decode_error(body.as_ref(), |__input| super::io_failed::deserialize(__input)) {
+			super::IoFailed::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| super::io_failed::deserialize_bytes(__input)) {
 				::core::result::Result::Ok(__e) => Self::IoFailed(__e),
 				::core::result::Result::Err(()) => {
 					Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })
@@ -184,14 +184,14 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 			rpc.__register_stream(
 				SERVICE_ID,
 				method::RANGE,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>, __sink: ::bifrostlink::__private::RawSink<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>, __sink: ::bifrostlink::pds::RawSink<C>| {
 					let __this = __this.clone();
 					async move {
 						let self::range::Request {
 							count: __0,
 							fail_at: __1,
-						} = __call.decode(self::range::request::deserialize)?;
-						let __sink = ::bifrostlink::__private::into_response_sink(__sink, |__v, __output| self::range::response::serialize(__v, __output));
+						} = __call.decode(self::range::request::deserialize_bytes)?;
+						let __sink = ::bifrostlink::pds::into_response_sink(__sink, |__v, __output| self::range::response::serialize_bytes(__v, __output));
 						__this.range(__from, __0, __1, __sink).await.map_err(self::range::Error::__into_wire)
 					}
 				},
@@ -203,15 +203,15 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::SUM,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let self::sum::Request {
 							values: __0,
-						} = __call.decode(self::sum::request::deserialize)?;
+						} = __call.decode(self::sum::request::deserialize_bytes)?;
 						let __response = __this.sum(__from, __0).await.map_err(self::sum::Error::__into_wire)?;
 						__call.encode(|__output| {
-							self::sum::response::serialize(&__response, __output)
+							self::sum::response::serialize_bytes(&__response, __output)
 						})
 					}
 				},
@@ -222,13 +222,13 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 			rpc.__register_stream(
 				SERVICE_ID,
 				method::ECHO_STREAM,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>, __sink: ::bifrostlink::__private::RawSink<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>, __sink: ::bifrostlink::pds::RawSink<C>| {
 					let __this = __this.clone();
 					async move {
 						let self::echo_stream::Request {
 							values: __0,
-						} = __call.decode(self::echo_stream::request::deserialize)?;
-						let __sink = ::bifrostlink::__private::into_response_sink(__sink, |__v, __output| self::echo_stream::response::serialize(__v, __output));
+						} = __call.decode(self::echo_stream::request::deserialize_bytes)?;
+						let __sink = ::bifrostlink::pds::into_response_sink(__sink, |__v, __output| self::echo_stream::response::serialize_bytes(__v, __output));
 						__this.echo_stream(__from, __0, __sink).await.map_err(self::echo_stream::Error::__into_wire)
 					}
 				},
@@ -240,15 +240,15 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::REJECT_EARLY,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let self::reject_early::Request {
 							values: __0,
-						} = __call.decode(self::reject_early::request::deserialize)?;
+						} = __call.decode(self::reject_early::request::deserialize_bytes)?;
 						let __response = __this.reject_early(__from, __0).await.map_err(self::reject_early::Error::__into_wire)?;
 						__call.encode(|__output| {
-							self::reject_early::response::serialize(&__response, __output)
+							self::reject_early::response::serialize_bytes(&__response, __output)
 						})
 					}
 				},
@@ -260,16 +260,16 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 				SERVICE_ID,
 				method::LABELED_STREAM,
 				false,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						let self::labeled_stream::Request {
 							label: __0,
 							count: __1,
-						} = __call.decode(self::labeled_stream::request::deserialize)?;
+						} = __call.decode(self::labeled_stream::request::deserialize_bytes)?;
 						let __response = __this.labeled_stream(__from, __0, __1).await.map_err(self::labeled_stream::Error::__into_wire)?;
 						__call.encode(|__output| {
-							self::labeled_stream::response::serialize(&__response, __output)
+							self::labeled_stream::response::serialize_bytes(&__response, __output)
 						})
 					}
 				},
@@ -280,14 +280,14 @@ pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
 			rpc.__register_stream(
 				SERVICE_ID,
 				method::STREAM_OF_STREAMS,
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>, __sink: ::bifrostlink::__private::RawSink<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>, __sink: ::bifrostlink::pds::RawSink<C>| {
 					let __this = __this.clone();
 					async move {
 						let self::stream_of_streams::Request {
 							groups: __0,
 							per_group: __1,
-						} = __call.decode(self::stream_of_streams::request::deserialize)?;
-						let __sink = ::bifrostlink::__private::into_response_sink(__sink, |__v, __output| self::stream_of_streams::response::serialize(__v, __output));
+						} = __call.decode(self::stream_of_streams::request::deserialize_bytes)?;
+						let __sink = ::bifrostlink::pds::into_response_sink(__sink, |__v, __output| self::stream_of_streams::response::serialize_bytes(__v, __output));
 						__this.stream_of_streams(__from, __0, __1, __sink).await.map_err(self::stream_of_streams::Error::__into_wire)
 					}
 				},
@@ -335,8 +335,8 @@ impl<C: ::bifrostlink::Config> Client<C> {
 			.__request_stream(
 				SERVICE_ID,
 				method::RANGE,
-				|__output| self::range::request::serialize(&__request, __output),
-				|__input| self::range::response::deserialize(__input),
+				|__output| self::range::request::serialize_bytes(&__request, __output),
+				|__input| self::range::response::deserialize_bytes(__input),
 				self::range::Error::__from_thrown,
 			)
 	}
@@ -350,8 +350,8 @@ impl<C: ::bifrostlink::Config> Client<C> {
 			.__request(
 				SERVICE_ID,
 				method::SUM,
-				|__output| self::sum::request::serialize(&__request, __output),
-				|__input| self::sum::response::deserialize(__input),
+				|__output| self::sum::request::serialize_bytes(&__request, __output),
+				|__input| self::sum::response::deserialize_bytes(__input),
 				self::sum::Error::__from_thrown,
 			)
 			.await
@@ -366,8 +366,8 @@ impl<C: ::bifrostlink::Config> Client<C> {
 			.__request_stream(
 				SERVICE_ID,
 				method::ECHO_STREAM,
-				|__output| self::echo_stream::request::serialize(&__request, __output),
-				|__input| self::echo_stream::response::deserialize(__input),
+				|__output| self::echo_stream::request::serialize_bytes(&__request, __output),
+				|__input| self::echo_stream::response::deserialize_bytes(__input),
 				self::echo_stream::Error::__from_thrown,
 			)
 	}
@@ -381,8 +381,8 @@ impl<C: ::bifrostlink::Config> Client<C> {
 			.__request(
 				SERVICE_ID,
 				method::REJECT_EARLY,
-				|__output| self::reject_early::request::serialize(&__request, __output),
-				|__input| self::reject_early::response::deserialize(__input),
+				|__output| self::reject_early::request::serialize_bytes(&__request, __output),
+				|__input| self::reject_early::response::deserialize_bytes(__input),
 				self::reject_early::Error::__from_thrown,
 			)
 			.await
@@ -398,8 +398,8 @@ impl<C: ::bifrostlink::Config> Client<C> {
 			.__request(
 				SERVICE_ID,
 				method::LABELED_STREAM,
-				|__output| self::labeled_stream::request::serialize(&__request, __output),
-				|__input| self::labeled_stream::response::deserialize(__input),
+				|__output| self::labeled_stream::request::serialize_bytes(&__request, __output),
+				|__input| self::labeled_stream::response::deserialize_bytes(__input),
 				self::labeled_stream::Error::__from_thrown,
 			)
 			.await
@@ -415,8 +415,8 @@ impl<C: ::bifrostlink::Config> Client<C> {
 			.__request_stream(
 				SERVICE_ID,
 				method::STREAM_OF_STREAMS,
-				|__output| self::stream_of_streams::request::serialize(&__request, __output),
-				|__input| self::stream_of_streams::response::deserialize(__input),
+				|__output| self::stream_of_streams::request::serialize_bytes(&__request, __output),
+				|__input| self::stream_of_streams::response::deserialize_bytes(__input),
 				self::stream_of_streams::Error::__from_thrown,
 			)
 	}
