@@ -1,4 +1,4 @@
-import("specializer:bytes", u8, u16, i32, bool);
+import("specializer:bytes", u8, u16be, i32be, bool);
 import("specializer:protodef", pstring, option, container);
 import("specializer:bifrostlink", resource);
 
@@ -10,26 +10,26 @@ namespace(remowt) {
 
 	def(TunnelAddr) => container {
 		field(host) => pstring(Count: varint);
-		field(port) => u16;
+		field(port) => u16be;
 	};
 
 	service(Pty) {
 		request(open_shell, id: 1, cancel: true) {
 			field(tunnel) => TunnelAddr;
 			field(term) => pstring(Count: varint);
-			field(cols) => u16;
-			field(rows) => u16;
+			field(cols) => u16be;
+			field(rows) => u16be;
 		} => ShellId;
 
 		request(resize, id: 2) {
 			field(id) => ShellId;
-			field(cols) => u16;
-			field(rows) => u16;
+			field(cols) => u16be;
+			field(rows) => u16be;
 		};
 
 		notification(exited, id: 3, blocking: true) {
 			field(id) => ShellId;
-			field(code) => i32;
+			field(code) => i32be;
 		};
 	};
 };
