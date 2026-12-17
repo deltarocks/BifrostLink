@@ -82,7 +82,7 @@ fn holders_are_move_only() {
 	move_only(holder);
 	let pipe = &out[&PathBuf::from("pipe.rs")];
 	assert!(
-		pipe.contains("::bifrostlink::__private::pipe::serialize"),
+		pipe.contains("::bifrostlink::pds::pipe::serialize"),
 		"{pipe}"
 	);
 }
@@ -115,7 +115,7 @@ fn typescript_pipes_go_through_the_runtime() {
 	assert!(stdio.contains("{ kind: \"pipe\"; value: Pipe }"), "{stdio}");
 	let pipe = &out[&PathBuf::from("pipe.ts")];
 	for expected in [
-		"import { type Input, type Output, type Pipe, pipe } from \"../pds.ts\";",
+		"import { type DecodeInput, type EncodeOutput, type Input, type Output, type Pipe, pipe } from \"../pds.ts\";",
 		"export type Ty = Pipe;",
 		"pipe.serialize(_0, output);",
 		"return pipe.deserialize(input);",

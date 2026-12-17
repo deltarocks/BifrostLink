@@ -43,18 +43,18 @@ impl CapNative {
 		let (pinput, poutput, presult) = ctx.io();
 		let (pinput, poutput, presult) = (&pinput, &poutput, &presult);
 		Ok(quote! {
-			pub fn $(ctx.func("serialize"))(_0: &Ty, output: &mut $poutput) -> $presult<()> {
-				::bifrostlink::__private::cap::serialize(_0.__handle(), output)
+			pub fn $(ctx.func("serialize"))$(ctx.ser_generics())(_0: &Ty, output: &mut $poutput) -> $presult<()>$(ctx.ser_where()) {
+				::bifrostlink::pds::cap::serialize(_0.__handle(), output)
 			}
 
-			pub fn $(ctx.func("deserialize"))$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty> {
+			pub fn $(ctx.func("deserialize"))$(ctx.de_generics())$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty>$(ctx.de_where()) {
 				::core::result::Result::Ok(Client::__from_handle(
-					::bifrostlink::__private::cap::deserialize(input)?,
+					::bifrostlink::pds::cap::deserialize(input)?,
 				))
 			}
 
-			pub fn $(ctx.func("size_of"))(_0: &Ty) -> usize {
-				::bifrostlink::__private::cap::size_of(_0.__handle())
+			pub fn $(ctx.func("size_of"))$(ctx.size_generics())(_0: &Ty$(ctx.size_context())) -> usize$(ctx.size_where()) {
+				::bifrostlink::pds::cap::size_of(_0.__handle())
 			}
 		})
 	}
@@ -92,7 +92,7 @@ impl CapNative {
 				return Client.__fromHandle($cap.deserialize(input));
 			}
 
-			export function $(ctx.func("size_of"))(_0: Ty): number {
+			export function $(ctx.func("size_of"))(_0: Ty$(ctx.size_context())): number {
 				return $cap.size_of(_0.__handle());
 			}
 		})

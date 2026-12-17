@@ -52,16 +52,16 @@ impl PipeNative {
 		let (pinput, poutput, presult) = ctx.io();
 		let (pinput, poutput, presult) = (&pinput, &poutput, &presult);
 		Ok(quote! {
-			pub fn $(ctx.func("serialize"))(_0: &Ty, output: &mut $poutput) -> $presult<()> {
-				::bifrostlink::__private::pipe::serialize(_0, output)
+			pub fn $(ctx.func("serialize"))$(ctx.ser_generics())(_0: &Ty, output: &mut $poutput) -> $presult<()>$(ctx.ser_where()) {
+				::bifrostlink::pds::pipe::serialize(_0, output)
 			}
 
-			pub fn $(ctx.func("deserialize"))$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty> {
-				::bifrostlink::__private::pipe::deserialize(input)
+			pub fn $(ctx.func("deserialize"))$(ctx.de_generics())$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty>$(ctx.de_where()) {
+				::bifrostlink::pds::pipe::deserialize(input)
 			}
 
-			pub fn $(ctx.func("size_of"))(_0: &Ty) -> usize {
-				::bifrostlink::__private::pipe::size_of(_0)
+			pub fn $(ctx.func("size_of"))$(ctx.size_generics())(_0: &Ty$(ctx.size_context())) -> usize$(ctx.size_where()) {
+				::bifrostlink::pds::pipe::size_of(_0)
 			}
 		})
 	}
@@ -107,7 +107,7 @@ impl PipeNative {
 				return $pipe.deserialize(input);
 			}
 
-			export function $(ctx.func("size_of"))(_0: Ty): number {
+			export function $(ctx.func("size_of"))(_0: Ty$(ctx.size_context())): number {
 				return $pipe.size_of(_0);
 			}
 		})

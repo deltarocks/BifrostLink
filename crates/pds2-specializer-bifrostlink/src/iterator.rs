@@ -69,16 +69,16 @@ impl IteratorNative {
 		let (pinput, poutput, presult) = ctx.io();
 		let (pinput, poutput, presult) = (&pinput, &poutput, &presult);
 		Ok(quote! {
-			pub fn $(ctx.func("serialize"))(_0: &Ty, output: &mut $poutput) -> $presult<()> {
-				::bifrostlink::__private::iterator::serialize(_0, output, |v, output| $item_ser(v, output))
+			pub fn $(ctx.func("serialize"))$(ctx.ser_generics())(_0: &Ty, output: &mut $poutput) -> $presult<()>$(ctx.ser_where()) {
+				::bifrostlink::pds::iterator::serialize(_0, output, |v, output| $item_ser(v, output))
 			}
 
-			pub fn $(ctx.func("deserialize"))$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty> {
-				::bifrostlink::__private::iterator::deserialize(input, |input| $item_de)
+			pub fn $(ctx.func("deserialize"))$(ctx.de_generics())$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty>$(ctx.de_where()) {
+				::bifrostlink::pds::iterator::deserialize(input, |input| $item_de)
 			}
 
-			pub fn $(ctx.func("size_of"))(_0: &Ty) -> usize {
-				::bifrostlink::__private::iterator::size_of(_0)
+			pub fn $(ctx.func("size_of"))$(ctx.size_generics())(_0: &Ty$(ctx.size_context())) -> usize$(ctx.size_where()) {
+				::bifrostlink::pds::iterator::size_of(_0)
 			}
 		})
 	}
@@ -137,7 +137,7 @@ impl IteratorNative {
 				return $iterator.deserialize(input, (input) => $(ctx.deserialize_call(value_use)));
 			}
 
-			export function $(ctx.func("size_of"))(_0: Ty): number {
+			export function $(ctx.func("size_of"))(_0: Ty$(ctx.size_context())): number {
 				return $iterator.size_of(_0);
 			}
 		})

@@ -194,7 +194,7 @@ fn error_enum_tokens(
 			let ty = names.ty(e.type_id);
 			let ser = names.serialize(e.type_id);
 			quote! {
-				Self::$var(__e) => ::bifrostlink::__private::HandlerError::thrown(
+				Self::$var(__e) => ::bifrostlink::pds::HandlerError::thrown(
 					$(&ty)::ERROR_ID,
 					$ty::ERROR_NAME,
 					&__e,
@@ -221,7 +221,7 @@ fn error_enum_tokens(
 				let ty = names.ty(e.type_id);
 				let de = names.deserialize(e.type_id);
 				quote! {
-					$ty::ERROR_ID => match ::bifrostlink::__private::decode_error(body.as_ref(), |__input| $de(__input)) {
+					$ty::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| $de(__input)) {
 						::core::result::Result::Ok(__e) => Self::$var(__e),
 						::core::result::Result::Err(()) => {
 							Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })
@@ -284,10 +284,10 @@ fn error_enum_tokens(
 	blocks.push(quote! {
 		impl Error {
 			#[doc(hidden)]
-			pub fn __into_wire(self) -> ::bifrostlink::__private::HandlerError {
+			pub fn __into_wire(self) -> ::bifrostlink::pds::HandlerError {
 				match self {
 					$(for a in into_wire_arms join ($['\r']) => $a)
-					Self::Rpc(__e) => ::bifrostlink::__private::HandlerError::Rpc(__e),
+					Self::Rpc(__e) => ::bifrostlink::pds::HandlerError::Rpc(__e),
 				}
 			}
 
@@ -296,7 +296,7 @@ fn error_enum_tokens(
 				id: u32,
 				name: ::std::string::String,
 				message: ::std::string::String,
-				body: ::bifrostlink::__private::Bytes,
+				body: ::bifrostlink::pds::Bytes,
 			) -> Self {
 				$from_thrown_body
 			}
@@ -758,11 +758,11 @@ fn interface(
 				MethodKind::Request {
 					cancel,
 					stream: false,
-				} => quote!(::bifrostlink::__private::CapMethodFlags::Request { cancel: $(cancel.to_string()) }),
+				} => quote!(::bifrostlink::pds::CapMethodFlags::Request { cancel: $(cancel.to_string()) }),
 				MethodKind::Request { stream: true, .. } => {
-					quote!(::bifrostlink::__private::CapMethodFlags::Stream)
+					quote!(::bifrostlink::pds::CapMethodFlags::Stream)
 				}
-				MethodKind::Notification { blocking } => quote!(::bifrostlink::__private::CapMethodFlags::Notification { blocking: $(blocking.to_string()) }),
+				MethodKind::Notification { blocking } => quote!(::bifrostlink::pds::CapMethodFlags::Notification { blocking: $(blocking.to_string()) }),
 			};
 			quote!(method::$constant => ::core::option::Option::Some($val),)
 		})
@@ -804,7 +804,7 @@ fn interface(
 
 		struct __Server<S>(::std::sync::Arc<S>);
 
-		impl<S: Server> ::bifrostlink::__private::DynCapServer for __Server<S> {
+		impl<S: Server> ::bifrostlink::pds::DynCapServer for __Server<S> {
 			fn interface_id(&self) -> u32 {
 				INTERFACE_ID
 			}
@@ -813,7 +813,7 @@ fn interface(
 				INTERFACE_NAME
 			}
 
-			fn method_flags(&self, method: u32) -> ::core::option::Option<::bifrostlink::__private::CapMethodFlags> {
+			fn method_flags(&self, method: u32) -> ::core::option::Option<::bifrostlink::pds::CapMethodFlags> {
 				match method {
 					$(for a in flag_arms join ($['\r']) => $a)
 					_ => ::core::option::Option::None,
@@ -823,19 +823,19 @@ fn interface(
 			fn dispatch_request(
 				&self,
 				method: u32,
-				__call: ::bifrostlink::__private::DynCall,
-			) -> ::bifrostlink::__private::BoxFuture<
+				__call: ::bifrostlink::pds::DynCall,
+			) -> ::bifrostlink::pds::BoxFuture<
 				'static,
 				::core::result::Result<
-					::bifrostlink::__private::Encoded,
-					::bifrostlink::__private::HandlerError,
+					::bifrostlink::pds::Encoded,
+					::bifrostlink::pds::HandlerError,
 				>,
 			> {
 				let __this = self.0.clone();
 				match method {
 					$(for a in req_arms join ($['\r']) => $a)
 					_ => ::std::boxed::Box::pin(async {
-						::core::result::Result::Err(::bifrostlink::__private::HandlerError::Rpc(
+						::core::result::Result::Err(::bifrostlink::pds::HandlerError::Rpc(
 							::bifrostlink::RpcError::UnknownMethod,
 						))
 					}),
@@ -845,17 +845,17 @@ fn interface(
 			fn dispatch_stream(
 				&self,
 				method: u32,
-				__call: ::bifrostlink::__private::DynCall,
-				__sink: ::bifrostlink::__private::DynRawSink,
-			) -> ::bifrostlink::__private::BoxFuture<
+				__call: ::bifrostlink::pds::DynCall,
+				__sink: ::bifrostlink::pds::DynRawSink,
+			) -> ::bifrostlink::pds::BoxFuture<
 				'static,
-				::core::result::Result<(), ::bifrostlink::__private::HandlerError>,
+				::core::result::Result<(), ::bifrostlink::pds::HandlerError>,
 			> {
 				let __this = self.0.clone();
 				match method {
 					$(for a in stream_arms join ($['\r']) => $a)
 					_ => ::std::boxed::Box::pin(async {
-						::core::result::Result::Err(::bifrostlink::__private::HandlerError::Rpc(
+						::core::result::Result::Err(::bifrostlink::pds::HandlerError::Rpc(
 							::bifrostlink::RpcError::UnknownMethod,
 						))
 					}),
@@ -865,8 +865,8 @@ fn interface(
 			fn dispatch_notification(
 				&self,
 				method: u32,
-				__call: ::bifrostlink::__private::DynCall,
-			) -> ::bifrostlink::__private::BoxFuture<'static, ()> {
+				__call: ::bifrostlink::pds::DynCall,
+			) -> ::bifrostlink::pds::BoxFuture<'static, ()> {
 				let __this = self.0.clone();
 				match method {
 					$(for a in notify_arms join ($['\r']) => $a)
@@ -888,7 +888,7 @@ fn interface(
 
 			pub fn from_arc<S: Server>(server: ::std::sync::Arc<S>) -> Self {
 				let concrete: ::std::sync::Arc<dyn ::core::any::Any + Send + Sync> = server.clone();
-				let dyn_server: ::std::sync::Arc<dyn ::bifrostlink::__private::DynCapServer> =
+				let dyn_server: ::std::sync::Arc<dyn ::bifrostlink::pds::DynCapServer> =
 					::std::sync::Arc::new(__Server(server));
 				Self {
 					handle: ::bifrostlink::CapHandle::__local(dyn_server, concrete),
@@ -1143,7 +1143,7 @@ fn registration(g: &Gen, names: &RustNames) -> rust::Tokens {
 				},
 			};
 			let handler = quote! {
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						$body
@@ -1174,11 +1174,11 @@ fn registration(g: &Gen, names: &RustNames) -> rust::Tokens {
 			let err = g.error_ty.as_ref().expect("request has error_ty");
 			let resp = g.response.as_ref().expect("stream request has item type");
 			let handler = quote! {
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>, __sink: ::bifrostlink::__private::RawSink<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>, __sink: ::bifrostlink::pds::RawSink<C>| {
 					let __this = __this.clone();
 					async move {
 						let $(pattern(false, &decode)) = $decode?;
-						let __sink = ::bifrostlink::__private::into_response_sink(__sink, |__v, __output| $(&resp.serialize)(__v, __output));
+						let __sink = ::bifrostlink::pds::into_response_sink(__sink, |__v, __output| $(&resp.serialize)(__v, __output));
 						$invoke.await.map_err($err::__into_wire)
 					}
 				}
@@ -1209,7 +1209,7 @@ fn registration(g: &Gen, names: &RustNames) -> rust::Tokens {
 			bind.append(layout::block(vec![quote!(return;)]));
 			bind.append(";");
 			let handler = quote! {
-				move |__from: C::Address, __call: ::bifrostlink::__private::Call<C>| {
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
 					let __this = __this.clone();
 					async move {
 						$bind
@@ -1301,7 +1301,7 @@ fn interface_dispatch_stream_arm(g: &Gen) -> rust::Tokens {
 	quote! {
 		method::$constant => ::std::boxed::Box::pin(async move {
 			let $record = __call.decode($deserialize)?;
-			let __sink = ::bifrostlink::__private::into_dyn_response_sink(
+			let __sink = ::bifrostlink::pds::into_dyn_response_sink(
 				__sink,
 				|__v, __output| $(&resp.serialize)(__v, __output),
 			);
@@ -1538,7 +1538,7 @@ fn interface_call(g: &Gen, names: &RustNames) -> rust::Tokens {
 			}
 			let decode = match &g.response {
 				Some(r) => quote!(|__input| $(&r.deserialize)(__input)),
-				None => quote!(::bifrostlink::__private::decode_unit),
+				None => quote!(::bifrostlink::pds::decode_unit),
 			};
 			let sig = layout::signature(
 				quote!(pub fn $name),

@@ -1,4 +1,5 @@
-use pds2_core::specializer::{Facets, Registry};
+use genco::quote;
+use pds2_core::specializer::{Direction, Facets, Registry, RustShared, TsDefault};
 use pds2_specializer_bytes::register_encoder;
 
 mod cap;
@@ -53,6 +54,26 @@ fn register_facets(reg: &mut Facets) {
 	reg.register_codegen::<pds2_core::specializer::TsDefault>("cap", cap::CapNative);
 	reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::TsDefault>("cap", cap::CapNative);
 	register_encoder(reg, "cap", cap::CapNative);
+	for native in ["resource", "pipe", "iterator", "cap"] {
+		reg.register_requirement::<pds2_specializer_bytes::Bytes, RustShared>(native, Direction::Input, |_| {
+			quote!(::bifrostlink::pds::DecodeBacking)
+		});
+		reg.register_requirement::<pds2_specializer_bytes::Bytes, RustShared>(native, Direction::Output, |_| {
+			quote!(::bifrostlink::pds::EncodeSink)
+		});
+		reg.register_requirement::<pds2_specializer_bytes::Bytes, TsDefault>(native, Direction::Input, |names| {
+			names.runtime_type("DecodeInput")
+		});
+		reg.register_requirement::<pds2_specializer_bytes::Bytes, TsDefault>(native, Direction::Output, |names| {
+			names.runtime_type("EncodeOutput")
+		});
+	}
+	reg.register_requirement::<pds2_specializer_bytes::Bytes, RustShared>("resource", Direction::Size, |_| {
+		quote!(::bifrostlink::pds::EncodeSink)
+	});
+	reg.register_requirement::<pds2_specializer_bytes::Bytes, TsDefault>("resource", Direction::Size, |names| {
+		names.runtime_type("EncodeOutput")
+	});
 	reg.register_layout("result", result::ResultNative);
 	reg.register_codegen::<pds2_core::specializer::RustDefault>("result", result::ResultNative);
 	reg.register_codegen::<pds2_core::specializer::RustShared>("result", result::ResultNative);

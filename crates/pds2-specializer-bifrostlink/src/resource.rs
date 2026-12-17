@@ -73,26 +73,26 @@ impl ResourceNative {
 		let (pinput, poutput, presult) = (&pinput, &poutput, &presult);
 		let size = layout::binary(
 			vec![
-				quote!(::bifrostlink::__private::resource::id_size(_0)),
-				quote!($(ctx.core.names.size_of(value))(&**_0)),
+				quote!(::bifrostlink::pds::resource::id_size(_0, context)),
+				quote!($(ctx.core.names.sized(value, quote!(&**_0)))),
 			],
 			"+",
 			Rust::MAX_WIDTH - layout::TAB,
 			quote!(),
 		);
 		Ok(quote! {
-			pub fn $(ctx.func("serialize"))(_0: &Ty, output: &mut $poutput) -> $presult<()> {
-				::bifrostlink::__private::resource::serialize(_0, output)?;
+			pub fn $(ctx.func("serialize"))$(ctx.ser_generics())(_0: &Ty, output: &mut $poutput) -> $presult<()>$(ctx.ser_where()) {
+				::bifrostlink::pds::resource::serialize(_0, output)?;
 				$(ctx.core.names.serialize(value))(&**_0, output)
 			}
 
-			pub fn $(ctx.func("deserialize"))$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty> {
-				let id = ::bifrostlink::__private::resource::read_id(input)?;
+			pub fn $(ctx.func("deserialize"))$(ctx.de_generics())$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty>$(ctx.de_where()) {
+				let id = ::bifrostlink::pds::resource::read_id(input)?;
 				let payload = $read;
-				::bifrostlink::__private::resource::adopt(id, payload)
+				::bifrostlink::pds::resource::adopt(input, id, payload)
 			}
 
-			pub fn $(ctx.func("size_of"))(_0: &Ty) -> usize {
+			pub fn $(ctx.func("size_of"))$(ctx.size_generics())(_0: &Ty$(ctx.size_context())) -> usize$(ctx.size_where()) {
 				$size
 			}
 		})
@@ -145,8 +145,8 @@ impl ResourceNative {
 		let names = ctx.core.names;
 		let size = layout::fill(
 			vec![
-				quote!($resource.id_size(_0)),
-				quote!($(names.size_of(value))(_0.value)),
+				quote!($resource.id_size(_0, context)),
+				quote!($(names.sized(value, quote!(_0.value)))),
 			],
 			"+",
 			layout::TS_TAB + 7,
@@ -162,10 +162,10 @@ impl ResourceNative {
 			export function $(ctx.func("deserialize"))$(ctx.de_params(quote!(input: $pinput))): Ty {
 				const id = $resource.read_id(input);
 				const payload = $(ctx.deserialize_call(value_use));
-				return $resource.adopt(id, payload);
+				return $resource.adopt(input, id, payload);
 			}
 
-			export function $(ctx.func("size_of"))(_0: Ty): number {
+			export function $(ctx.func("size_of"))(_0: Ty$(ctx.size_context())): number {
 				return $size
 			}
 		})

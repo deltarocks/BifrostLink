@@ -98,10 +98,10 @@ impl ResultNative {
 		];
 		let size = layout::binary(
 			vec![
-				quote!($(names.size_of(tag))(&0)),
+				quote!($(names.sized(tag, quote!(&0)))),
 				quote!(match _0 $(layout::block(vec![
-					layout::arm(quote!(::core::result::Result::Ok(v)), vec![], quote!($(names.size_of(ok))(v)), 2),
-					layout::arm(quote!(::core::result::Result::Err(e)), vec![], quote!($(names.size_of(err))(e)), 2),
+					layout::arm(quote!(::core::result::Result::Ok(v)), vec![], quote!($(names.sized(ok, quote!(v)))), 2),
+					layout::arm(quote!(::core::result::Result::Err(e)), vec![], quote!($(names.sized(err, quote!(e)))), 2),
 				]))),
 			],
 			"+",
@@ -109,18 +109,18 @@ impl ResultNative {
 			quote!(),
 		);
 		Ok(quote! {
-			pub fn $(ctx.func("serialize"))(_0: &Ty, output: &mut $poutput) -> $presult<()> {
+			pub fn $(ctx.func("serialize"))$(ctx.ser_generics())(_0: &Ty, output: &mut $poutput) -> $presult<()>$(ctx.ser_where()) {
 				match _0 {
 					$(serialize(quote!(::core::result::Result::Ok(v)), "0", ok, "v"))
 					$(serialize(quote!(::core::result::Result::Err(e)), "1", err, "e"))
 				}
 			}
 
-			pub fn $(ctx.func("deserialize"))$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty> {
+			pub fn $(ctx.func("deserialize"))$(ctx.de_generics())$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty>$(ctx.de_where()) {
 				match $(names.deserialize(tag))(input)? $(layout::block(deserialize.into_iter().collect()))
 			}
 
-			pub fn $(ctx.func("size_of"))(_0: &Ty) -> usize {
+			pub fn $(ctx.func("size_of"))$(ctx.size_generics())(_0: &Ty$(ctx.size_context())) -> usize$(ctx.size_where()) {
 				$size
 			}
 		})
@@ -201,8 +201,8 @@ impl ResultNative {
 		};
 		let size = layout::fill(
 			vec![
-				quote!($(names.size_of(tag))(0)),
-				quote!((_0.kind === "ok" ? $(names.size_of(ok))(_0.value) : $(names.size_of(err))(_0.value))),
+				quote!($(names.sized(tag, quote!(0)))),
+				quote!((_0.kind === "ok" ? $(names.sized(ok, quote!(_0.value))) : $(names.sized(err, quote!(_0.value))))),
 			],
 			"+",
 			layout::TS_TAB + 7,
@@ -231,7 +231,7 @@ impl ResultNative {
 				}
 			}
 
-			export function $(ctx.func("size_of"))(_0: Ty): number {
+			export function $(ctx.func("size_of"))(_0: Ty$(ctx.size_context())): number {
 				return $size
 			}
 		})

@@ -626,8 +626,8 @@ fn interface(
 	let pds_path = format!("{up}pds.ts");
 	let runtime_ty = |item: &str| js::import(pds_path.clone(), item).into_type();
 	let runtime_val = |item: &str| js::import(pds_path.clone(), item);
-	let pinput = &runtime_ty("Input");
-	let poutput = &runtime_ty("Output");
+	let pinput = &quote!($(runtime_ty("Input")) & $(runtime_ty("DecodeInput")));
+	let poutput = &quote!($(runtime_ty("Output")) & $(runtime_ty("EncodeOutput")));
 	let cap_rt = &runtime_val("cap");
 	let cap_handle = &runtime_val("CapHandle");
 	let cap_handle_ty = &runtime_ty("CapHandle");

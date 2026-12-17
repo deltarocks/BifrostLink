@@ -68,10 +68,10 @@ fn typescript_resources_go_through_the_runtime() {
 	assert!(holder.contains("handle: Resource<pds$u8.Ty>;"), "{holder}");
 	let resource = &out[&PathBuf::from("u8_resource.ts")];
 	for expected in [
-		"import { type Input, type Output, type Resource, resource } from \"../pds.ts\";",
+		"import { type DecodeInput, type EncodeOutput, type Input, type Output, type Resource, resource } from \"../pds.ts\";",
 		"resource.serialize(_0, output);",
-		"return resource.adopt(id, payload);",
-		"return resource.id_size(_0) + pds$u8.size_of_bytes(_0.value);",
+		"return resource.adopt(input, id, payload);",
+		"return resource.id_size(_0, context) + pds$u8.size_of_bytes(_0.value);",
 	] {
 		assert!(
 			resource.contains(expected),
