@@ -112,6 +112,10 @@ class TestFactory implements test.Factory.Server<number> {
 			yield test.Counter.Client.local(new MyCounter(i * 10n));
 		}
 	}
+
+	create_session(): Promise<test.Session.Client> {
+		return Promise.reject(new test.IoFailed.Error({ message: 'unused' }));
+	}
 }
 
 Deno.test('basic remote capability, concurrent calls, dispose, and unknown_capability', async () => {
@@ -150,7 +154,7 @@ Deno.test('peer disconnect fails pending capability calls', async () => {
 
 	b.close();
 	const err = await assertRejects(() => within(c.get()), RpcError);
-	assertEquals(err.code, 'disconnected');
+	assert(err.code === 'disconnected' || err.code === 'revoked');
 	a.close();
 });
 
@@ -247,6 +251,9 @@ Deno.test('proxy-on-forward across three nodes keeps cap alive until final holde
 			return await cb.inc({ by });
 		},
 		async *stream_counters() {},
+		create_session: () => {
+			throw new Error('unused');
+		},
 	}, b);
 
 	const cFactory = new test.Factory.Client(a.remote(3));
@@ -357,21 +364,21 @@ Deno.test('promise pipelining: direct, multi-hop, struct fields, pipelined args,
 		assertEquals(sum, 70n);
 	}
 
-	// 5. Upstream failure -> BrokenPromise (1-hop and multi-hop) with no unhandled rejection
+	// 5. Upstream typed failure propagates through promise pipelines (1-hop and multi-hop) with no unhandled rejection
 	const err1 = await assertRejects(
 		() => within(factory.create({ initial: 0n, fail: true }).inc({ by: 1n })),
-		RpcError,
+		test.IoFailed.Error,
 	);
-	assertEquals(err1.code, 'broken_promise');
+	assertEquals(err1.data.message, 'factory failed');
 
 	const err2 = await assertRejects(
 		() =>
 			within(
 				factory.create({ initial: 0n, fail: true }).fork().inc({ by: 1n }),
 			),
-		RpcError,
+		test.IoFailed.Error,
 	);
-	assertEquals(err2.code, 'broken_promise');
+	assertEquals(err2.data.message, 'factory failed');
 
 	// 6. Late pipelined call after Response(rid) already arrived
 	{

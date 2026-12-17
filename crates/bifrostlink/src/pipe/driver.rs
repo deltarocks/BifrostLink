@@ -220,7 +220,7 @@ impl Shared {
 	}
 
 	pub(crate) fn stream(self: &Arc<Self>) -> PipeStream {
-		PipeStream::new(SessionStream(self.clone()))
+		PipeStream::from_session(SessionStream(self.clone()))
 	}
 
 	pub(crate) fn set_usable(&self, name: &'static str, usable: bool) {
@@ -329,7 +329,21 @@ impl Shared {
 	}
 }
 
-struct SessionStream(Arc<Shared>);
+pub(crate) struct SessionStream(Arc<Shared>);
+
+impl SessionStream {
+	pub(crate) fn finish_write(&self) {
+		self.0.update(|state| state.session.finish());
+	}
+
+	pub(crate) fn abandon_read(&self) {
+		self.0.update(|state| state.session.abandon_read());
+	}
+
+	pub(crate) fn abort(&self, reason: String) {
+		self.0.update(|state| state.session.reset(reason));
+	}
+}
 
 impl AsyncRead for SessionStream {
 	fn poll_read(

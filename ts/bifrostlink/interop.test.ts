@@ -6,7 +6,7 @@ import {
 	assertStringIncludes,
 } from '@std/assert';
 import { RpcError } from './error.ts';
-import { Channel } from './iterator.ts';
+import { Stream } from './stream_cap.ts';
 import { lengthPrefixed } from './ports.ts';
 import { Resource } from './resource.ts';
 import type { Rpc } from './rpc.ts';
@@ -285,27 +285,30 @@ Deno.test('input, output, and bidirectional iterators cross the language boundar
 			yield i;
 		}
 	}
-	assertEquals(await within(client.sum({ values: nums() })), 5050n);
+	assertEquals(
+		await within(client.sum({ values: Stream.from(nums()) })),
+		5050n,
+	);
 
-	// 5. Input stream early server rejection (Rust drops pipe without connecting)
-	const ch = new Channel<bigint>();
+	// 5. Input stream early server rejection (Rust drops stream cap without pulling)
+	const [ch, chSink] = Stream.channel<bigint>();
 	const rej = await assertRejects(
 		() => within(client.reject_early({ values: ch })),
 		test.NotFound.Error,
 	);
 	assertEquals(rej.data.key, 404n);
-	ch.close();
+	chSink.end();
 
 	// 6. Bidirectional streaming TS <-> Rust in lockstep
-	const bidiIn = new Channel<bigint>();
+	const [bidiIn, bidiSink] = Stream.channel<bigint>();
 	const bidiOut = client.echo_stream({ values: bidiIn });
 	for (let i = 1n; i <= 10n; i++) {
-		bidiIn.push(i);
+		await bidiSink.send(i);
 		const step = await within(bidiOut.next());
 		assertEquals(step.done, false);
 		assertEquals(step.value, i * 2n);
 	}
-	bidiIn.close();
+	bidiSink.end();
 	assertEquals((await within(bidiOut.next())).done, true);
 
 	// 7. Nested iterator in unary response from Rust -> TS
@@ -396,20 +399,20 @@ Deno.test('capabilities and promise pipelining cross the language boundary', asy
 		assertEquals(sum, 73n);
 	}
 
-	// 5. Upstream failure -> BrokenPromise (1-hop and multi-hop)
+	// 5. Upstream typed failure propagates through promise pipelines (1-hop and multi-hop)
 	const broken1 = await assertRejects(
 		() => within(factory.create({ initial: 0n, fail: true }).inc({ by: 1n })),
-		RpcError,
+		test.IoFailed.Error,
 	);
-	assertEquals(broken1.code, 'broken_promise');
+	assertEquals(broken1.data.message, 'rust factory failed');
 	const broken2 = await assertRejects(
 		() =>
 			within(
 				factory.create({ initial: 0n, fail: true }).fork().inc({ by: 1n }),
 			),
-		RpcError,
+		test.IoFailed.Error,
 	);
-	assertEquals(broken2.code, 'broken_promise');
+	assertEquals(broken2.data.message, 'rust factory failed');
 
 	// 6. Streaming capabilities Rust -> TS
 	const streamed: bigint[] = [];
@@ -464,4 +467,156 @@ Deno.test('capabilities and promise pipelining cross the language boundary', asy
 	);
 	// Original TS counter was forked, so its value stays 215n!
 	assertEquals(tsRaw.value, 215n);
+});
+
+Deno.test('resumable capabilities, watch, collection, checkpoints, scoped pipes, and typed revoke cross the language boundary', async () => {
+	await using js = await peer(1, 2);
+	const factory = new test.Factory.Client(js.rpc.remote(2));
+
+	// 1. Resumable Session created on Rust, exercised from TS
+	const sess = await within(factory.create_session({ name: 'alpha' }));
+	assertEquals(new TextDecoder().decode(sess.resumeId()), 'sess:alpha');
+	assertEquals(await within(sess.ping({ n: 5n })), 105n);
+
+	// 2. WatchStream across Rust -> TS
+	const watch = sess.config();
+	assertEquals(await within(watch.ready()), 'alpha:v1');
+	assertEquals(watch.current, 'alpha:v1');
+	assertEquals(await within(watch.changed()), 'alpha:v2');
+	watch.cancel();
+
+	// 3. CollectionStream across Rust -> TS
+	const coll = sess.items();
+	const itemsMap = new Map<string, bigint>();
+	await within(coll.drive({
+		reset(entries) {
+			itemsMap.clear();
+			for (const [k, v] of entries) itemsMap.set(k, v);
+		},
+		patch(ops) {
+			for (const op of ops) {
+				if (op.kind === 'upsert') itemsMap.set(op.key, op.value);
+				else itemsMap.delete(op.key);
+			}
+		},
+	}));
+	assertEquals(itemsMap.has('a'), false);
+	assertEquals(itemsMap.get('b'), 20n);
+	assertEquals(itemsMap.get('c'), 30n);
+
+	// 4. ResumableStream with ready() checkpoint, exclusive-after cursor, and Expired
+	const events = sess.events({ after: 2n });
+	await within(events.ready());
+	const evGot: string[] = [];
+	for await (const e of events) evGot.push(e);
+	assertEquals(evGot, ['alpha:ev3', 'alpha:ev4', 'alpha:ev5']);
+	assertEquals(events.lastCursor, 5n);
+
+	const expiredEvents = sess.events({ after: 100n });
+	const expErr = await assertRejects(
+		() => within(expiredEvents[Symbol.asyncIterator]().next()),
+		RpcError,
+	);
+	assertEquals(expErr.code, 'expired');
+
+	// 5. Block + resume log & coalesce + resume byte output
+	const log = sess.log({ after: 5n });
+	const logGot: string[] = [];
+	for await (const l of log) logGot.push(l);
+	assertEquals(logGot, ['line-6', 'line-7']);
+
+	const out = sess.output({ after: 6n });
+	const outChunks: string[] = [];
+	for await (const chunk of out) {
+		outChunks.push(new TextDecoder().decode(chunk));
+	}
+	assertEquals(outChunks.join(''), 'world!');
+
+	// 6. Scoped pipe closes on Session dispose, detached pipe survives!
+	const scopedPipe = await within(sess.attach_pipe({ detached: false }));
+	const scopedIo = await within(scopedPipe.connect());
+	const sW = scopedIo.writable.getWriter();
+	const sR = scopedIo.readable.getReader();
+	await sW.write(new TextEncoder().encode('ping'));
+	assertEquals(
+		new TextDecoder().decode((await within(sR.read())).value),
+		'ping',
+	);
+
+	const detachedPipe = await within(sess.attach_pipe({ detached: true }));
+	const detachedIo = await within(detachedPipe.connect());
+	const dW = detachedIo.writable.getWriter();
+	const dR = detachedIo.readable.getReader();
+	await dW.write(new TextEncoder().encode('keep'));
+	assertEquals(
+		new TextDecoder().decode((await within(dR.read())).value),
+		'keep',
+	);
+
+	sess.dispose();
+	let scopedClosed = false;
+	try {
+		const step = await within(sR.read());
+		if (step.done) scopedClosed = true;
+	} catch {
+		scopedClosed = true;
+	}
+	assert(scopedClosed, 'expected Rust scoped pipe to close on TS cap dispose');
+	sW.releaseLock();
+	sR.releaseLock();
+
+	await dW.write(new TextEncoder().encode('live'));
+	assertEquals(
+		new TextDecoder().decode((await within(dR.read())).value),
+		'live',
+	);
+	dW.close().catch(() => {});
+	dR.cancel().catch(() => {});
+
+	// 7. Typed NoGrant revocation from Rust -> TS (slow_op(999) revokes Session)
+	const revSess = await within(factory.create_session({ name: 'beta' }));
+	const revErr = await assertRejects(
+		() => within(revSess.slow_op({ id: 999n })),
+		test.NoGrant.Error,
+	);
+	assertEquals(revErr.data.grant, 'session');
+	const futureErr = await assertRejects(
+		() => within(revSess.ping({ n: 1n })),
+		test.NoGrant.Error,
+	);
+	assertEquals(futureErr.data.grant, 'session');
+
+	// 8. Explicit Session.resume -> Rust Tier 2 Session::register_resume (alive, Expired, NoGrant)
+	const resumed = await within(
+		test.Session.Client.resume(
+			js.rpc.remote(2),
+			new TextEncoder().encode('sess:restored'),
+		),
+	);
+	assertEquals(await within(resumed.ping({ n: 7n })), 107n);
+	resumed.dispose();
+
+	const resExp = await assertRejects(
+		() =>
+			within(
+				test.Session.Client.resume(
+					js.rpc.remote(2),
+					new TextEncoder().encode('sess:expired'),
+				),
+			),
+		RpcError,
+	);
+	assertEquals(resExp.code, 'expired');
+
+	const resNoGrant = await assertRejects(
+		() =>
+			within(
+				test.Session.Client.resume(
+					js.rpc.remote(2),
+					new TextEncoder().encode('sess:nogrant'),
+				),
+			),
+		test.NoGrant.Error,
+	);
+	assertEquals(resNoGrant.data.grant, 'resume');
 });

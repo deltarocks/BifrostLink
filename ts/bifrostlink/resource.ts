@@ -4,7 +4,7 @@ import {
 	varintSize,
 	writeVarint,
 } from '@deltarocks/pds-bytes-runtime/protobuf';
-import type { CapHandle, DynCapServer } from './cap.ts';
+import type { CapHandle, DynCapServer, RawCapControl } from './cap.ts';
 import type { Ty as CapId } from './generated/CapId.ts';
 import type { PipeHost } from './pipe/host.ts';
 import type { Pipe } from './pipe/mod.ts';
@@ -22,12 +22,24 @@ export type CapEncodeHost = {
 	exportCap(
 		server: DynCapServer,
 		raw: unknown,
-	): { id: CapId; rollback: Cleanup };
+		control?: RawCapControl | null,
+		ownerCap?: CapId | null,
+	): {
+		id: CapId;
+		resumable?: { interfaceId: number; resumeId: Uint8Array };
+		rollback: Cleanup;
+	};
+	registerPipeOwnerCap?(id: ResourceId, ownerCap: CapId): void;
 	readonly localCaps?: CapHandle[];
 };
 
 export type CapDecodeHost = {
 	adoptSenderHosted(id: CapId): CapHandle;
+	adoptResumable(
+		id: CapId,
+		interfaceId: number,
+		resumeId: Uint8Array,
+	): CapHandle;
 	resolveReceiverHosted(id: CapId): CapHandle;
 	resolveIncomingPromise(rid: number, path: number[]): CapHandle;
 	readonly localCaps?: CapHandle[];
@@ -51,6 +63,7 @@ export class EncodeOutput extends Output {
 	readonly destination: Uint8Array | null;
 	readonly pipePair: PipePairFn | null;
 	readonly capHost: CapEncodeHost | null;
+	readonly ownerCap: CapId | null;
 	#resourceIds: ResourceIds | null;
 
 	constructor(
@@ -58,12 +71,14 @@ export class EncodeOutput extends Output {
 		pipePair: PipePairFn | null,
 		capHost: CapEncodeHost | null,
 		resourceIds: ResourceIds | null,
+		ownerCap: CapId | null = null,
 	) {
 		super();
 		this.destination = destination;
 		this.pipePair = pipePair;
 		this.capHost = capHost;
 		this.#resourceIds = resourceIds;
+		this.ownerCap = ownerCap;
 	}
 
 	static peer(
@@ -71,16 +86,23 @@ export class EncodeOutput extends Output {
 		pipePair: PipePairFn,
 		capHost: CapEncodeHost,
 		resourceIds: ResourceIds,
+		ownerCap: CapId | null = null,
 	): EncodeOutput {
-		return new EncodeOutput(destination, pipePair, capHost, resourceIds);
+		return new EncodeOutput(
+			destination,
+			pipePair,
+			capHost,
+			resourceIds,
+			ownerCap,
+		);
 	}
 
 	static local(capHost: CapEncodeHost): EncodeOutput {
-		return new EncodeOutput(EMPTY, null, capHost, null);
+		return new EncodeOutput(EMPTY, null, capHost, null, null);
 	}
 
 	static detached(): EncodeOutput {
-		return new EncodeOutput(null, null, null, null);
+		return new EncodeOutput(null, null, null, null, null);
 	}
 
 	get resourceIds(): ResourceIds {
@@ -99,6 +121,35 @@ export class EncodeOutput extends Output {
 				rollback();
 			}
 			for (const done of this.afterSend) {
+				done();
+			}
+			throw e;
+		}
+	}
+
+	subEncode(serialize: (output: EncodeOutput) => void): Uint8Array {
+		const sub = new EncodeOutput(
+			this.destination,
+			this.pipePair,
+			this.capHost,
+			this.#resourceIds,
+			this.ownerCap,
+		);
+		try {
+			serialize(sub);
+			this.parked.push(...sub.parked);
+			this.pumps.push(...sub.pumps);
+			this.afterSend.push(...sub.afterSend);
+			this.rollbacks.push(...sub.rollbacks);
+			return sub.into_inner();
+		} catch (e) {
+			for (const [, cleanup] of sub.parked) {
+				cleanup();
+			}
+			for (const rollback of sub.rollbacks) {
+				rollback();
+			}
+			for (const done of sub.afterSend) {
 				done();
 			}
 			throw e;
@@ -138,6 +189,15 @@ export class DecodeInput extends Input {
 			throw new PdsError('InvalidValue', 'trailing bytes');
 		}
 		return value;
+	}
+
+	subDecode<T>(data: Uint8Array, deserialize: (input: DecodeInput) => T): T {
+		return new DecodeInput(
+			data,
+			this.makeDrop,
+			this.pipes,
+			this.capHost,
+		).decode(deserialize);
 	}
 }
 

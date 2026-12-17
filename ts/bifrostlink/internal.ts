@@ -2,6 +2,12 @@ import { Input, Output, PdsError } from '@deltarocks/pds-bytes-runtime';
 import * as add_forwarded from './generated/bifrostlink/Internal/add_forwarded/Request.ts';
 import * as cancel_request from './generated/bifrostlink/Internal/cancel_request/Request.ts';
 import * as cap_release from './generated/bifrostlink/Internal/cap_release/Request.ts';
+import * as cap_revoke from './generated/bifrostlink/Internal/cap_revoke/Request.ts';
+import * as cap_sync_req from './generated/bifrostlink/Internal/cap_sync/Request.ts';
+import * as cap_sync_resp from './generated/bifrostlink/Internal/cap_sync/Response.ts';
+import type * as CapSyncEntry from './generated/CapSyncEntry.ts';
+import type * as CapSyncStatus from './generated/CapSyncStatus.ts';
+import type * as WireError from './generated/WireError.ts';
 import * as datagram from './generated/bifrostlink/Internal/datagram/Request.ts';
 import * as finish_promise from './generated/bifrostlink/Internal/finish_promise/Request.ts';
 import * as pipe_connected from './generated/bifrostlink/Internal/pipe_connected/Request.ts';
@@ -15,7 +21,6 @@ import * as pipe_offer from './generated/bifrostlink/Internal/pipe_offer/Request
 import * as pipe_release from './generated/bifrostlink/Internal/pipe_release/Request.ts';
 import * as remove_forwarded from './generated/bifrostlink/Internal/remove_forwarded/Request.ts';
 import * as resource_dropped from './generated/bifrostlink/Internal/resource_dropped/Request.ts';
-import * as stream_credit from './generated/bifrostlink/Internal/stream_credit/Request.ts';
 import {
 	method,
 	SERVICE_ID,
@@ -66,7 +71,7 @@ export function request(
 	method: number,
 	rid: number | null,
 	body: Uint8Array,
-	streamCredits: number | null = null,
+	bulk = false,
 	trackPromise = false,
 ): Uint8Array {
 	const resolvedTarget: CallTarget = typeof target === 'number'
@@ -83,9 +88,7 @@ export function request(
 				rid: rid === null
 					? { kind: 'none' }
 					: { kind: 'some', value: rid as RequestId },
-				stream_credits: streamCredits === null
-					? { kind: 'none' }
-					: { kind: 'some', value: streamCredits },
+				bulk,
 				track_promise: trackPromise,
 				body,
 			},
@@ -96,6 +99,7 @@ export function request(
 export function response(
 	rid: number,
 	status: ResponseStatus.Ty,
+	bulk = false,
 ): Uint8Array {
 	return encode<Header.Ty>({
 		body: {
@@ -104,14 +108,19 @@ export function response(
 				rid: rid as RequestId,
 				from: UNSTAMPED,
 				to: UNSTAMPED,
+				bulk,
 				status,
 			},
 		},
 	}, Header.serialize);
 }
 
-export function responseOk(rid: number, body: Uint8Array): Uint8Array {
-	return response(rid, { kind: 'ok', value: body });
+export function responseOk(
+	rid: number,
+	body: Uint8Array,
+	bulk = false,
+): Uint8Array {
+	return response(rid, { kind: 'ok', value: body }, bulk);
 }
 
 export function responseThrown(
@@ -120,66 +129,39 @@ export function responseThrown(
 	name: string,
 	message: string,
 	body: Uint8Array,
+	bulk = false,
 ): Uint8Array {
-	return response(rid, { kind: 'thrown', value: { id, name, message, body } });
+	return response(
+		rid,
+		{ kind: 'thrown', value: { id, name, message, body } },
+		bulk,
+	);
 }
 
 export function responseFailed(
 	rid: number,
 	failure: RpcFailure.Ty,
+	bulk = false,
 ): Uint8Array {
-	return response(rid, { kind: 'failed', value: failure });
+	return response(rid, { kind: 'failed', value: failure }, bulk);
 }
 
-export function responseItem(rid: number, body: Uint8Array): Uint8Array {
-	return response(rid, { kind: 'item', value: body });
-}
-
-export function responseStreamEnd(rid: number): Uint8Array {
-	return response(rid, { kind: 'stream_end' });
-}
-
-export function responseStreamThrown(
+export function responseWireError(
 	rid: number,
-	id: number,
-	name: string,
-	message: string,
-	body: Uint8Array,
+	error: WireError.Ty,
+	bulk = false,
 ): Uint8Array {
-	return response(rid, {
-		kind: 'stream_thrown',
-		value: { id, name, message, body },
-	});
-}
-
-export function responseStreamFailed(
-	rid: number,
-	failure: RpcFailure.Ty,
-): Uint8Array {
-	return response(rid, { kind: 'stream_failed', value: failure });
-}
-
-export function streamLane(from: Key, to: Key, rid: number): Lane {
-	return { kind: 'bulk', flow: `s:${rid}:${from}:${to}` };
-}
-
-export function responseLane(
-	from: Key,
-	to: Key,
-	rid: number,
-	status: ResponseStatus.Ty,
-): Lane {
-	switch (status.kind) {
-		case 'ok':
-		case 'thrown':
-		case 'failed':
-			return CONTROL;
-		case 'item':
-		case 'stream_end':
-		case 'stream_thrown':
-		case 'stream_failed':
-			return streamLane(from, to, rid);
+	if (error.kind === 'thrown') {
+		return responseThrown(
+			rid,
+			error.value.id,
+			error.value.name,
+			error.value.message,
+			error.value.body,
+			bulk,
+		);
 	}
+	return responseFailed(rid, error.value, bulk);
 }
 
 export function failureToRpcError(failure: RpcFailure.Ty): RpcError {
@@ -189,26 +171,53 @@ export function failureToRpcError(failure: RpcFailure.Ty): RpcError {
 		case 'unknown_method':
 			return new RpcError('unknown_method', 'unknown method');
 		case 'bad_request':
-			return new RpcError('bad_request', `bad request: ${failure.value}`);
+			return new RpcError('bad_request', failure.value);
 		case 'cancelled':
 			return new RpcError('cancelled', 'request cancelled');
 		case 'internal':
-			return new RpcError(
-				'internal',
-				`remote internal error: ${failure.value}`,
-			);
-		case 'not_streaming':
-			return new RpcError('not_streaming', 'method is not streaming');
+			return new RpcError('internal', failure.value);
 		case 'protocol':
-			return new RpcError('protocol', `protocol error: ${failure.value}`);
+			return new RpcError('protocol', failure.value);
 		case 'unknown_capability':
 			return new RpcError('unknown_capability', 'unknown capability');
 		case 'broken_promise':
-			return new RpcError(
-				'broken_promise',
-				`broken promise: ${failure.value}`,
-			);
+			return new RpcError('broken_promise', failure.value);
+		case 'revoked':
+			return new RpcError('revoked', failure.value);
+		case 'lagged':
+			return new RpcError('lagged', 'stream lagged');
+		case 'expired':
+			return new RpcError('expired', 'expired');
 	}
+}
+
+export function requestLane(
+	from: Key,
+	to: Key,
+	target: CallTarget,
+	bulk: boolean,
+): Lane {
+	if (!bulk || target.kind === 'promise') {
+		return CONTROL;
+	}
+	const key = target.kind === 'service'
+		? 'svc:' + target.value
+		: 'cap:' + target.value;
+	return { kind: 'bulk', flow: 'b:' + from + ':' + to + ':' + key };
+}
+
+export function responseLane(
+	from: Key,
+	to: Key,
+	rid: number,
+	bulk: boolean,
+	ownerCap: CapId | null = null,
+): Lane {
+	if (!bulk) {
+		return CONTROL;
+	}
+	const key = ownerCap !== null ? 'cap:' + ownerCap : 'r:' + rid;
+	return { kind: 'bulk', flow: 'b:' + from + ':' + to + ':' + key };
 }
 
 function message<T>(
@@ -264,17 +273,6 @@ export function cancelRequest(
 	);
 }
 
-export function streamCredit(
-	rid: number,
-	credits: number,
-): Uint8Array {
-	return message(
-		method.stream_credit,
-		{ rid: rid as RequestId, credits },
-		stream_credit.serialize,
-	);
-}
-
 export function capRelease(
 	id: CapId,
 	count: number,
@@ -284,6 +282,29 @@ export function capRelease(
 		{ id, count },
 		cap_release.serialize,
 	);
+}
+
+export function capRevoke(id: CapId, reason: WireError.Ty): Uint8Array {
+	return message(method.cap_revoke, { id, reason }, cap_revoke.serialize);
+}
+
+export function capSync(rid: number, caps: CapSyncEntry.Ty[]): Uint8Array {
+	return request(
+		ID,
+		method.cap_sync,
+		rid,
+		encode({ caps }, cap_sync_req.serialize),
+	);
+}
+
+export function encodeCapSyncResponse(
+	statuses: CapSyncStatus.Ty[],
+): Uint8Array {
+	return encode(statuses, cap_sync_resp.serialize);
+}
+
+export function decodeCapSyncResponse(body: Uint8Array): CapSyncStatus.Ty[] {
+	return decodeBody(body, cap_sync_resp.deserialize);
 }
 
 export function finishPromise(
@@ -446,8 +467,9 @@ export type Incoming =
 	}
 	| { kind: 'remove_forwarded'; index: number }
 	| { kind: 'cancel_request'; rid: number }
-	| { kind: 'stream_credit'; rid: number; credits: number }
 	| { kind: 'cap_release'; id: CapId; count: number }
+	| { kind: 'cap_revoke'; id: CapId; reason: WireError.Ty }
+	| { kind: 'cap_sync'; caps: CapSyncEntry.Ty[] }
 	| { kind: 'finish_promise'; rid: number }
 	| { kind: 'resource_dropped'; id: ResourceId }
 	| { kind: 'pipe_connected'; id: ResourceId; provider: string }
@@ -579,13 +601,17 @@ export function decode(m: number, body: Uint8Array): Incoming {
 					id: decodeBody(body, pipe_release.deserialize).id,
 				},
 			};
-		case method.stream_credit: {
-			const r = decodeBody(body, stream_credit.deserialize);
-			return { kind: 'stream_credit', rid: r.rid, credits: r.credits };
-		}
 		case method.cap_release: {
 			const r = decodeBody(body, cap_release.deserialize);
 			return { kind: 'cap_release', id: r.id, count: r.count };
+		}
+		case method.cap_revoke: {
+			const r = decodeBody(body, cap_revoke.deserialize);
+			return { kind: 'cap_revoke', id: r.id, reason: r.reason };
+		}
+		case method.cap_sync: {
+			const r = decodeBody(body, cap_sync_req.deserialize);
+			return { kind: 'cap_sync', caps: r.caps };
 		}
 		case method.finish_promise: {
 			const r = decodeBody(body, finish_promise.deserialize);

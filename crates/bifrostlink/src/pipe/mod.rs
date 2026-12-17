@@ -25,11 +25,40 @@ pub(crate) const SESSION: &str = "session";
 trait Io: AsyncRead + AsyncWrite + Send {}
 impl<T: AsyncRead + AsyncWrite + Send> Io for T {}
 
-pub struct PipeStream(Pin<Box<dyn Io>>);
+enum StreamInner {
+	Session(driver::SessionStream),
+	Custom(Pin<Box<dyn Io>>),
+}
+
+pub struct PipeStream(StreamInner);
 
 impl PipeStream {
 	pub fn new(io: impl AsyncRead + AsyncWrite + Send + 'static) -> Self {
-		Self(Box::pin(io))
+		Self(StreamInner::Custom(Box::pin(io)))
+	}
+
+	pub(crate) fn from_session(session: driver::SessionStream) -> Self {
+		Self(StreamInner::Session(session))
+	}
+
+	/// Abort this pipe with a reason, sending `PipeFrame::Reset` to the peer so reads/writes fail
+	/// with an error rather than a clean EOF.
+	pub fn abort(self, reason: impl Into<String>) {
+		if let StreamInner::Session(session) = &self.0 {
+			session.abort(reason.into());
+		}
+	}
+
+	pub(crate) fn finish_write(&self) {
+		if let StreamInner::Session(session) = &self.0 {
+			session.finish_write();
+		}
+	}
+
+	pub(crate) fn abandon_read(&self) {
+		if let StreamInner::Session(session) = &self.0 {
+			session.abandon_read();
+		}
 	}
 }
 
@@ -45,7 +74,10 @@ impl AsyncRead for PipeStream {
 		cx: &mut Context<'_>,
 		buf: &mut ReadBuf<'_>,
 	) -> Poll<io::Result<()>> {
-		self.0.as_mut().poll_read(cx, buf)
+		match &mut self.0 {
+			StreamInner::Session(s) => Pin::new(s).poll_read(cx, buf),
+			StreamInner::Custom(s) => s.as_mut().poll_read(cx, buf),
+		}
 	}
 }
 
@@ -55,20 +87,116 @@ impl AsyncWrite for PipeStream {
 		cx: &mut Context<'_>,
 		buf: &[u8],
 	) -> Poll<io::Result<usize>> {
-		self.0.as_mut().poll_write(cx, buf)
+		match &mut self.0 {
+			StreamInner::Session(s) => Pin::new(s).poll_write(cx, buf),
+			StreamInner::Custom(s) => s.as_mut().poll_write(cx, buf),
+		}
 	}
 	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		self.0.as_mut().poll_flush(cx)
+		match &mut self.0 {
+			StreamInner::Session(s) => Pin::new(s).poll_flush(cx),
+			StreamInner::Custom(s) => s.as_mut().poll_flush(cx),
+		}
 	}
 	fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-		self.0.as_mut().poll_shutdown(cx)
+		match &mut self.0 {
+			StreamInner::Session(s) => Pin::new(s).poll_shutdown(cx),
+			StreamInner::Custom(s) => s.as_mut().poll_shutdown(cx),
+		}
 	}
 	fn poll_write_vectored(
 		mut self: Pin<&mut Self>,
 		cx: &mut Context<'_>,
 		bufs: &[io::IoSlice<'_>],
 	) -> Poll<io::Result<usize>> {
-		self.0.as_mut().poll_write_vectored(cx, bufs)
+		match &mut self.0 {
+			StreamInner::Session(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+			StreamInner::Custom(s) => s.as_mut().poll_write_vectored(cx, bufs),
+		}
+	}
+	fn is_write_vectored(&self) -> bool {
+		match &self.0 {
+			StreamInner::Session(s) => s.is_write_vectored(),
+			StreamInner::Custom(s) => s.is_write_vectored(),
+		}
+	}
+}
+
+/// Connected read-only end of a unidirectional `pipe(read)`.
+pub struct PipeReadStream(PipeStream);
+
+impl PipeReadStream {
+	pub(crate) fn from_stream(stream: PipeStream) -> Self {
+		// Half-close the unused outbound direction immediately.
+		stream.finish_write();
+		Self(stream)
+	}
+
+	/// Abort this pipe with a reason, resetting the peer writer with an error.
+	pub fn abort(self, reason: impl Into<String>) {
+		self.0.abort(reason);
+	}
+}
+
+impl fmt::Debug for PipeReadStream {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("PipeReadStream").finish_non_exhaustive()
+	}
+}
+
+impl AsyncRead for PipeReadStream {
+	fn poll_read(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &mut ReadBuf<'_>,
+	) -> Poll<io::Result<()>> {
+		Pin::new(&mut self.0).poll_read(cx, buf)
+	}
+}
+
+/// Connected write-only end of a unidirectional `pipe(write)`.
+pub struct PipeWriteStream(PipeStream);
+
+impl PipeWriteStream {
+	pub(crate) fn from_stream(stream: PipeStream) -> Self {
+		// Stop the unused inbound direction immediately.
+		stream.abandon_read();
+		Self(stream)
+	}
+
+	/// Abort this transfer with an error reason so the reader sees `ConnectionReset` rather than
+	/// a clean EOF.
+	pub fn abort(self, reason: impl Into<String>) {
+		self.0.abort(reason);
+	}
+}
+
+impl fmt::Debug for PipeWriteStream {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("PipeWriteStream").finish_non_exhaustive()
+	}
+}
+
+impl AsyncWrite for PipeWriteStream {
+	fn poll_write(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<io::Result<usize>> {
+		Pin::new(&mut self.0).poll_write(cx, buf)
+	}
+	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		Pin::new(&mut self.0).poll_flush(cx)
+	}
+	fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		Pin::new(&mut self.0).poll_shutdown(cx)
+	}
+	fn poll_write_vectored(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		bufs: &[io::IoSlice<'_>],
+	) -> Poll<io::Result<usize>> {
+		Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
 	}
 	fn is_write_vectored(&self) -> bool {
 		self.0.is_write_vectored()
@@ -137,9 +265,28 @@ enum State {
 	},
 }
 
-pub struct Pipe(State);
+pub struct Pipe {
+	state: State,
+	detached: bool,
+}
 
 impl Pipe {
+	/// Opt this server-created pipe out of automatic capability-scoped teardown.
+	///
+	/// When a pipe is returned from a capability method without calling `detach()`,
+	/// releasing or revoking that capability resets the pipe session (`PipeFrame::Reset`).
+	/// Calling `detach()` on the server before returning the pipe makes it independent of
+	/// the capability's lifecycle (useful for factory or rendezvous handoffs).
+	pub fn detach(&mut self) {
+		self.detached = true;
+	}
+
+	/// Builder variant of [`Pipe::detach`].
+	pub fn detached(mut self) -> Self {
+		self.detached = true;
+		self
+	}
+
 	pub(crate) fn offered(
 		id: ResourceId,
 		to: Vec<u8>,
@@ -147,41 +294,50 @@ impl Pipe {
 		candidates: Vec<(String, Vec<u8>)>,
 		forget: Forget,
 	) -> Self {
-		Self(State::Offered {
-			handle: PipeHandle {
-				id,
-				hint: hint.to_owned(),
-				candidates: candidates
-					.into_iter()
-					.map(|(provider, ticket)| PipeCandidate { provider, ticket })
-					.collect(),
+		Self {
+			state: State::Offered {
+				handle: PipeHandle {
+					id,
+					hint: hint.to_owned(),
+					candidates: candidates
+						.into_iter()
+						.map(|(provider, ticket)| PipeCandidate { provider, ticket })
+						.collect(),
+				},
+				to,
+				forget: Mutex::new(Some(forget)),
 			},
-			to,
-			forget: Mutex::new(Some(forget)),
-		})
+			detached: false,
+		}
 	}
 
 	pub(crate) fn end(ticket: Vec<u8>, hint: &str, host: Arc<dyn DynPeer>) -> Self {
-		Self(State::End {
-			handle: PipeHandle {
-				id: ResourceId(0),
-				hint: hint.to_owned(),
-				candidates: vec![PipeCandidate {
-					provider: rendezvous::RENDEZVOUS.to_owned(),
-					ticket,
-				}],
+		Self {
+			state: State::End {
+				handle: PipeHandle {
+					id: ResourceId(0),
+					hint: hint.to_owned(),
+					candidates: vec![PipeCandidate {
+						provider: rendezvous::RENDEZVOUS.to_owned(),
+						ticket,
+					}],
+				},
+				host,
+				armed: AtomicBool::new(true),
 			},
-			host,
-			armed: AtomicBool::new(true),
-		})
+			detached: false,
+		}
 	}
 
 	pub(crate) fn received(handle: PipeHandle, host: Arc<dyn DynPeer>) -> Self {
-		Self(State::Received {
-			handle,
-			host,
-			armed: true,
-		})
+		Self {
+			state: State::Received {
+				handle,
+				host,
+				armed: true,
+			},
+			detached: false,
+		}
 	}
 
 	pub async fn connect(mut self) -> io::Result<PipeStream> {
@@ -189,7 +345,7 @@ impl Pipe {
 			handle,
 			host,
 			armed,
-		} = &mut self.0
+		} = &mut self.state
 		{
 			*armed.get_mut() = false;
 			return host
@@ -204,7 +360,7 @@ impl Pipe {
 			},
 			host,
 			armed,
-		} = &mut self.0
+		} = &mut self.state
 		else {
 			return Err(io::Error::new(
 				io::ErrorKind::InvalidInput,
@@ -237,7 +393,7 @@ impl Pipe {
 	}
 
 	fn handle(&self) -> &PipeHandle {
-		match &self.0 {
+		match &self.state {
 			State::Offered { handle, .. }
 			| State::Received { handle, .. }
 			| State::End { handle, .. } => handle,
@@ -245,7 +401,7 @@ impl Pipe {
 	}
 
 	pub(crate) fn take_offer(&self) -> Option<PipeHandle> {
-		let State::Offered { forget, .. } = &self.0 else {
+		let State::Offered { forget, .. } = &self.state else {
 			return None;
 		};
 		forget.lock().ok().and_then(|mut f| f.take())?;
@@ -273,7 +429,7 @@ impl fmt::Debug for Pipe {
 
 impl Drop for Pipe {
 	fn drop(&mut self) {
-		match &mut self.0 {
+		match &mut self.state {
 			State::Offered { forget, .. } => {
 				if let Some(forget) = forget.get_mut().ok().and_then(Option::take) {
 					forget()
@@ -425,14 +581,17 @@ pub mod wire {
 	use crate::pds::{Error, Output, Result};
 
 	pub fn serialize<S: EncodeSink>(pipe: &Pipe, output: &mut Output<S>) -> Result<()> {
-		let destination = output.sink_mut().encode_context().destination();
+		let ctx = output.sink_mut().encode_context();
+		let destination = ctx.destination().map(<[u8]>::to_vec);
+		let owner_cap = ctx.owner_cap();
+		let encode_peer = ctx.encode_peer().cloned();
 		if let State::End {
 			handle,
 			host,
 			armed,
-		} = &pipe.0
+		} = &pipe.state
 		{
-			let Some(destination) = destination.map(<[u8]>::to_vec) else {
+			let Some(destination) = destination else {
 				warn!("Pipe can only be serialized inside a bifrostlink message");
 				return Err(Error::InvalidValue);
 			};
@@ -443,11 +602,16 @@ pub mod wire {
 			host.pipe_sent(&handle.candidates[0].ticket, &destination);
 			return generated::pipe_handle::serialize(handle, output);
 		}
-		let State::Offered { to, forget, .. } = &pipe.0 else {
+		let State::Offered {
+			handle,
+			to,
+			forget,
+		} = &pipe.state
+		else {
 			warn!("a received pipe can't be sent on");
 			return Err(Error::InvalidValue);
 		};
-		match destination.map(|dest| dest == to.as_slice()) {
+		match destination.as_deref().map(|dest| dest == to.as_slice()) {
 			None => {
 				warn!("Pipe can only be serialized inside a bifrostlink message");
 				return Err(Error::InvalidValue);
@@ -461,6 +625,11 @@ pub mod wire {
 		if forget.lock().ok().and_then(|mut f| f.take()).is_none() {
 			warn!("pipe already sent");
 			return Err(Error::InvalidValue);
+		}
+		if !pipe.detached
+			&& let (Some(peer), Some(cap_id)) = (encode_peer, owner_cap)
+		{
+			peer.pipe_register_owner_cap(handle.id, cap_id);
 		}
 		generated::pipe_handle::serialize(pipe.handle(), output)
 	}
@@ -483,6 +652,124 @@ pub mod wire {
 			return Ok(Pipe::end(candidate.ticket.clone(), &handle.hint, host));
 		}
 		Ok(Pipe::received(handle, host))
+	}
+}
+
+/// Unidirectional read-only pipe end (`pipe(read)` in PDS schemas).
+#[derive(Debug)]
+pub struct PipeReader(Pipe);
+
+impl PipeReader {
+	pub(crate) fn from_pipe(pipe: Pipe) -> Self {
+		Self(pipe)
+	}
+
+	/// Opt this server-created pipe out of automatic capability-scoped teardown.
+	pub fn detach(&mut self) {
+		self.0.detach();
+	}
+
+	/// Builder variant of [`PipeReader::detach`].
+	pub fn detached(mut self) -> Self {
+		self.0.detach();
+		self
+	}
+
+	/// Connect and return the read-only stream (`AsyncRead`).
+	pub async fn connect(self) -> io::Result<PipeReadStream> {
+		Ok(PipeReadStream::from_stream(self.0.connect().await?))
+	}
+}
+
+/// Unidirectional write-only pipe end (`pipe(write)` in PDS schemas).
+#[derive(Debug)]
+pub struct PipeWriter(Pipe);
+
+impl PipeWriter {
+	pub(crate) fn from_pipe(pipe: Pipe) -> Self {
+		Self(pipe)
+	}
+
+	/// Opt this server-created pipe out of automatic capability-scoped teardown.
+	pub fn detach(&mut self) {
+		self.0.detach();
+	}
+
+	/// Builder variant of [`PipeWriter::detach`].
+	pub fn detached(mut self) -> Self {
+		self.0.detach();
+		self
+	}
+
+	/// Connect and return the write-only stream (`AsyncWrite` + `abort`).
+	pub async fn connect(self) -> io::Result<PipeWriteStream> {
+		Ok(PipeWriteStream::from_stream(self.0.connect().await?))
+	}
+}
+
+/// Offerer accept handle paired with a [`PipeWriter`] sent to the remote peer.
+pub struct PipeReadAccept(PipeAccept);
+
+impl PipeReadAccept {
+	pub(crate) fn from_accept(accept: PipeAccept) -> Self {
+		Self(accept)
+	}
+
+	pub async fn accept(self) -> io::Result<PipeReadStream> {
+		Ok(PipeReadStream::from_stream(self.0.accept().await?))
+	}
+}
+
+/// Offerer accept handle paired with a [`PipeReader`] sent to the remote peer.
+pub struct PipeWriteAccept(PipeAccept);
+
+impl PipeWriteAccept {
+	pub(crate) fn from_accept(accept: PipeAccept) -> Self {
+		Self(accept)
+	}
+
+	pub async fn accept(self) -> io::Result<PipeWriteStream> {
+		Ok(PipeWriteStream::from_stream(self.0.accept().await?))
+	}
+}
+
+pub mod wire_reader {
+	use super::{PipeReader, wire};
+	use crate::context::{DecodeBacking, EncodeSink};
+	use crate::pds::{Input, Output, Result};
+
+	pub fn serialize<S: EncodeSink>(pipe: &PipeReader, output: &mut Output<S>) -> Result<()> {
+		wire::serialize(&pipe.0, output)
+	}
+
+	pub fn size_of(pipe: &PipeReader) -> usize {
+		wire::size_of(&pipe.0)
+	}
+
+	pub fn deserialize<B: crate::pds::Backing<'static> + DecodeBacking>(
+		input: &mut Input<'static, B>,
+	) -> Result<PipeReader> {
+		Ok(PipeReader::from_pipe(wire::deserialize(input)?))
+	}
+}
+
+pub mod wire_writer {
+	use super::{PipeWriter, wire};
+	use crate::context::{DecodeBacking, EncodeSink};
+	use crate::pds::{Input, Output, Result};
+
+	pub fn serialize<S: EncodeSink>(pipe: &PipeWriter, output: &mut Output<S>) -> Result<()> {
+		wire::serialize(&pipe.0, output)
+	}
+
+	pub fn size_of(pipe: &PipeWriter) -> usize {
+		wire::size_of(&pipe.0)
+	}
+
+	pub fn deserialize<B: crate::pds::Backing<'static> + DecodeBacking>(
+		input: &mut Input<'static, B>,
+	) -> Result<PipeWriter> {
+		Ok(PipeWriter::from_pipe(wire::deserialize(input)?))
 	}
 }
 
@@ -1471,6 +1758,59 @@ mod tests {
 		drop(offering.await);
 		let ended = timeout(WAIT, connecting).await.expect("ended in time");
 		let _ = ended.expect("joined");
+		settled(&[&a, &b]).await;
+	}
+
+	#[cfg(madsim)]
+	#[tokio::test]
+	async fn unidirectional_pipe_transfers_and_abort_fails_reader() {
+		let (a, b) = linked();
+		// 1. Clean transfer over uni_pipe_pair (PipeWriter -> PipeReader)
+		let (writer, reader) = a.uni_pipe_pair("copy");
+		let held = serve(&b);
+		assert_eq!(client(&a, 2).hold(reader.0).await.expect("held"), 0);
+		let reader = super::PipeReader::from_pipe(held.held.lock().unwrap().pop().expect("held"));
+
+		let write_task = tokio::spawn(async move {
+			let mut w = writer.connect().await.expect("writer connected");
+			w.write_all(b"direct file bytes").await.expect("write");
+			w.shutdown().await.expect("shutdown");
+		});
+		let mut r = timeout(WAIT, reader.connect())
+			.await
+			.expect("connected")
+			.expect("reader");
+		let mut got = Vec::new();
+		timeout(WAIT, r.read_to_end(&mut got))
+			.await
+			.expect("read")
+			.expect("eof");
+		write_task.await.expect("write task");
+		assert_eq!(got, b"direct file bytes");
+
+		// 2. PipeWriteStream::abort(reason) fails the reader with an error rather than clean EOF
+		let (writer, reader) = a.uni_pipe_pair("abort");
+		assert_eq!(client(&a, 2).hold(reader.0).await.expect("held"), 0);
+		let reader = super::PipeReader::from_pipe(held.held.lock().unwrap().pop().expect("held"));
+		let abort_task = tokio::spawn(async move {
+			let mut w = writer.connect().await.expect("writer connected");
+			w.write_all(b"partial").await.expect("write");
+			w.abort("disk read failed");
+		});
+		let mut r = timeout(WAIT, reader.connect())
+			.await
+			.expect("connected")
+			.expect("reader");
+		let mut buf = Vec::new();
+		let err = timeout(WAIT, r.read_to_end(&mut buf))
+			.await
+			.expect("in time")
+			.expect_err("expected reset error, not clean EOF");
+		abort_task.await.expect("abort task");
+		assert!(
+			err.to_string().contains("disk read failed"),
+			"unexpected error: {err}"
+		);
 		settled(&[&a, &b]).await;
 	}
 }

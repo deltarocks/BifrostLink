@@ -1,9 +1,14 @@
 import { Output, PdsError } from '@deltarocks/pds-bytes-runtime';
 import {
 	BifrostError,
+	brokenWireError,
 	type ErrorDecoder,
 	type ErrorEncoder,
+	errorToWireError,
+	RawThrownError,
 	RpcError,
+	wireErrorToError,
+	type WireErrorTy,
 } from './error.ts';
 import type { Ty as CapId } from './generated/CapId.ts';
 import type { Ty as RequestId } from './generated/RequestId.ts';
@@ -12,12 +17,6 @@ import * as internal from './internal.ts';
 import type { CallTarget } from './internal.ts';
 import type { Key } from './key.ts';
 import { log } from './log.ts';
-import {
-	DEFAULT_STREAM_WINDOW,
-	OutputStream,
-	type OutputStreamEvent,
-	type StreamOptions,
-} from './output_stream.ts';
 import type { PipeHost } from './pipe/host.ts';
 import {
 	type CapDecodeHost,
@@ -28,7 +27,10 @@ import {
 	type Parked,
 	type Pump,
 } from './resource.ts';
-import { AsyncQueue } from './stream.ts';
+import { type ReconnectWaiter, STATIC_RECONNECT_WAITER } from './resume.ts';
+import { Stream, type StreamOptions } from './stream_cap.ts';
+
+export { RawThrownError };
 
 export type Encoded = {
 	body: Uint8Array;
@@ -40,13 +42,13 @@ export type Encoded = {
 };
 
 export type CapMethodFlags =
-	| { kind: 'request'; cancel: boolean }
-	| { kind: 'stream' }
-	| { kind: 'notification'; blocking: boolean }
+	| { kind: 'request'; cancel: boolean; bulk?: boolean }
+	| { kind: 'notification'; blocking: boolean; bulk?: boolean }
 	| { kind: 'proxy' };
 
 export interface DynCall {
 	readonly body: Uint8Array;
+	readonly bulk?: boolean;
 	decode<T>(deserialize: (input: DecodeInput) => T): T;
 	encode(serialize: (output: EncodeOutput) => void): Encoded;
 	encodePromise(
@@ -58,6 +60,8 @@ export interface DynCall {
 export interface DynCapServer {
 	readonly interfaceId: number;
 	readonly interfaceName: string;
+	readonly isResumable?: boolean;
+	resumeId?(): Uint8Array | undefined;
 	methodFlags(id: number): CapMethodFlags | undefined;
 	errorEncoders(id: number): ReadonlyMap<number, ErrorEncoder>;
 	dispatchRequest(
@@ -65,29 +69,72 @@ export interface DynCapServer {
 		call: DynCall,
 		signal: AbortSignal,
 	): Promise<Encoded>;
-	dispatchStream(
-		id: number,
-		call: DynCall,
-		signal: AbortSignal,
-	): {
-		items: AsyncIterable<unknown>;
-		encodeItem: (item: unknown, output: EncodeOutput) => void;
-		errorEncoders: ReadonlyMap<number, ErrorEncoder>;
-	};
 	dispatchNotification(id: number, call: DynCall): Promise<void>;
 	onRelease?(): void;
+	onRevoke?(reason: WireErrorTy): void;
 }
 
-export class RawThrownError extends Error {
-	override name = 'RawThrownError';
+export class RawCapControl {
+	#revoked: WireErrorTy | null = null;
+	#hooks: Array<(err: WireErrorTy) => void> = [];
+
+	isRevoked(): boolean {
+		return this.#revoked !== null;
+	}
+
+	revokedError(): WireErrorTy | null {
+		return this.#revoked;
+	}
+
+	addHook(hook: (err: WireErrorTy) => void): () => void {
+		if (this.#revoked !== null) {
+			hook(this.#revoked);
+			return () => {};
+		}
+		this.#hooks.push(hook);
+		return () => {
+			const idx = this.#hooks.indexOf(hook);
+			if (idx >= 0) this.#hooks.splice(idx, 1);
+		};
+	}
+
+	revoke(err: WireErrorTy): void {
+		if (this.#revoked !== null) {
+			return;
+		}
+		this.#revoked = err;
+		const hooks = this.#hooks.splice(0);
+		for (const h of hooks) {
+			h(err);
+		}
+	}
+}
+
+export class CapControl<E = RpcError> {
+	readonly #raw: RawCapControl;
+	readonly #errorEncoders: ReadonlyMap<number, ErrorEncoder>;
 
 	constructor(
-		readonly errorId: number,
-		readonly errorName: string,
-		readonly remoteMessage: string,
-		readonly body: Uint8Array,
+		raw: RawCapControl,
+		errorEncoders: ReadonlyMap<number, ErrorEncoder>,
 	) {
-		super(remoteMessage);
+		this.#raw = raw;
+		this.#errorEncoders = errorEncoders;
+	}
+
+	get revoked(): boolean {
+		return this.#raw.isRevoked();
+	}
+
+	revoke(reason: string | E): void {
+		if (typeof reason === 'string') {
+			this.#raw.revoke({
+				kind: 'failure',
+				value: { kind: 'revoked', value: reason },
+			});
+			return;
+		}
+		this.#raw.revoke(errorToWireError(reason, this.#errorEncoders));
 	}
 }
 
@@ -96,6 +143,7 @@ export interface CapPeer {
 	readonly peerKey: Key;
 	readonly peerBytes: Uint8Array;
 	releaseCap(id: CapId, count: number): void;
+	unregisterRemoteCap(ref: RemoteCapRef): void;
 	finishPromise(rid: number): void;
 	requestOnTarget<T>(
 		target: CallTarget,
@@ -105,6 +153,7 @@ export interface CapPeer {
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
 		signal?: AbortSignal,
 		afterDeliver?: () => void,
+		bulk?: boolean,
 	): Promise<T>;
 	requestPipelinedOnTarget<T>(
 		target: CallTarget,
@@ -118,22 +167,14 @@ export interface CapPeer {
 		) => void,
 		signal?: AbortSignal,
 		afterDeliver?: () => void,
+		bulk?: boolean,
 	): CapPromise<T>;
-	requestStreamOnTarget<T>(
-		target: CallTarget,
-		method: number,
-		window: number,
-		serialize: (output: EncodeOutput) => void,
-		deserialize: (input: DecodeInput) => T,
-		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
-		options?: StreamOptions,
-		afterDeliver?: () => void,
-	): OutputStream<T>;
 	notifyOnTarget(
 		target: CallTarget,
 		method: number,
 		serialize: (output: EncodeOutput) => void,
 		afterDeliver?: () => void,
+		bulk?: boolean,
 	): void;
 	proxyRequestRaw(
 		target: CallTarget,
@@ -142,20 +183,14 @@ export interface CapPeer {
 		trackPromise: boolean,
 		signal?: AbortSignal,
 		afterDeliver?: () => void,
+		bulk?: boolean,
 	): Promise<Uint8Array>;
-	proxyStreamRaw(
-		target: CallTarget,
-		method: number,
-		body: Uint8Array,
-		window: number,
-		signal?: AbortSignal,
-		afterDeliver?: () => void,
-	): AsyncIterable<Uint8Array>;
 	proxyNotifyRaw(
 		target: CallTarget,
 		method: number,
 		body: Uint8Array,
 		afterDeliver?: () => void,
+		bulk?: boolean,
 	): void;
 }
 
@@ -168,7 +203,7 @@ export function pathKey(path: CapPath): string {
 type AnchorState =
 	| { kind: 'pending' }
 	| { kind: 'resolved'; caps: Map<string, CapHandle> }
-	| { kind: 'failed'; reason: string };
+	| { kind: 'failed'; error: WireErrorTy };
 
 export class PromiseAnchor {
 	readonly peer: CapPeer | null;
@@ -203,18 +238,18 @@ export class PromiseAnchor {
 	):
 		| { kind: 'pending' }
 		| { kind: 'resolved'; handle: CapHandle }
-		| { kind: 'failed'; reason: string } {
+		| { kind: 'failed'; error: WireErrorTy } {
 		if (this.#state.kind === 'pending') {
 			return { kind: 'pending' };
 		}
 		if (this.#state.kind === 'failed') {
-			return { kind: 'failed', reason: this.#state.reason };
+			return { kind: 'failed', error: this.#state.error };
 		}
 		const handle = this.#state.caps.get(pathKey(path));
 		if (handle === undefined) {
 			return {
 				kind: 'failed',
-				reason: 'missing capability at promise path',
+				error: brokenWireError('missing capability at promise path'),
 			};
 		}
 		return { kind: 'resolved', handle };
@@ -241,7 +276,10 @@ export class PromiseAnchor {
 			for (const handle of caps.values()) {
 				handle.dispose();
 			}
-			this.#state = { kind: 'failed', reason: 'promise disposed' };
+			this.#state = {
+				kind: 'failed',
+				error: brokenWireError('promise disposed'),
+			};
 		} else {
 			this.#state = { kind: 'resolved', caps };
 		}
@@ -249,11 +287,12 @@ export class PromiseAnchor {
 		this.#maybeFinish();
 	}
 
-	fail(reason: string): void {
+	fail(error: WireErrorTy | string): void {
 		if (this.#state.kind !== 'pending') {
 			return;
 		}
-		this.#state = { kind: 'failed', reason };
+		const wireErr = typeof error === 'string' ? brokenWireError(error) : error;
+		this.#state = { kind: 'failed', error: wireErr };
 		this.#wakeAll();
 		this.#maybeFinish();
 	}
@@ -265,7 +304,10 @@ export class PromiseAnchor {
 		this.#disposed = true;
 		if (this.#state.kind === 'resolved') {
 			const caps = this.#state.caps;
-			this.#state = { kind: 'failed', reason: 'promise disposed' };
+			this.#state = {
+				kind: 'failed',
+				error: brokenWireError('promise disposed'),
+			};
 			for (const handle of caps.values()) {
 				handle.dispose();
 			}
@@ -273,7 +315,10 @@ export class PromiseAnchor {
 		this.#maybeFinish();
 	}
 
-	async waitForPath(path: readonly number[]): Promise<CapHandle> {
+	async waitForPath(
+		path: readonly number[],
+		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
+	): Promise<CapHandle> {
 		while (this.#state.kind === 'pending') {
 			await new Promise<void>((resolve) => this.#waiters.push(resolve));
 		}
@@ -281,9 +326,9 @@ export class PromiseAnchor {
 		if (res.kind === 'resolved') {
 			return res.handle;
 		}
-		throw new RpcError(
-			'broken_promise',
-			res.kind === 'failed' ? res.reason : 'promise failed',
+		throw wireErrorToError(
+			res.kind === 'failed' ? res.error : brokenWireError('promise failed'),
+			errorDecoders,
 		);
 	}
 
@@ -343,7 +388,7 @@ export class CapPromise<T> implements Promise<T>, Disposable {
 
 	static failed<T>(error: Error): CapPromise<T> {
 		const anchor = new PromiseAnchor(null, 0);
-		anchor.fail(error.message);
+		anchor.fail(errorToWireError(error, EMPTY_ENCODERS));
 		const promise = Promise.reject(error);
 		return new CapPromise<T>(promise, anchor);
 	}
@@ -368,6 +413,7 @@ export class CapPromise<T> implements Promise<T>, Disposable {
 			| null,
 	): Promise<TResult1 | TResult2> {
 		this.#awaited = true;
+		this.#rejectionHandled = true;
 		return this.#promise.then(onfulfilled, onrejected);
 	}
 
@@ -377,19 +423,21 @@ export class CapPromise<T> implements Promise<T>, Disposable {
 			| null,
 	): Promise<T | TResult> {
 		this.#awaited = true;
+		this.#rejectionHandled = true;
 		return this.#promise.catch(onrejected);
 	}
 
 	finally(onfinally?: (() => void) | null): Promise<T> {
 		this.#awaited = true;
+		this.#rejectionHandled = true;
 		return this.#promise.finally(onfinally);
 	}
 
 	dispose(): void {
 		if (!this.#awaited) {
 			this.#suppressUnhandledRejection();
-			this.#anchor.dispose();
 		}
+		this.#anchor.dispose();
 	}
 
 	[Symbol.dispose](): void {
@@ -400,44 +448,46 @@ export class CapPromise<T> implements Promise<T>, Disposable {
 type IncomingPromiseInner =
 	| { kind: 'pending' }
 	| { kind: 'resolved'; handle: CapHandle }
-	| { kind: 'failed'; reason: string };
+	| { kind: 'failed'; error: WireErrorTy };
 
 export class IncomingPromiseState {
 	#state: IncomingPromiseInner = { kind: 'pending' };
 	#waiters: Array<() => void> = [];
 
-	resolve(handle: CapHandle): void {
-		if (this.#state.kind !== 'pending') {
-			handle.dispose();
-			return;
-		}
-		this.#state = { kind: 'resolved', handle };
-		this.#wake();
-	}
-
-	fail(reason: string): void {
-		if (this.#state.kind !== 'pending') {
-			return;
-		}
-		this.#state = { kind: 'failed', reason };
-		this.#wake();
-	}
-
 	tryResolved(): CapHandle | null {
 		return this.#state.kind === 'resolved' ? this.#state.handle : null;
 	}
 
-	async wait(): Promise<CapHandle> {
+	resolve(handle: CapHandle): void {
+		if (this.#state.kind !== 'pending') {
+			return;
+		}
+		this.#state = { kind: 'resolved', handle };
+		this.#wakeAll();
+	}
+
+	fail(error: WireErrorTy | string): void {
+		if (this.#state.kind !== 'pending') {
+			return;
+		}
+		const wireErr = typeof error === 'string' ? brokenWireError(error) : error;
+		this.#state = { kind: 'failed', error: wireErr };
+		this.#wakeAll();
+	}
+
+	async wait(
+		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
+	): Promise<CapHandle> {
 		while (this.#state.kind === 'pending') {
 			await new Promise<void>((resolve) => this.#waiters.push(resolve));
 		}
 		if (this.#state.kind === 'resolved') {
 			return this.#state.handle;
 		}
-		throw new RpcError('broken_promise', this.#state.reason);
+		throw wireErrorToError(this.#state.error, errorDecoders);
 	}
 
-	#wake(): void {
+	#wakeAll(): void {
 		const waiters = this.#waiters;
 		this.#waiters = [];
 		for (const w of waiters) {
@@ -446,11 +496,128 @@ export class IncomingPromiseState {
 	}
 }
 
-type RemoteCapRef = {
+export type RemoteCapStatus =
+	| { kind: 'active' }
+	| { kind: 'detached' }
+	| { kind: 'revoked'; error: WireErrorTy };
+
+export class RemoteCapRef {
 	readonly peer: CapPeer;
-	readonly id: CapId;
-	refCount: number;
-};
+	id: CapId;
+	readonly resumable: boolean;
+	readonly interfaceId: number;
+	readonly resumeId: Uint8Array | null;
+	refCount = 1;
+	status: RemoteCapStatus = { kind: 'active' };
+	#waiters: Array<() => void> = [];
+	#revokeHooks: Array<(err: WireErrorTy) => void> = [];
+
+	constructor(
+		peer: CapPeer,
+		id: CapId,
+		resumable = false,
+		interfaceId = 0,
+		resumeId: Uint8Array | null = null,
+	) {
+		this.peer = peer;
+		this.id = id;
+		this.resumable = resumable;
+		this.interfaceId = interfaceId;
+		this.resumeId = resumeId;
+	}
+
+	pin(): () => void {
+		this.refCount++;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			releaseRemoteRef(this);
+		};
+	}
+
+	markDetached(): void {
+		if (this.status.kind !== 'active') {
+			return;
+		}
+		this.status = { kind: 'detached' };
+	}
+
+	markActive(newId: CapId): void {
+		if (this.status.kind === 'revoked') {
+			return;
+		}
+		this.id = newId;
+		this.status = { kind: 'active' };
+		this.#wakeAll();
+	}
+
+	markRevoked(error: WireErrorTy): void {
+		if (this.status.kind === 'revoked') {
+			return;
+		}
+		this.status = { kind: 'revoked', error };
+		this.#wakeAll();
+		const hooks = this.#revokeHooks.splice(0);
+		for (const h of hooks) {
+			h(error);
+		}
+	}
+
+	addRevokeHook(hook: (err: WireErrorTy) => void): () => void {
+		if (this.status.kind === 'revoked') {
+			hook(this.status.error);
+			return () => {};
+		}
+		this.#revokeHooks.push(hook);
+		return () => {
+			const idx = this.#revokeHooks.indexOf(hook);
+			if (idx >= 0) this.#revokeHooks.splice(idx, 1);
+		};
+	}
+
+	async waitResumed(
+		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
+		signal?: AbortSignal,
+	): Promise<void> {
+		while (true) {
+			if (signal?.aborted) {
+				throw new RpcError('cancelled', 'wait cancelled');
+			}
+			if (this.status.kind === 'active') {
+				return;
+			}
+			if (this.status.kind === 'revoked') {
+				throw wireErrorToError(this.status.error, errorDecoders);
+			}
+			await new Promise<void>((resolve, reject) => {
+				let settled = false;
+				const onWake = () => {
+					if (settled) return;
+					settled = true;
+					signal?.removeEventListener('abort', onAbort);
+					resolve();
+				};
+				const onAbort = () => {
+					if (settled) return;
+					settled = true;
+					const idx = this.#waiters.indexOf(onWake);
+					if (idx >= 0) this.#waiters.splice(idx, 1);
+					reject(new RpcError('cancelled', 'wait cancelled'));
+				};
+				this.#waiters.push(onWake);
+				signal?.addEventListener('abort', onAbort, { once: true });
+			});
+		}
+	}
+
+	#wakeAll(): void {
+		const list = this.#waiters.splice(0);
+		for (const w of list) {
+			w();
+		}
+	}
+}
 
 type RemoteHeld = {
 	ref: RemoteCapRef;
@@ -470,7 +637,10 @@ function releaseRemoteRef(ref: RemoteCapRef): void {
 	}
 	ref.refCount--;
 	if (ref.refCount === 0) {
-		ref.peer.releaseCap(ref.id, 1);
+		ref.peer.unregisterRemoteCap(ref);
+		if (ref.status.kind === 'active') {
+			ref.peer.releaseCap(ref.id, 1);
+		}
 	}
 }
 
@@ -506,6 +676,7 @@ function localDecode<T>(
 ): T {
 	const capHost: CapDecodeHost = {
 		adoptSenderHosted: () => CapHandle.__broken('unexpected sender_hosted'),
+		adoptResumable: () => CapHandle.__broken('unexpected resumable'),
 		resolveReceiverHosted: () =>
 			CapHandle.__broken('unexpected receiver_hosted'),
 		resolveIncomingPromise: () =>
@@ -519,9 +690,11 @@ function localDecode<T>(
 function makeLocalDynCall(
 	body: Uint8Array,
 	localCaps: CapHandle[],
+	bulk = false,
 ): DynCall {
 	return {
 		body,
+		bulk,
 		decode<T>(deserialize: (input: DecodeInput) => T): T {
 			return localDecode(body, localCaps, deserialize);
 		},
@@ -538,11 +711,11 @@ function makeLocalDynCall(
 			serialize: (output: EncodeOutput) => void,
 			collect: (resolve: (path: number[], handle: CapHandle) => void) => void,
 		): Encoded {
+			const res = localEncode(serialize);
 			const promiseCaps: Array<[number[], CapHandle]> = [];
 			collect((path, handle) => {
 				promiseCaps.push([path, handle.retain()]);
 			});
-			const res = localEncode(serialize);
 			return {
 				body: res.body,
 				parked: [],
@@ -619,12 +792,20 @@ function mapLocalError(
 	);
 }
 
+const EMPTY_ENCODERS: ReadonlyMap<number, ErrorEncoder> = new Map();
+const EMPTY_DECODERS: ReadonlyMap<number, ErrorDecoder> = new Map();
+
 type CapHandleState =
-	| { kind: 'local'; server: DynCapServer; raw: unknown }
+	| {
+		kind: 'local';
+		server: DynCapServer;
+		raw: unknown;
+		control?: RawCapControl;
+	}
 	| { kind: 'remote'; held: RemoteHeld }
 	| { kind: 'promised'; anchor: PromiseAnchor; path: number[] }
 	| { kind: 'incoming_promise'; state: IncomingPromiseState }
-	| { kind: 'broken'; reason: string };
+	| { kind: 'broken'; error: WireErrorTy };
 
 export class CapHandle {
 	readonly #state: CapHandleState;
@@ -636,13 +817,45 @@ export class CapHandle {
 		}
 	}
 
-	static local(server: DynCapServer, raw: unknown): CapHandle {
-		return new CapHandle({ kind: 'local', server, raw });
+	static local(
+		server: DynCapServer,
+		raw: unknown,
+		control?: RawCapControl,
+	): CapHandle {
+		return new CapHandle({ kind: 'local', server, raw, control });
+	}
+
+	static localControlled(
+		server: DynCapServer,
+		raw: unknown,
+	): [CapHandle, RawCapControl] {
+		const control = new RawCapControl();
+		return [
+			new CapHandle({ kind: 'local', server, raw, control }),
+			control,
+		];
+	}
+
+	static __remoteRef(ref: RemoteCapRef): CapHandle {
+		return new CapHandle({ kind: 'remote', held: { ref, disposed: false } });
 	}
 
 	static __remote(peer: CapPeer, id: CapId): CapHandle {
-		const ref: RemoteCapRef = { peer, id, refCount: 1 };
+		const ref = new RemoteCapRef(peer, id, false, 0, null);
 		return new CapHandle({ kind: 'remote', held: { ref, disposed: false } });
+	}
+
+	static __remoteResumable(
+		peer: CapPeer,
+		id: CapId,
+		interfaceId: number,
+		resumeId: Uint8Array,
+	): [CapHandle, RemoteCapRef] {
+		const ref = new RemoteCapRef(peer, id, true, interfaceId, resumeId);
+		return [
+			new CapHandle({ kind: 'remote', held: { ref, disposed: false } }),
+			ref,
+		];
 	}
 
 	static __promised(anchor: PromiseAnchor, path: number[]): CapHandle {
@@ -654,7 +867,11 @@ export class CapHandle {
 	}
 
 	static __broken(reason: string): CapHandle {
-		return new CapHandle({ kind: 'broken', reason });
+		return new CapHandle({ kind: 'broken', error: brokenWireError(reason) });
+	}
+
+	static __brokenError(error: WireErrorTy): CapHandle {
+		return new CapHandle({ kind: 'broken', error });
 	}
 
 	retain(): CapHandle {
@@ -683,6 +900,67 @@ export class CapHandle {
 		}
 	}
 
+	resumeId(): Uint8Array | undefined {
+		switch (this.#state.kind) {
+			case 'remote':
+				return this.#state.held.ref.resumeId ?? undefined;
+			case 'local':
+				return this.#state.server.resumeId?.();
+			case 'promised': {
+				const res = this.#state.anchor.resolvedAt(this.#state.path);
+				return res.kind === 'resolved' ? res.handle.resumeId() : undefined;
+			}
+			case 'incoming_promise': {
+				const res = this.#state.state.tryResolved();
+				return res !== null ? res.resumeId() : undefined;
+			}
+			case 'broken':
+				return undefined;
+		}
+	}
+
+	reconnectWaiter(): ReconnectWaiter {
+		if (this.#state.kind === 'remote') {
+			const ref = this.#state.held.ref;
+			if (ref.resumable) {
+				return {
+					waitReady: (errorDecoders, signal) =>
+						ref.waitResumed(errorDecoders, signal),
+				};
+			}
+			return STATIC_RECONNECT_WAITER;
+		}
+		if (this.#state.kind === 'promised') {
+			const { anchor, path } = this.#state;
+			return {
+				waitReady: async (errorDecoders, signal) => {
+					const h = await anchor.waitForPath(path, errorDecoders);
+					await h.reconnectWaiter().waitReady(errorDecoders, signal);
+				},
+			};
+		}
+		if (this.#state.kind === 'incoming_promise') {
+			const incoming = this.#state.state;
+			return {
+				waitReady: async (errorDecoders, signal) => {
+					const h = await incoming.wait(errorDecoders);
+					await h.reconnectWaiter().waitReady(errorDecoders, signal);
+				},
+			};
+		}
+		return STATIC_RECONNECT_WAITER;
+	}
+
+	__addRevokeHook(hook: (err: WireErrorTy) => void): () => void {
+		if (this.#state.kind === 'remote') {
+			return this.#state.held.ref.addRevokeHook(hook);
+		}
+		if (this.#state.kind === 'local' && this.#state.control !== undefined) {
+			return this.#state.control.addHook(hook);
+		}
+		return () => {};
+	}
+
 	asLocal<S>(): S | undefined {
 		switch (this.#state.kind) {
 			case 'local':
@@ -705,18 +983,39 @@ export class CapHandle {
 		return this.#state;
 	}
 
+	#checkRemoteStatus(
+		ref: RemoteCapRef,
+		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
+	): Error | null {
+		if (ref.status.kind === 'detached') {
+			return new RpcError(
+				'disconnected',
+				'capability detached during reconnect',
+			);
+		}
+		if (ref.status.kind === 'revoked') {
+			return wireErrorToError(ref.status.error, errorDecoders);
+		}
+		return null;
+	}
+
 	request<T>(
 		method: number,
 		serialize: (output: EncodeOutput) => void,
 		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
 		signal?: AbortSignal,
+		bulk = false,
 	): Promise<T> {
 		if (signal?.aborted) {
 			return Promise.reject(signal.reason);
 		}
 		switch (this.#state.kind) {
-			case 'local':
+			case 'local': {
+				const revoked = this.#state.control?.revokedError();
+				if (revoked !== null && revoked !== undefined) {
+					return Promise.reject(wireErrorToError(revoked, errorDecoders));
+				}
 				return this.#localRequest(
 					this.#state.server,
 					method,
@@ -724,17 +1023,34 @@ export class CapHandle {
 					deserialize,
 					errorDecoders,
 					signal,
+					bulk,
 				);
+			}
 			case 'remote': {
-				const { ref } = this.#state.held;
-				return ref.peer.requestOnTarget(
-					{ kind: 'cap', value: ref.id },
-					method,
-					serialize,
-					deserialize,
-					errorDecoders,
-					signal,
-				);
+				const { ref, disposed } = this.#state.held;
+				if (disposed) {
+					return Promise.reject(
+						new RpcError('broken_promise', 'capability already disposed'),
+					);
+				}
+				const err = this.#checkRemoteStatus(ref, errorDecoders);
+				if (err !== null) {
+					return Promise.reject(err);
+				}
+				return ref.peer
+					.requestOnTarget(
+						{ kind: 'cap', value: ref.id },
+						method,
+						serialize,
+						deserialize,
+						errorDecoders,
+						signal,
+						undefined,
+						bulk,
+					)
+					.finally(() => {
+						void this.#state;
+					});
 			}
 			case 'promised': {
 				const { anchor, path } = this.#state;
@@ -746,10 +1062,13 @@ export class CapHandle {
 						deserialize,
 						errorDecoders,
 						signal,
+						bulk,
 					);
 				}
 				if (state.kind === 'failed') {
-					return Promise.reject(new RpcError('broken_promise', state.reason));
+					return Promise.reject(
+						wireErrorToError(state.error, errorDecoders),
+					);
 				}
 				anchor.markPipelined();
 				if (anchor.peer !== null) {
@@ -768,19 +1087,20 @@ export class CapHandle {
 						errorDecoders,
 						signal,
 						release,
+						bulk,
 					);
 				}
-				return anchor.waitForPath(path).then((h) =>
-					h.request(method, serialize, deserialize, errorDecoders, signal)
+				return anchor.waitForPath(path, errorDecoders).then((h) =>
+					h.request(method, serialize, deserialize, errorDecoders, signal, bulk)
 				);
 			}
 			case 'incoming_promise':
-				return this.#state.state.wait().then((h) =>
-					h.request(method, serialize, deserialize, errorDecoders, signal)
+				return this.#state.state.wait(errorDecoders).then((h) =>
+					h.request(method, serialize, deserialize, errorDecoders, signal, bulk)
 				);
 			case 'broken':
 				return Promise.reject(
-					new RpcError('broken_promise', this.#state.reason),
+					wireErrorToError(this.#state.error, errorDecoders),
 				);
 		}
 	}
@@ -795,6 +1115,7 @@ export class CapHandle {
 			resolve: (path: number[], handle: CapHandle) => void,
 		) => void,
 		signal?: AbortSignal,
+		bulk = false,
 	): CapPromise<T> {
 		if (signal?.aborted) {
 			const err = signal.reason instanceof Error
@@ -804,6 +1125,10 @@ export class CapHandle {
 		}
 		switch (this.#state.kind) {
 			case 'local': {
+				const revoked = this.#state.control?.revokedError();
+				if (revoked !== null && revoked !== undefined) {
+					return CapPromise.failed(wireErrorToError(revoked, errorDecoders));
+				}
 				const server = this.#state.server;
 				return CapPromise.__create(null, 0, async (anchor) => {
 					try {
@@ -814,6 +1139,7 @@ export class CapHandle {
 							deserialize,
 							errorDecoders,
 							signal,
+							bulk,
 						);
 						const caps = new Map<string, CapHandle>();
 						extractCaps(value, (p, h) => {
@@ -822,14 +1148,25 @@ export class CapHandle {
 						anchor.resolve(caps);
 						return value;
 					} catch (e) {
-						anchor.fail(e instanceof Error ? e.message : String(e));
+						anchor.fail(
+							errorToWireError(e, server.errorEncoders(method)),
+						);
 						throw e;
 					}
 				});
 			}
 			case 'remote': {
-				const { ref } = this.#state.held;
-				return ref.peer.requestPipelinedOnTarget(
+				const { ref, disposed } = this.#state.held;
+				if (disposed) {
+					return CapPromise.failed(
+						new RpcError('broken_promise', 'capability already disposed'),
+					);
+				}
+				const err = this.#checkRemoteStatus(ref, errorDecoders);
+				if (err !== null) {
+					return CapPromise.failed(err);
+				}
+				const cp = ref.peer.requestPipelinedOnTarget(
 					{ kind: 'cap', value: ref.id },
 					method,
 					serialize,
@@ -837,7 +1174,11 @@ export class CapHandle {
 					errorDecoders,
 					extractCaps,
 					signal,
+					undefined,
+					bulk,
 				);
+				cp.then(() => void this.#state, () => void this.#state);
+				return cp;
 			}
 			case 'promised': {
 				const { anchor, path } = this.#state;
@@ -850,11 +1191,12 @@ export class CapHandle {
 						errorDecoders,
 						extractCaps,
 						signal,
+						bulk,
 					);
 				}
 				if (state.kind === 'failed') {
 					return CapPromise.failed(
-						new RpcError('broken_promise', state.reason),
+						wireErrorToError(state.error, errorDecoders),
 					);
 				}
 				anchor.markPipelined();
@@ -875,11 +1217,12 @@ export class CapHandle {
 						extractCaps,
 						signal,
 						release,
+						bulk,
 					);
 				}
 				return CapPromise.__create(null, 0, async (childAnchor) => {
 					try {
-						const resolved = await anchor.waitForPath(path);
+						const resolved = await anchor.waitForPath(path, errorDecoders);
 						const value = await resolved.requestPipelined(
 							method,
 							serialize,
@@ -887,6 +1230,7 @@ export class CapHandle {
 							errorDecoders,
 							extractCaps,
 							signal,
+							bulk,
 						);
 						const caps = new Map<string, CapHandle>();
 						extractCaps(value, (p, h) => {
@@ -895,7 +1239,7 @@ export class CapHandle {
 						childAnchor.resolve(caps);
 						return value;
 					} catch (e) {
-						childAnchor.fail(e instanceof Error ? e.message : String(e));
+						childAnchor.fail(errorToWireError(e, EMPTY_ENCODERS));
 						throw e;
 					}
 				});
@@ -904,7 +1248,7 @@ export class CapHandle {
 				const incoming = this.#state.state;
 				return CapPromise.__create(null, 0, async (childAnchor) => {
 					try {
-						const resolved = await incoming.wait();
+						const resolved = await incoming.wait(errorDecoders);
 						const value = await resolved.requestPipelined(
 							method,
 							serialize,
@@ -912,6 +1256,7 @@ export class CapHandle {
 							errorDecoders,
 							extractCaps,
 							signal,
+							bulk,
 						);
 						const caps = new Map<string, CapHandle>();
 						extractCaps(value, (p, h) => {
@@ -920,134 +1265,76 @@ export class CapHandle {
 						childAnchor.resolve(caps);
 						return value;
 					} catch (e) {
-						childAnchor.fail(e instanceof Error ? e.message : String(e));
+						childAnchor.fail(errorToWireError(e, EMPTY_ENCODERS));
 						throw e;
 					}
 				});
 			}
 			case 'broken':
 				return CapPromise.failed(
-					new RpcError('broken_promise', this.#state.reason),
+					wireErrorToError(this.#state.error, errorDecoders),
 				);
 		}
 	}
 
-	requestStream<T>(
+	requestStreamCap<T>(
 		method: number,
 		window: number,
 		serialize: (output: EncodeOutput) => void,
 		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
 		options?: StreamOptions,
-	): OutputStream<T> {
-		const signal = options?.signal;
-		if (signal?.aborted) {
-			return OutputStream.failed(
-				signal.reason instanceof Error
-					? signal.reason
-					: new RpcError('cancelled', String(signal.reason ?? 'cancelled')),
+	): Stream<T> {
+		if (options?.signal?.aborted) {
+			return Stream.failed(
+				options.signal.reason instanceof Error
+					? options.signal.reason
+					: new RpcError(
+						'cancelled',
+						String(options.signal.reason ?? 'cancelled'),
+					),
 			);
 		}
-		switch (this.#state.kind) {
-			case 'local':
-				return this.#localStream(
-					this.#state.server,
-					method,
-					options?.window ?? window,
-					serialize,
-					deserialize,
-					errorDecoders,
-					signal,
-				);
-			case 'remote': {
-				const { ref } = this.#state.held;
-				return ref.peer.requestStreamOnTarget(
-					{ kind: 'cap', value: ref.id },
-					method,
-					window,
-					serialize,
-					deserialize,
-					errorDecoders,
-					options,
-				);
-			}
-			case 'promised': {
-				const { anchor, path } = this.#state;
-				const state = anchor.resolvedAt(path);
-				if (state.kind === 'resolved') {
-					return state.handle.requestStream(
-						method,
-						window,
-						serialize,
-						deserialize,
-						errorDecoders,
-						options,
-					);
-				}
-				if (state.kind === 'failed') {
-					return OutputStream.failed(
-						new RpcError('broken_promise', state.reason),
-					);
-				}
-				anchor.markPipelined();
-				if (anchor.peer !== null) {
-					const release = anchor.acquireSendToken();
-					return anchor.peer.requestStreamOnTarget(
-						{
-							kind: 'promise',
-							value: {
-								rid: anchor.rid as RequestId,
-								path: new Uint32Array(path),
-							},
-						},
-						method,
-						window,
-						serialize,
-						deserialize,
-						errorDecoders,
-						options,
-						release,
-					);
-				}
-				return this.#deferredStream(
-					() => anchor.waitForPath(path),
-					method,
-					window,
-					serialize,
-					deserialize,
-					errorDecoders,
-					options,
-				);
-			}
-			case 'incoming_promise': {
-				const incoming = this.#state.state;
-				return this.#deferredStream(
-					() => incoming.wait(),
-					method,
-					window,
-					serialize,
-					deserialize,
-					errorDecoders,
-					options,
-				);
-			}
-			case 'broken':
-				return OutputStream.failed(
-					new RpcError('broken_promise', this.#state.reason),
-				);
-		}
+		const cp = this.requestPipelined<CapHandle>(
+			method,
+			serialize,
+			deserializeCap,
+			errorDecoders,
+			(capHandle, resolve) => resolve([], capHandle),
+			options?.signal,
+		);
+		// Suppress unhandled rejection on the setup promise since pipelined pull() observes it.
+		cp.catch(() => {});
+		return Stream.__fromActiveCap<T>(
+			cp.__capAt([]),
+			window,
+			deserialize,
+			errorDecoders,
+			options,
+			() => {
+				void this.#state;
+				cp.dispose();
+			},
+		);
 	}
 
-	notify(method: number, serialize: (output: EncodeOutput) => void): void {
+	notify(
+		method: number,
+		serialize: (output: EncodeOutput) => void,
+		bulk = false,
+	): void {
 		switch (this.#state.kind) {
 			case 'local': {
+				if (this.#state.control?.isRevoked()) {
+					return;
+				}
 				const server = this.#state.server;
 				const flags = server.methodFlags(method);
 				if (flags === undefined) {
 					return;
 				}
 				const req = localEncode(serialize);
-				const call = makeLocalDynCall(req.body, req.localCaps);
+				const call = makeLocalDynCall(req.body, req.localCaps, bulk);
 				Promise.resolve(server.dispatchNotification(method, call)).catch(
 					(e) => {
 						log.warn(
@@ -1059,11 +1346,16 @@ export class CapHandle {
 				return;
 			}
 			case 'remote': {
-				const { ref } = this.#state.held;
+				const { ref, disposed } = this.#state.held;
+				if (disposed || ref.status.kind !== 'active') {
+					return;
+				}
 				ref.peer.notifyOnTarget(
 					{ kind: 'cap', value: ref.id },
 					method,
 					serialize,
+					undefined,
+					bulk,
 				);
 				return;
 			}
@@ -1071,7 +1363,7 @@ export class CapHandle {
 				const { anchor, path } = this.#state;
 				const state = anchor.resolvedAt(path);
 				if (state.kind === 'resolved') {
-					state.handle.notify(method, serialize);
+					state.handle.notify(method, serialize, bulk);
 					return;
 				}
 				if (state.kind === 'failed') {
@@ -1091,15 +1383,16 @@ export class CapHandle {
 						method,
 						serialize,
 						release,
+						bulk,
 					);
 					return;
 				}
-				anchor.waitForPath(path).then((h) => h.notify(method, serialize))
+				anchor.waitForPath(path).then((h) => h.notify(method, serialize, bulk))
 					.catch(() => {});
 				return;
 			}
 			case 'incoming_promise':
-				this.#state.state.wait().then((h) => h.notify(method, serialize))
+				this.#state.state.wait().then((h) => h.notify(method, serialize, bulk))
 					.catch(() => {});
 				return;
 			case 'broken':
@@ -1114,6 +1407,7 @@ export class CapHandle {
 		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
 		signal?: AbortSignal,
+		bulk = false,
 	): Promise<T> {
 		const flags = server.methodFlags(method);
 		if (flags === undefined) {
@@ -1132,7 +1426,7 @@ export class CapHandle {
 				{ cause: e },
 			);
 		}
-		const call = makeLocalDynCall(req.body, req.localCaps);
+		const call = makeLocalDynCall(req.body, req.localCaps, bulk);
 		const controller = new AbortController();
 		const onAbort = () => controller.abort(signal?.reason);
 		signal?.addEventListener('abort', onAbort, { once: true });
@@ -1170,172 +1464,21 @@ export class CapHandle {
 		}
 	}
 
-	#localStream<T>(
-		server: DynCapServer,
-		method: number,
-		window: number,
-		serialize: (output: EncodeOutput) => void,
-		deserialize: (input: DecodeInput) => T,
-		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
-		signal?: AbortSignal,
-	): OutputStream<T> {
-		const flags = server.methodFlags(method);
-		if (flags === undefined) {
-			return OutputStream.failed(
-				new RpcError('unknown_method', 'unknown method'),
-			);
-		}
-		if (flags.kind !== 'stream' && flags.kind !== 'proxy') {
-			return OutputStream.failed(
-				new RpcError('not_streaming', 'method is not streaming'),
-			);
-		}
-		let req: { body: Uint8Array; localCaps: CapHandle[] };
-		try {
-			req = localEncode(serialize);
-		} catch (e) {
-			return OutputStream.failed(
-				new RpcError('encode', e instanceof Error ? e.message : String(e), {
-					cause: e,
-				}),
-			);
-		}
-		const queue = new AsyncQueue<OutputStreamEvent>();
-		const controller = new AbortController();
-		const onAbort = () => controller.abort(signal?.reason);
-		signal?.addEventListener('abort', onAbort, { once: true });
-		const call = makeLocalDynCall(req.body, req.localCaps);
-		(async () => {
-			let iterator: AsyncIterator<unknown> | null = null;
-			let streamEncoders = server.errorEncoders(method);
-			try {
-				const { items, encodeItem, errorEncoders } = server.dispatchStream(
-					method,
-					call,
-					controller.signal,
-				);
-				streamEncoders = errorEncoders;
-				iterator = items[Symbol.asyncIterator]();
-				while (!controller.signal.aborted) {
-					const step = await iterator.next();
-					if (step.done) {
-						break;
-					}
-					const encoded = localEncode((out) => encodeItem(step.value, out));
-					const decoded = localDecode(
-						encoded.body,
-						encoded.localCaps,
-						deserialize,
-					);
-					queue.push({ kind: 'value', value: decoded });
-				}
-				if (controller.signal.aborted) {
-					await iterator?.return?.().catch(() => {});
-					return;
-				}
-				queue.push({ kind: 'end' });
-			} catch (e) {
-				if (!controller.signal.aborted) {
-					queue.push({
-						kind: 'error',
-						error: mapLocalError(e, errorDecoders, streamEncoders),
-					});
-				}
-			} finally {
-				signal?.removeEventListener('abort', onAbort);
-				queue.close();
-			}
-		})();
-		return new OutputStream<T>(
-			queue,
-			() => {
-				throw new Error('unexpected raw item in local stream');
-			},
-			window,
-			() => {},
-			() => {
-				controller.abort();
-				signal?.removeEventListener('abort', onAbort);
-			},
-		);
-	}
-
-	#deferredStream<T>(
-		waitHandle: () => Promise<CapHandle>,
-		method: number,
-		window: number,
-		serialize: (output: EncodeOutput) => void,
-		deserialize: (input: DecodeInput) => T,
-		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
-		options?: StreamOptions,
-	): OutputStream<T> {
-		const queue = new AsyncQueue<OutputStreamEvent>();
-		const controller = new AbortController();
-		const signal = options?.signal;
-		const onAbort = () => controller.abort(signal?.reason);
-		signal?.addEventListener('abort', onAbort, { once: true });
-		let inner: OutputStream<T> | null = null;
-		(async () => {
-			try {
-				const handle = await waitHandle();
-				if (controller.signal.aborted) {
-					return;
-				}
-				inner = handle.requestStream(
-					method,
-					window,
-					serialize,
-					deserialize,
-					errorDecoders,
-					{ window: options?.window, signal: controller.signal },
-				);
-				for await (const item of inner) {
-					if (controller.signal.aborted) {
-						inner.cancel();
-						return;
-					}
-					queue.push({ kind: 'value', value: item });
-				}
-				if (!controller.signal.aborted) {
-					queue.push({ kind: 'end' });
-				}
-			} catch (e) {
-				if (!controller.signal.aborted) {
-					queue.push({
-						kind: 'error',
-						error: e instanceof Error ? e : new Error(String(e)),
-					});
-				}
-			} finally {
-				signal?.removeEventListener('abort', onAbort);
-				queue.close();
-			}
-		})();
-		return new OutputStream<T>(
-			queue,
-			() => {
-				throw new Error('unexpected raw item in deferred stream');
-			},
-			options?.window ?? window,
-			() => {},
-			() => {
-				controller.abort();
-				inner?.cancel();
-				signal?.removeEventListener('abort', onAbort);
-			},
-		);
-	}
-
 	async __proxyRequestRaw(
 		method: number,
 		body: Uint8Array,
 		trackPromise: boolean,
 		signal?: AbortSignal,
+		bulk = false,
 	): Promise<Uint8Array> {
 		const resolved = await this.#resolveForProxy();
 		const state = resolved.#state;
 		if (state.kind === 'local') {
-			const call = makeLocalDynCall(body, []);
+			const revoked = state.control?.revokedError();
+			if (revoked !== null && revoked !== undefined) {
+				throw wireErrorToError(revoked, EMPTY_DECODERS);
+			}
+			const call = makeLocalDynCall(body, [], bulk);
 			const encoded = await state.server.dispatchRequest(
 				method,
 				call,
@@ -1350,71 +1493,50 @@ export class CapHandle {
 		}
 		if (state.kind === 'remote') {
 			const { ref } = state.held;
-			return await ref.peer.proxyRequestRaw(
-				{ kind: 'cap', value: ref.id },
-				method,
-				body,
-				trackPromise,
-				signal,
-			);
-		}
-		throw new RpcError(
-			'broken_promise',
-			state.kind === 'broken' ? state.reason : 'unresolved capability',
-		);
-	}
-
-	async *__proxyStreamRaw(
-		method: number,
-		body: Uint8Array,
-		window: number,
-		signal?: AbortSignal,
-	): AsyncIterable<Uint8Array> {
-		const resolved = await this.#resolveForProxy();
-		const state = resolved.#state;
-		if (state.kind === 'local') {
-			const call = makeLocalDynCall(body, []);
-			const { items, encodeItem } = state.server.dispatchStream(
-				method,
-				call,
-				signal ?? new AbortController().signal,
-			);
-			for await (const item of items) {
-				yield EncodeOutput.detached().encode((out) => encodeItem(item, out));
+			const err = this.#checkRemoteStatus(ref, EMPTY_DECODERS);
+			if (err !== null) {
+				throw err;
 			}
-			return;
-		}
-		if (state.kind === 'remote') {
-			const { ref } = state.held;
-			for await (
-				const chunk of ref.peer.proxyStreamRaw(
+			try {
+				return await ref.peer.proxyRequestRaw(
 					{ kind: 'cap', value: ref.id },
 					method,
 					body,
-					window,
+					trackPromise,
 					signal,
-				)
-			) {
-				yield chunk;
+					undefined,
+					bulk,
+				);
+			} finally {
+				void this.#state;
 			}
-			return;
 		}
-		throw new RpcError(
-			'broken_promise',
-			state.kind === 'broken' ? state.reason : 'unresolved capability',
+		throw wireErrorToError(
+			state.kind === 'broken'
+				? state.error
+				: brokenWireError('unresolved capability'),
+			EMPTY_DECODERS,
 		);
 	}
 
-	__proxyNotifyRaw(method: number, body: Uint8Array): void {
+	__proxyNotifyRaw(method: number, body: Uint8Array, bulk = false): void {
 		const send = (resolved: CapHandle) => {
 			const state = resolved.#state;
 			if (state.kind === 'local') {
-				const call = makeLocalDynCall(body, []);
+				if (state.control?.isRevoked()) return;
+				const call = makeLocalDynCall(body, [], bulk);
 				Promise.resolve(state.server.dispatchNotification(method, call))
 					.catch(() => {});
 			} else if (state.kind === 'remote') {
 				const { ref } = state.held;
-				ref.peer.proxyNotifyRaw({ kind: 'cap', value: ref.id }, method, body);
+				if (ref.status.kind !== 'active') return;
+				ref.peer.proxyNotifyRaw(
+					{ kind: 'cap', value: ref.id },
+					method,
+					body,
+					undefined,
+					bulk,
+				);
 			}
 		};
 		if (
@@ -1438,15 +1560,34 @@ export class CapHandle {
 	}
 }
 
-const EMPTY_ENCODERS: ReadonlyMap<number, ErrorEncoder> = new Map();
-
 export class ProxyCapServer implements DynCapServer {
-	readonly interfaceId = 0;
+	readonly interfaceId: number;
 	readonly interfaceName = '<proxy>';
+	readonly isResumable: boolean;
+	readonly #resumeId: Uint8Array | undefined;
 	readonly #target: CapHandle;
+	readonly control = new RawCapControl();
+	#unhookRevoke: (() => void) | null = null;
 
-	constructor(target: CapHandle) {
+	constructor(
+		target: CapHandle,
+		opts?: {
+			interfaceId?: number;
+			isResumable?: boolean;
+			resumeId?: Uint8Array;
+		},
+	) {
 		this.#target = target;
+		this.interfaceId = opts?.interfaceId ?? 0;
+		this.isResumable = opts?.isResumable ?? false;
+		this.#resumeId = opts?.resumeId;
+		this.#unhookRevoke = target.__addRevokeHook((err) => {
+			this.control.revoke(err);
+		});
+	}
+
+	resumeId(): Uint8Array | undefined {
+		return this.#resumeId;
 	}
 
 	methodFlags(_id: number): CapMethodFlags {
@@ -1467,39 +1608,19 @@ export class ProxyCapServer implements DynCapServer {
 			call.body,
 			false,
 			signal,
+			call.bulk ?? false,
 		);
 		return { body, parked: [], pumps: [] };
 	}
 
-	dispatchStream(
-		id: number,
-		call: DynCall,
-		signal: AbortSignal,
-	): {
-		items: AsyncIterable<unknown>;
-		encodeItem: (item: unknown, output: EncodeOutput) => void;
-		errorEncoders: ReadonlyMap<number, ErrorEncoder>;
-	} {
-		return {
-			items: this.#target.__proxyStreamRaw(
-				id,
-				call.body,
-				DEFAULT_STREAM_WINDOW,
-				signal,
-			),
-			encodeItem: (item, output) => {
-				output.write(item as Uint8Array);
-			},
-			errorEncoders: EMPTY_ENCODERS,
-		};
-	}
-
 	dispatchNotification(id: number, call: DynCall): Promise<void> {
-		this.#target.__proxyNotifyRaw(id, call.body);
+		this.#target.__proxyNotifyRaw(id, call.body, call.bulk ?? false);
 		return Promise.resolve();
 	}
 
 	onRelease(): void {
+		this.#unhookRevoke?.();
+		this.#unhookRevoke = null;
 		this.#target.dispose();
 	}
 }
@@ -1521,9 +1642,25 @@ export function serialize(handle: CapHandle, output: EncodeOutput): void {
 	const state = handle.__inspect();
 	switch (state.kind) {
 		case 'local': {
-			const { id, rollback } = host.exportCap(state.server, state.raw);
+			const { id, resumable, rollback } = host.exportCap(
+				state.server,
+				state.raw,
+				state.control,
+				output.ownerCap,
+			);
 			output.rollbacks.push(rollback);
-			CapRef.serialize({ kind: 'sender_hosted', value: id }, output);
+			if (resumable !== undefined) {
+				CapRef.serialize({
+					kind: 'resumable',
+					value: {
+						id,
+						interface_id: resumable.interfaceId,
+						resume_id: resumable.resumeId,
+					},
+				}, output);
+			} else {
+				CapRef.serialize({ kind: 'sender_hosted', value: id }, output);
+			}
 			return;
 		}
 		case 'remote': {
@@ -1539,7 +1676,12 @@ export function serialize(handle: CapHandle, output: EncodeOutput): void {
 				return;
 			}
 			const proxy = new ProxyCapServer(handle.retain());
-			const { id, rollback } = host.exportCap(proxy, proxy);
+			const { id, rollback } = host.exportCap(
+				proxy,
+				proxy,
+				proxy.control,
+				output.ownerCap,
+			);
 			output.rollbacks.push(() => {
 				rollback();
 				proxy.onRelease();
@@ -1554,7 +1696,7 @@ export function serialize(handle: CapHandle, output: EncodeOutput): void {
 				return;
 			}
 			if (resolved.kind === 'failed') {
-				throw new RpcError('broken_promise', resolved.reason);
+				throw wireErrorToError(resolved.error, EMPTY_DECODERS);
 			}
 			if (
 				state.anchor.peer !== null &&
@@ -1574,7 +1716,12 @@ export function serialize(handle: CapHandle, output: EncodeOutput): void {
 				return;
 			}
 			const proxy = new ProxyCapServer(handle.retain());
-			const { id, rollback } = host.exportCap(proxy, proxy);
+			const { id, rollback } = host.exportCap(
+				proxy,
+				proxy,
+				proxy.control,
+				output.ownerCap,
+			);
 			output.rollbacks.push(() => {
 				rollback();
 				proxy.onRelease();
@@ -1589,7 +1736,12 @@ export function serialize(handle: CapHandle, output: EncodeOutput): void {
 				return;
 			}
 			const proxy = new ProxyCapServer(handle.retain());
-			const { id, rollback } = host.exportCap(proxy, proxy);
+			const { id, rollback } = host.exportCap(
+				proxy,
+				proxy,
+				proxy.control,
+				output.ownerCap,
+			);
 			output.rollbacks.push(() => {
 				rollback();
 				proxy.onRelease();
@@ -1598,11 +1750,15 @@ export function serialize(handle: CapHandle, output: EncodeOutput): void {
 			return;
 		}
 		case 'broken':
-			throw new RpcError('broken_promise', state.reason);
+			throw wireErrorToError(state.error, EMPTY_DECODERS);
 	}
 }
 
 export function deserialize(input: DecodeInput): CapHandle {
+	return deserializeCap(input);
+}
+
+function deserializeCap(input: DecodeInput): CapHandle {
 	const host = input.capHost;
 	const ref = CapRef.deserialize(input);
 	if (host.localCaps !== undefined) {
@@ -1615,6 +1771,12 @@ export function deserialize(input: DecodeInput): CapHandle {
 	switch (ref.kind) {
 		case 'sender_hosted':
 			return host.adoptSenderHosted(ref.value);
+		case 'resumable':
+			return host.adoptResumable(
+				ref.value.id,
+				ref.value.interface_id,
+				ref.value.resume_id,
+			);
 		case 'receiver_hosted':
 			return host.resolveReceiverHosted(ref.value);
 		case 'promise':

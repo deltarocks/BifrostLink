@@ -3,20 +3,30 @@ import {
 	CapHandle,
 	type CapPeer,
 	CapPromise,
+	deserialize as capDeserialize,
 	type DynCall,
 	type DynCapServer,
 	type Encoded,
 	IncomingPromiseState,
 	pathKey,
+	ProxyCapServer,
+	type RawCapControl,
 	RawThrownError,
+	RemoteCapRef,
 } from './cap.ts';
 import {
 	BadRequestError,
-	BifrostError,
+	brokenWireError,
 	type ErrorDecoder,
 	type ErrorEncoder,
+	errorToWireError,
 	RpcError,
+	rpcErrorToWireError,
+	wireErrorToError,
+	type WireErrorTy,
 } from './error.ts';
+import type * as CapSyncEntry from './generated/CapSyncEntry.ts';
+import type * as CapSyncStatus from './generated/CapSyncStatus.ts';
 import * as Header from './generated/Header.ts';
 import type { Ty as CapId } from './generated/CapId.ts';
 import type * as ResponseStatus from './generated/ResponseStatus.ts';
@@ -34,12 +44,6 @@ import {
 	Outbox,
 	type Withdrawn,
 } from './outbox.ts';
-import {
-	DEFAULT_STREAM_WINDOW,
-	OutputStream,
-	type OutputStreamEvent,
-	type StreamOptions,
-} from './output_stream.ts';
 import * as packet from './packet.ts';
 import {
 	type CarrierOpen,
@@ -60,6 +64,10 @@ import {
 	PipeAccept,
 	type PipeCarrier,
 	type PipeProvider,
+	PipeReadAccept,
+	PipeReader,
+	PipeWriteAccept,
+	PipeWriter,
 } from './pipe/mod.ts';
 import {
 	Broker,
@@ -86,6 +94,7 @@ import {
 	type ResourceId,
 	ResourceIds,
 } from './resource.ts';
+import type { ReconnectWaiter } from './resume.ts';
 import { type RouteEvent, RouteSet } from './route.ts';
 import {
 	abortable,
@@ -94,6 +103,15 @@ import {
 	type Duplex,
 	duplexPair,
 } from './stream.ts';
+import {
+	DEFAULT_STREAM_WINDOW,
+	Stream,
+	STREAM_INTERFACE_ID,
+	type StreamOptions,
+} from './stream_cap.ts';
+
+export const DEFAULT_CAP_GRACE_MS = 60_000;
+const MAX_REVOKED_TOMBSTONES = 4096;
 
 export type Port = Duplex;
 
@@ -129,16 +147,15 @@ export type RequestHandler<A> = (
 	signal: AbortSignal,
 ) => Promise<Encoded> | Encoded;
 
-export type StreamHandler<A, T = unknown> = (
-	from: A,
-	call: Call<A>,
-	signal: AbortSignal,
-) => AsyncIterable<T> | Promise<AsyncIterable<T>>;
-
 export type NotificationHandler<A> = (
 	from: A,
 	call: Call<A>,
 ) => Promise<void> | void;
+
+export type ResumeCapHandler<A> = (
+	from: A,
+	resumeId: Uint8Array,
+) => Promise<CapHandle> | CapHandle;
 
 export type DatagramHandler<A> = (from: A, payload: Uint8Array) => void;
 
@@ -153,6 +170,7 @@ export type Transit =
 export type RpcOptions<A> = {
 	codec: AddressCodec<A>;
 	indexCapacity?: number;
+	capGraceMs?: number;
 	sessionConfig?: Partial<SessionConfig>;
 	importRoute?(me: A, neighbor: A, to: A, path: A[]): boolean;
 	exportRoute?(me: A, neighbor: A, to: A, path: A[]): boolean;
@@ -175,18 +193,14 @@ type Endpoint<A> =
 		handler: RequestHandler<A>;
 	}
 	| {
-		kind: 'stream';
-		errorEncoders: ReadonlyMap<number, ErrorEncoder>;
-		handler: StreamHandler<A, unknown>;
-		encodeItem: (item: unknown, output: EncodeOutput) => void;
-	}
-	| {
 		kind: 'notification';
 		blocking: boolean;
 		handler: NotificationHandler<A>;
 	};
 
-type UnaryCompletion = { ok: Uint8Array } | { error: Error };
+type UnaryCompletion =
+	| { ok: Uint8Array }
+	| { error: Error; wireError?: WireErrorTy };
 
 type Held = {
 	message: Uint8Array;
@@ -195,37 +209,49 @@ type Held = {
 	resources?: Parked;
 };
 
-type PendingResponse =
-	| {
-		kind: 'unary';
-		target: Key;
-		raw?: boolean;
-		errorDecoders: ReadonlyMap<number, ErrorDecoder>;
-		complete: (result: UnaryCompletion) => void;
-	}
-	| {
-		kind: 'stream';
-		target: Key;
-		raw?: boolean;
-		creditsLeft: number;
-		errorDecoders: ReadonlyMap<number, ErrorDecoder>;
-		queue: AsyncQueue<OutputStreamEvent>;
-		onDone: () => void;
-	};
+type PendingResponse = {
+	target: Key;
+	raw?: boolean;
+	errorDecoders: ReadonlyMap<number, ErrorDecoder>;
+	complete: (result: UnaryCompletion) => void;
+};
 
 type ExportedCap = {
 	holder: Key;
-	id: number;
+	id: CapId;
 	refCount: number;
 	server: DynCapServer;
 	raw: unknown;
+	control: RawCapControl | null;
+	unhookControl: (() => void) | null;
+	ownerCap: CapId | null;
+	resumable: boolean;
+	interfaceId: number;
+	resumeId: Uint8Array | null;
+	resumeKey: string | null;
+	scopedRequests: Set<string>;
+	scopedChildCaps: Set<CapId>;
+	scopedPipes: Set<ResourceId>;
+};
+
+type GraceCap = {
+	holder: Key;
+	interfaceId: number;
+	resumeId: Uint8Array;
+	resumeKey: string;
+	server: DynCapServer;
+	raw: unknown;
+	control: RawCapControl | null;
+	unhookControl: (() => void) | null;
+	scopedPipes: Set<ResourceId>;
+	timer: ReturnType<typeof setTimeout>;
 };
 
 type QueuedPromiseCall = {
 	path: number[];
 	method: number;
 	rid: number | null;
-	streamCredits: number | null;
+	bulk: boolean;
 	trackPromise: boolean;
 	body: Uint8Array;
 };
@@ -246,68 +272,44 @@ type PromiseSlot =
 	| {
 		kind: 'failed';
 		callerKey: Key;
-		reason: string;
+		error: WireErrorTy;
 	};
 
 const PROMISE_QUEUE_LIMIT = 256;
 let nextRpcId = 1;
 
-class CreditTracker {
-	#credits: number;
-	#closed = false;
-	#waiters: Array<() => void> = [];
-
-	constructor(initial: number) {
-		this.#credits = initial;
-	}
-
-	grant(n: number): void {
-		if (n <= 0 || this.#closed) {
-			return;
-		}
-		this.#credits += n;
-		this.#wake();
-	}
-
-	close(): void {
-		if (this.#closed) {
-			return;
-		}
-		this.#closed = true;
-		this.#wake();
-	}
-
-	get closed(): boolean {
-		return this.#closed;
-	}
-
-	async acquire(): Promise<boolean> {
-		while (true) {
-			if (this.#closed) {
-				return false;
-			}
-			if (this.#credits > 0) {
-				this.#credits--;
-				return true;
-			}
-			await new Promise<void>((resolve) => this.#waiters.push(resolve));
-		}
-	}
-
-	#wake(): void {
-		const waiters = this.#waiters;
-		this.#waiters = [];
-		for (const w of waiters) {
-			w();
-		}
-	}
-}
-
 type RunningEntry = {
 	senderKey: Key;
+	rid: number;
+	bulk: boolean;
+	trackPromise: boolean;
+	ownerCap: CapId | null;
 	controller: AbortController;
-	credits?: CreditTracker;
 };
+
+function resumeKeyOf(
+	holder: Key,
+	interfaceId: number,
+	resumeId: Uint8Array,
+): string {
+	return `${holder}:${interfaceId}:${keyOf(resumeId)}`;
+}
+
+function recordTombstone(
+	map: Map<string, WireErrorTy>,
+	key: string,
+	reason: WireErrorTy,
+): void {
+	if (map.has(key)) {
+		map.delete(key);
+	} else if (map.size >= MAX_REVOKED_TOMBSTONES) {
+		const oldest = map.keys().next().value;
+		if (oldest !== undefined) {
+			map.delete(oldest);
+		}
+	}
+	map.set(key, reason);
+}
 
 type OfferedPipe = { peer: Key; outcome: AsyncQueue<Outcome> };
 
@@ -355,12 +357,14 @@ function encodeWith(
 	pipePair: PipePairFn,
 	capHost: CapEncodeHost,
 	resourceIds: ResourceIds,
+	ownerCap: CapId | null = null,
 ): Encoded {
 	const output = EncodeOutput.peer(
 		destination,
 		pipePair,
 		capHost,
 		resourceIds,
+		ownerCap,
 	);
 	const body = output.encode(serialize);
 	return {
@@ -428,95 +432,15 @@ function decodeThrownError(
 
 function encodeHandlerError(
 	rid: number,
-	streaming: boolean,
 	error: unknown,
 	encoders: ReadonlyMap<number, ErrorEncoder>,
-): Uint8Array {
-	if (error instanceof RawThrownError) {
-		return streaming
-			? internal.responseStreamThrown(
-				rid,
-				error.errorId,
-				error.errorName,
-				error.remoteMessage,
-				error.body,
-			)
-			: internal.responseThrown(
-				rid,
-				error.errorId,
-				error.errorName,
-				error.remoteMessage,
-				error.body,
-			);
-	}
-	if (error instanceof BifrostError) {
-		const encoder = encoders.get(error.errorId);
-		if (encoder !== undefined) {
-			try {
-				const output = new Output();
-				encoder(error.data, output);
-				const body = output.into_inner();
-				return streaming
-					? internal.responseStreamThrown(
-						rid,
-						error.errorId,
-						error.errorName,
-						error.message,
-						body,
-					)
-					: internal.responseThrown(
-						rid,
-						error.errorId,
-						error.errorName,
-						error.message,
-						body,
-					);
-			} catch (e) {
-				const f: RpcFailure.Ty = { kind: 'internal', value: errorMessage(e) };
-				return streaming
-					? internal.responseStreamFailed(rid, f)
-					: internal.responseFailed(rid, f);
-			}
-		}
-	}
-	let failure: RpcFailure.Ty;
-	if (error instanceof BadRequestError) {
-		failure = { kind: 'bad_request', value: error.message };
-	} else if (error instanceof RpcError) {
-		switch (error.code) {
-			case 'cancelled':
-				failure = { kind: 'cancelled' };
-				break;
-			case 'unknown_service':
-				failure = { kind: 'unknown_service' };
-				break;
-			case 'unknown_method':
-				failure = { kind: 'unknown_method' };
-				break;
-			case 'unknown_capability':
-				failure = { kind: 'unknown_capability' };
-				break;
-			case 'broken_promise':
-				failure = { kind: 'broken_promise', value: error.message };
-				break;
-			case 'not_streaming':
-				failure = { kind: 'not_streaming' };
-				break;
-			case 'bad_request':
-				failure = { kind: 'bad_request', value: error.message };
-				break;
-			case 'protocol':
-				failure = { kind: 'protocol', value: error.message };
-				break;
-			default:
-				failure = { kind: 'internal', value: error.message };
-		}
-	} else {
-		failure = { kind: 'internal', value: errorMessage(error) };
-	}
-	return streaming
-		? internal.responseStreamFailed(rid, failure)
-		: internal.responseFailed(rid, failure);
+	bulk = false,
+): { packet: Uint8Array; wireError: WireErrorTy } {
+	const wireError = errorToWireError(error, encoders);
+	return {
+		packet: internal.responseWireError(rid, wireError, bulk),
+		wireError,
+	};
 }
 
 class Connection {
@@ -604,6 +528,7 @@ export class Call<A> implements DynCall {
 		fromKey: Key,
 		fromBytes: Uint8Array,
 		readonly body: Uint8Array,
+		readonly bulk = false,
 	) {
 		this.#rpc = rpc;
 		this.#fromKey = fromKey;
@@ -638,18 +563,18 @@ export class Call<A> implements DynCall {
 		serialize: (output: EncodeOutput) => void,
 		collect: (resolve: (path: number[], handle: CapHandle) => void) => void,
 	): Encoded {
+		const encoded = encodeWith(
+			this.#fromBytes,
+			serialize,
+			(hint) => this.#rpc.pipePair(hint),
+			this.#rpc.__capEncodeHost(this.#fromKey),
+			this.#rpc.__resourceIds,
+		);
 		const promiseCaps: Array<[number[], CapHandle]> = [];
-		collect((path, handle) => {
-			promiseCaps.push([path, handle.retain()]);
-		});
 		try {
-			const encoded = encodeWith(
-				this.#fromBytes,
-				serialize,
-				(hint) => this.#rpc.pipePair(hint),
-				this.#rpc.__capEncodeHost(this.#fromKey),
-				this.#rpc.__resourceIds,
-			);
+			collect((path, handle) => {
+				promiseCaps.push([path, handle.retain()]);
+			});
 			return { ...encoded, promiseCaps };
 		} catch (e) {
 			for (const [, h] of promiseCaps) {
@@ -671,12 +596,22 @@ export class Remote<A> {
 		this.#streamWindow = Math.max(1, streamWindow);
 	}
 
+	get streamWindow(): number {
+		return this.#streamWindow;
+	}
+
 	withStreamWindow(window: number): Remote<A> {
 		return new Remote(this.rpc, this.address, Math.max(1, window));
 	}
 
 	waitForConnection(opts?: WaitOptions): Promise<void> {
 		return this.rpc.waitForConnectionTo(this.address, opts);
+	}
+
+	reconnectWaiter(): ReconnectWaiter {
+		return {
+			waitReady: (_errorDecoders, signal) => this.waitForConnection({ signal }),
+		};
 	}
 
 	request<T>(
@@ -686,6 +621,7 @@ export class Remote<A> {
 		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
 		signal?: AbortSignal,
+		bulk = false,
 	): Promise<T> {
 		return this.rpc.__request(
 			this.address,
@@ -695,6 +631,7 @@ export class Remote<A> {
 			deserialize,
 			errorDecoders,
 			signal,
+			bulk,
 		);
 	}
 
@@ -709,6 +646,7 @@ export class Remote<A> {
 			resolve: (path: number[], handle: CapHandle) => void,
 		) => void,
 		signal?: AbortSignal,
+		bulk = false,
 	): CapPromise<T> {
 		return this.rpc.__requestPipelined(
 			this.address,
@@ -719,26 +657,48 @@ export class Remote<A> {
 			errorDecoders,
 			extractCaps,
 			signal,
+			bulk,
 		);
 	}
 
-	requestStream<T>(
+	requestStreamCap<T>(
 		service: number,
 		method: number,
+		defaultWindow: number,
 		serialize: (output: EncodeOutput) => void,
 		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
 		options?: StreamOptions,
-	): OutputStream<T> {
-		return this.rpc.__requestStream(
-			this.address,
+	): Stream<T> {
+		if (options?.signal?.aborted) {
+			return Stream.failed(
+				options.signal.reason instanceof Error
+					? options.signal.reason
+					: new RpcError(
+						'cancelled',
+						String(options.signal.reason ?? 'cancelled'),
+					),
+			);
+		}
+		const window = Math.max(1, options?.window ?? defaultWindow);
+		const cp = this.requestPipelined<CapHandle>(
 			service,
 			method,
 			serialize,
+			capDeserialize,
+			errorDecoders,
+			(capHandle, resolve) => resolve([], capHandle),
+			options?.signal,
+		);
+		// Suppress unhandled rejection on the setup promise since pipelined pull() observes it.
+		cp.catch(() => {});
+		return Stream.__fromActiveCap<T>(
+			cp.__capAt([]),
+			window,
 			deserialize,
 			errorDecoders,
-			options?.window ?? this.#streamWindow,
-			options?.signal,
+			options,
+			() => cp.dispose(),
 		);
 	}
 
@@ -746,8 +706,22 @@ export class Remote<A> {
 		service: number,
 		method: number,
 		serialize: (output: EncodeOutput) => void,
+		bulk = false,
 	): void {
-		this.rpc.__notify(this.address, service, method, serialize);
+		this.rpc.__notify(this.address, service, method, serialize, bulk);
+	}
+
+	resumeCap(
+		interfaceId: number,
+		resumeId: Uint8Array,
+		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
+	): Promise<CapHandle> {
+		return this.rpc.__resumeCap(
+			this.address,
+			interfaceId,
+			resumeId,
+			errorDecoders,
+		);
 	}
 
 	datagram(channel: bigint, payload: Uint8Array): boolean {
@@ -756,6 +730,16 @@ export class Remote<A> {
 
 	pipe(hint: string): Promise<[Pipe, PipeAccept]> {
 		return this.rpc.__pipe(this.address, hint);
+	}
+
+	async readPipe(hint: string): Promise<[PipeReader, PipeWriteAccept]> {
+		const [pipe, accept] = await this.pipe(hint);
+		return [PipeReader.__fromPipe(pipe), new PipeWriteAccept(accept)];
+	}
+
+	async writePipe(hint: string): Promise<[PipeWriter, PipeReadAccept]> {
+		const [pipe, accept] = await this.pipe(hint);
+		return [PipeWriter.__fromPipe(pipe), new PipeReadAccept(accept)];
 	}
 }
 
@@ -774,6 +758,19 @@ export class Rpc<A> {
 	#lastRequestId = 0;
 	#resources = new Map<ResourceId, { holder: Key; cleanup: Cleanup }>();
 	#exportedCaps = new Map<string, ExportedCap>();
+	#graceCaps = new Map<string, GraceCap>();
+	#revokedCapIds = new Map<string, WireErrorTy>();
+	#revokedResumeIds = new Map<string, WireErrorTy>();
+	#resumeHandlers = new Map<
+		number,
+		{
+			errorEncoders: ReadonlyMap<number, ErrorEncoder>;
+			handler: ResumeCapHandler<A>;
+		}
+	>();
+	#remoteCaps = new Map<Key, Set<RemoteCapRef>>();
+	#capSyncInFlight = new Set<Key>();
+	#capGraceMs: number;
 	#nextCapId = 1;
 	readonly __resourceIds = new ResourceIds();
 	#promises = new Map<string, PromiseSlot>();
@@ -817,6 +814,7 @@ export class Rpc<A> {
 		);
 		this.#services.set(internal.ID, internal.NAME);
 		this.#indexCapacity = options.indexCapacity ?? CAPACITY;
+		this.#capGraceMs = Math.max(0, options.capGraceMs ?? DEFAULT_CAP_GRACE_MS);
 		this.#options = options;
 		this.#sessionConfig = {
 			...defaultSessionConfig(),
@@ -835,6 +833,10 @@ export class Rpc<A> {
 			pipeFrame: (id, fromOfferer, frame) =>
 				internal.pipeFrame(id, fromOfferer, frame),
 		};
+	}
+
+	setCapGraceMs(ms: number): void {
+		this.#capGraceMs = Math.max(0, ms);
 	}
 
 	get me(): A {
@@ -1081,14 +1083,12 @@ export class Rpc<A> {
 		}
 	}
 
-	#failPending(pending: PendingResponse, error: Error): void {
-		if (pending.kind === 'unary') {
-			pending.complete({ error });
-		} else {
-			pending.onDone();
-			pending.queue.push({ kind: 'error', error });
-			pending.queue.close();
-		}
+	#failPending(
+		pending: PendingResponse,
+		error: Error,
+		wireError?: WireErrorTy,
+	): void {
+		pending.complete({ error, wireError });
 	}
 
 	registerService(id: number, name: string): void {
@@ -1126,21 +1126,6 @@ export class Rpc<A> {
 		});
 	}
 
-	registerStream<T>(
-		service: number,
-		method: number,
-		errorEncoders: ReadonlyMap<number, ErrorEncoder>,
-		handler: StreamHandler<A, T>,
-		encodeItem: (item: T, output: EncodeOutput) => void,
-	): void {
-		this.#registerEndpoint(service, method, {
-			kind: 'stream',
-			errorEncoders,
-			handler: handler as StreamHandler<A, unknown>,
-			encodeItem: encodeItem as (item: unknown, output: EncodeOutput) => void,
-		});
-	}
-
 	registerNotification(
 		service: number,
 		method: number,
@@ -1152,6 +1137,21 @@ export class Rpc<A> {
 			blocking,
 			handler,
 		});
+	}
+
+	registerResumeCap(
+		interfaceId: number,
+		errorEncoders: ReadonlyMap<number, ErrorEncoder>,
+		handler: ResumeCapHandler<A>,
+	): void {
+		if (this.#resumeHandlers.has(interfaceId)) {
+			throw new Error(
+				`resume handler for interface ${
+					hex(interfaceId)
+				} is already registered`,
+			);
+		}
+		this.#resumeHandlers.set(interfaceId, { errorEncoders, handler });
 	}
 
 	onDatagram(channel: bigint, handler: DatagramHandler<A>): void {
@@ -1243,15 +1243,13 @@ export class Rpc<A> {
 		this.#connections.clear();
 		const responses = [...this.#responses.values()];
 		this.#responses.clear();
+		const closeErr = new RpcError('disconnected', 'rpc is closed');
+		const closeWireErr = rpcErrorToWireError(closeErr);
 		for (const pending of responses) {
-			this.#failPending(
-				pending,
-				new RpcError('disconnected', 'rpc is closed'),
-			);
+			this.#failPending(pending, closeErr, closeWireErr);
 		}
 		for (const entry of this.#running.values()) {
-			entry.credits?.close();
-			entry.controller.abort(new RpcError('disconnected', 'rpc is closed'));
+			entry.controller.abort(closeErr);
 		}
 		this.#running.clear();
 		for (const entry of [...this.#sessions.values()]) {
@@ -1293,12 +1291,32 @@ export class Rpc<A> {
 		const exportedCaps = [...this.#exportedCaps.values()];
 		this.#exportedCaps.clear();
 		for (const entry of exportedCaps) {
+			entry.unhookControl?.();
 			entry.server.onRelease?.();
 		}
+		const graceCaps = [...this.#graceCaps.values()];
+		this.#graceCaps.clear();
+		for (const grace of graceCaps) {
+			clearTimeout(grace.timer);
+			grace.unhookControl?.();
+			grace.server.onRelease?.();
+		}
+		this.#revokedCapIds.clear();
+		this.#revokedResumeIds.clear();
+		this.#capSyncInFlight.clear();
+		for (const set of this.#remoteCaps.values()) {
+			for (const ref of set) {
+				ref.markRevoked({
+					kind: 'failure',
+					value: { kind: 'revoked', value: 'rpc is closed' },
+				});
+			}
+		}
+		this.#remoteCaps.clear();
 		const promises = [...this.#promises.values()];
 		this.#promises.clear();
 		for (const slot of promises) {
-			this.#cleanupPromiseSlot(slot, 'rpc is closed');
+			this.#cleanupPromiseSlot(slot, brokenWireError('rpc is closed'));
 		}
 	}
 
@@ -1310,31 +1328,112 @@ export class Rpc<A> {
 		return {
 			rpcId: this.#rpcId,
 			peerKey: toKey,
-			exportCap: (server, raw) => this.#exportCap(toKey, server, raw),
+			exportCap: (server, raw, control, ownerCap) =>
+				this.#exportCap(toKey, server, raw, control ?? null, ownerCap ?? null),
+			registerPipeOwnerCap: (id, ownerCap) =>
+				this.#registerPipeOwnerCap(toKey, id, ownerCap),
 		};
 	}
 
 	#capDecodeHost(fromKey: Key, fromBytes: Uint8Array): CapDecodeHost {
 		return {
 			adoptSenderHosted: (id) =>
-				CapHandle.__remote(this.#capPeer(fromKey, fromBytes), id),
+				this.#adoptRemoteCap(fromKey, fromBytes, id, false, 0, null),
+			adoptResumable: (id, interfaceId, resumeId) =>
+				this.#adoptRemoteCap(
+					fromKey,
+					fromBytes,
+					id,
+					true,
+					interfaceId,
+					resumeId,
+				),
 			resolveReceiverHosted: (id) => {
 				const entry = this.#exportedCaps.get(`${fromKey}:${id}`);
 				if (entry === undefined) {
+					const tombstone = this.#revokedCapIds.get(`${fromKey}:${id}`);
+					if (tombstone !== undefined) {
+						return CapHandle.__brokenError(tombstone);
+					}
 					return CapHandle.__broken('unknown receiver-hosted capability');
 				}
-				return CapHandle.local(entry.server, entry.raw);
+				return CapHandle.local(
+					entry.server,
+					entry.raw,
+					entry.control ?? undefined,
+				);
 			},
 			resolveIncomingPromise: (rid, path) =>
 				this.#resolveIncomingPromise(fromKey, rid, path),
 		};
 	}
 
-	#exportCap(
+	#adoptRemoteCap(
+		fromKey: Key,
+		fromBytes: Uint8Array,
+		id: CapId,
+		resumable: boolean,
+		interfaceId: number,
+		resumeId: Uint8Array | null,
+	): CapHandle {
+		const ref = new RemoteCapRef(
+			this.#capPeer(fromKey, fromBytes),
+			id,
+			resumable,
+			interfaceId,
+			resumeId,
+		);
+		let set = this.#remoteCaps.get(fromKey);
+		if (set === undefined) {
+			set = new Set();
+			this.#remoteCaps.set(fromKey, set);
+		}
+		set.add(ref);
+		return CapHandle.__remoteRef(ref);
+	}
+
+	#unregisterRemoteCap(peerKey: Key, ref: RemoteCapRef): void {
+		const set = this.#remoteCaps.get(peerKey);
+		if (set !== undefined) {
+			set.delete(ref);
+			if (set.size === 0) {
+				this.#remoteCaps.delete(peerKey);
+			}
+		}
+	}
+
+	#registerPipeOwnerCap(
 		holder: Key,
-		server: DynCapServer,
-		raw: unknown,
-	): { id: CapId; rollback: Cleanup } {
+		pipeId: ResourceId,
+		ownerCap: CapId,
+	): void {
+		const entry = this.#exportedCaps.get(`${holder}:${ownerCap}`);
+		if (entry !== undefined) {
+			entry.scopedPipes.add(pipeId);
+		}
+	}
+
+	#resetPipeForCap(holder: Key, pipeId: ResourceId, reason: string): void {
+		const offered = this.#offeredPipes.get(pipeId);
+		if (offered !== undefined && offered.peer === holder) {
+			this.#offeredPipes.delete(pipeId);
+			offered.outcome.push({ kind: 'failed', error: reason });
+			offered.outcome.close();
+		}
+		const pending = this.#pendingSessions.get(pipeId);
+		if (pending !== undefined && pending.peer === holder) {
+			this.#pendingSessions.delete(pipeId);
+		}
+		for (const role of ['offerer', 'connector'] as const) {
+			const sKey = sessionKey(holder, pipeId, role);
+			const session = this.#sessions.get(sKey);
+			if (session !== undefined) {
+				session.shared.update((s) => s.session.reset(reason));
+			}
+		}
+	}
+
+	#allocCapId(holder: Key): CapId {
 		while (true) {
 			const id = this.#nextCapId as CapId;
 			this.#nextCapId = (this.#nextCapId + 1) >>> 0;
@@ -1343,17 +1442,234 @@ export class Rpc<A> {
 			}
 			const key = `${holder}:${id}`;
 			if (!this.#exportedCaps.has(key)) {
-				const entry: ExportedCap = { holder, id, refCount: 1, server, raw };
-				this.#exportedCaps.set(key, entry);
-				return {
-					id,
-					rollback: () => {
-						if (this.#exportedCaps.get(key) === entry) {
-							this.#exportedCaps.delete(key);
-						}
-					},
-				};
+				return id;
 			}
+		}
+	}
+
+	#exportCap(
+		holder: Key,
+		server: DynCapServer,
+		raw: unknown,
+		control: RawCapControl | null = null,
+		ownerCap: CapId | null = null,
+		explicitResumeId: Uint8Array | null = null,
+	): {
+		id: CapId;
+		resumable?: { interfaceId: number; resumeId: Uint8Array };
+		rollback: Cleanup;
+	} {
+		const id = this.#allocCapId(holder);
+		const key = `${holder}:${id}`;
+		const isStreamCap = server.interfaceId === STREAM_INTERFACE_ID;
+		const effectiveOwner = isStreamCap ? ownerCap : null;
+		const isResumable = server.isResumable === true;
+		let resumeId: Uint8Array | null = null;
+		let resumeKey: string | null = null;
+		if (isResumable) {
+			if (explicitResumeId !== null) {
+				resumeId = explicitResumeId;
+			} else {
+				const custom = server.resumeId?.();
+				if (custom !== undefined) {
+					resumeId = custom;
+				} else {
+					const buf = new Uint8Array(16);
+					crypto.getRandomValues(buf);
+					resumeId = buf;
+				}
+			}
+			resumeKey = resumeKeyOf(holder, server.interfaceId, resumeId);
+			this.#revokedResumeIds.delete(resumeKey);
+		}
+		const entry: ExportedCap = {
+			holder,
+			id,
+			refCount: 1,
+			server,
+			raw,
+			control,
+			unhookControl: null,
+			ownerCap: effectiveOwner,
+			resumable: isResumable,
+			interfaceId: server.interfaceId,
+			resumeId,
+			resumeKey,
+			scopedRequests: new Set(),
+			scopedChildCaps: new Set(),
+			scopedPipes: new Set(),
+		};
+		this.#exportedCaps.set(key, entry);
+		if (effectiveOwner !== null) {
+			const parent = this.#exportedCaps.get(`${holder}:${effectiveOwner}`);
+			parent?.scopedChildCaps.add(id);
+		}
+		if (control !== null) {
+			const alreadyRevoked = control.revokedError();
+			if (alreadyRevoked !== null) {
+				queueMicrotask(() => {
+					this.#revokeExportedCap(holder, id, resumeKey, alreadyRevoked);
+				});
+			} else {
+				entry.unhookControl = control.addHook((reason) => {
+					this.#revokeExportedCap(holder, id, resumeKey, reason);
+				});
+			}
+		}
+		return {
+			id,
+			resumable: isResumable && resumeId !== null
+				? { interfaceId: server.interfaceId, resumeId }
+				: undefined,
+			rollback: () => {
+				if (this.#exportedCaps.get(key) === entry) {
+					entry.unhookControl?.();
+					if (effectiveOwner !== null) {
+						this.#exportedCaps.get(`${holder}:${effectiveOwner}`)
+							?.scopedChildCaps.delete(id);
+					}
+					this.#exportedCaps.delete(key);
+				}
+			},
+		};
+	}
+
+	#teardownExportedCap(
+		holder: Key,
+		id: CapId,
+		revokeReason: WireErrorTy | null,
+	): void {
+		const key = `${holder}:${id}`;
+		const entry = this.#exportedCaps.get(key);
+		if (entry === undefined) {
+			return;
+		}
+		this.#exportedCaps.delete(key);
+		entry.unhookControl?.();
+		entry.unhookControl = null;
+		if (entry.ownerCap !== null) {
+			this.#exportedCaps.get(`${holder}:${entry.ownerCap}`)
+				?.scopedChildCaps.delete(id);
+		}
+		if (revokeReason !== null) {
+			recordTombstone(this.#revokedCapIds, key, revokeReason);
+			if (entry.resumeKey !== null) {
+				recordTombstone(this.#revokedResumeIds, entry.resumeKey, revokeReason);
+			}
+			if (!this.#closed) {
+				this.#deliver(holder, internal.capRevoke(id, revokeReason));
+			}
+		}
+		const pipeReason = revokeReason === null
+			? 'capability released'
+			: revokeReason.kind === 'failure' && revokeReason.value.kind === 'revoked'
+			? revokeReason.value.value
+			: 'capability revoked';
+		const abortErr = revokeReason === null
+			? new RpcError('cancelled', 'capability released')
+			: new RpcError('revoked', pipeReason);
+		for (const runKey of [...entry.scopedRequests]) {
+			const running = this.#running.get(runKey);
+			if (running !== undefined) {
+				this.#running.delete(runKey);
+				running.controller.abort(abortErr);
+				if (revokeReason !== null && !this.#closed) {
+					const lane = internal.responseLane(
+						this.#meKey,
+						holder,
+						running.rid,
+						running.bulk,
+						id,
+					);
+					this.#deliver(
+						holder,
+						internal.responseWireError(running.rid, revokeReason, running.bulk),
+						{ lane },
+					);
+					if (running.trackPromise) {
+						this.#failPromiseSlot(holder, running.rid, revokeReason);
+					}
+				} else {
+					if (!this.#closed) {
+						const lane = internal.responseLane(
+							this.#meKey,
+							holder,
+							running.rid,
+							running.bulk,
+							id,
+						);
+						this.#deliver(
+							holder,
+							internal.responseFailed(
+								running.rid,
+								{ kind: 'cancelled' },
+								running.bulk,
+							),
+							{ lane },
+						);
+					}
+					if (running.trackPromise) {
+						this.#failPromiseSlot(
+							holder,
+							running.rid,
+							{ kind: 'failure', value: { kind: 'cancelled' } },
+						);
+					}
+				}
+			}
+		}
+		entry.scopedRequests.clear();
+		for (const childId of [...entry.scopedChildCaps]) {
+			this.#teardownExportedCap(holder, childId, revokeReason);
+		}
+		entry.scopedChildCaps.clear();
+		for (const pipeId of [...entry.scopedPipes]) {
+			this.#resetPipeForCap(holder, pipeId, pipeReason);
+		}
+		entry.scopedPipes.clear();
+		if (revokeReason !== null && entry.server.onRevoke !== undefined) {
+			entry.server.onRevoke(revokeReason);
+		} else {
+			entry.server.onRelease?.();
+		}
+	}
+
+	#revokeExportedCap(
+		holder: Key,
+		id: CapId,
+		resumeKey: string | null,
+		reason: WireErrorTy,
+	): void {
+		const key = `${holder}:${id}`;
+		if (this.#exportedCaps.has(key)) {
+			this.#teardownExportedCap(holder, id, reason);
+			return;
+		}
+		if (resumeKey !== null) {
+			for (const entry of [...this.#exportedCaps.values()]) {
+				if (entry.holder === holder && entry.resumeKey === resumeKey) {
+					this.#teardownExportedCap(holder, entry.id, reason);
+					return;
+				}
+			}
+			const grace = this.#graceCaps.get(resumeKey);
+			if (grace !== undefined) {
+				clearTimeout(grace.timer);
+				this.#graceCaps.delete(resumeKey);
+				grace.unhookControl?.();
+				recordTombstone(this.#revokedResumeIds, resumeKey, reason);
+				const pipeReason = reason.kind === 'failure' &&
+						reason.value.kind === 'revoked'
+					? reason.value.value
+					: 'capability revoked';
+				for (const pipeId of [...grace.scopedPipes]) {
+					this.#resetPipeForCap(holder, pipeId, pipeReason);
+				}
+				grace.scopedPipes.clear();
+				grace.server.onRelease?.();
+				return;
+			}
+			recordTombstone(this.#revokedResumeIds, resumeKey, reason);
 		}
 	}
 
@@ -1377,7 +1693,7 @@ export class Rpc<A> {
 				? handle.retain()
 				: CapHandle.__broken('missing capability at promise path');
 		}
-		return CapHandle.__broken(slot.reason);
+		return CapHandle.__brokenError(slot.error);
 	}
 
 	#capPeer(toKey: Key, toBytes: Uint8Array): CapPeer {
@@ -1389,6 +1705,9 @@ export class Rpc<A> {
 				if (!this.#closed) {
 					this.#deliver(toKey, internal.capRelease(id, count));
 				}
+			},
+			unregisterRemoteCap: (ref) => {
+				this.#unregisterRemoteCap(toKey, ref);
 			},
 			finishPromise: (rid) => {
 				if (!this.#closed) {
@@ -1403,6 +1722,7 @@ export class Rpc<A> {
 				errorDecoders,
 				signal,
 				afterDeliver,
+				bulk,
 			) =>
 				this.#requestOnTarget(
 					toKey,
@@ -1414,6 +1734,7 @@ export class Rpc<A> {
 					errorDecoders,
 					signal,
 					afterDeliver,
+					bulk,
 				),
 			requestPipelinedOnTarget: (
 				target,
@@ -1424,6 +1745,7 @@ export class Rpc<A> {
 				extractCaps,
 				signal,
 				afterDeliver,
+				bulk,
 			) =>
 				this.#requestPipelinedOnTarget(
 					toKey,
@@ -1436,30 +1758,9 @@ export class Rpc<A> {
 					extractCaps,
 					signal,
 					afterDeliver,
+					bulk,
 				),
-			requestStreamOnTarget: (
-				target,
-				method,
-				window,
-				serialize,
-				deserialize,
-				errorDecoders,
-				options,
-				afterDeliver,
-			) =>
-				this.#requestStreamOnTarget(
-					toKey,
-					toBytes,
-					target,
-					method,
-					serialize,
-					deserialize,
-					errorDecoders,
-					options?.window ?? window,
-					options?.signal,
-					afterDeliver,
-				),
-			notifyOnTarget: (target, method, serialize, afterDeliver) => {
+			notifyOnTarget: (target, method, serialize, afterDeliver, bulk) => {
 				this.#notifyOnTarget(
 					toKey,
 					toBytes,
@@ -1467,6 +1768,7 @@ export class Rpc<A> {
 					method,
 					serialize,
 					afterDeliver,
+					bulk,
 				);
 			},
 			proxyRequestRaw: (
@@ -1476,6 +1778,7 @@ export class Rpc<A> {
 				trackPromise,
 				signal,
 				afterDeliver,
+				bulk,
 			) =>
 				this.#proxyRequestRaw(
 					toKey,
@@ -1485,19 +1788,17 @@ export class Rpc<A> {
 					trackPromise,
 					signal,
 					afterDeliver,
+					bulk,
 				),
-			proxyStreamRaw: (target, method, body, window, signal, afterDeliver) =>
-				this.#proxyStreamRaw(
+			proxyNotifyRaw: (target, method, body, afterDeliver, bulk) => {
+				this.#proxyNotifyRaw(
 					toKey,
 					target,
 					method,
 					body,
-					window,
-					signal,
 					afterDeliver,
-				),
-			proxyNotifyRaw: (target, method, body, afterDeliver) => {
-				this.#proxyNotifyRaw(toKey, target, method, body, afterDeliver);
+					bulk,
+				);
 			},
 		};
 	}
@@ -1532,6 +1833,7 @@ export class Rpc<A> {
 		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
 		signal?: AbortSignal,
+		bulk = false,
 	): Promise<T> {
 		const toBytes = this.#encodeAddress(to);
 		const toKey = keyOf(toBytes);
@@ -1544,6 +1846,8 @@ export class Rpc<A> {
 			deserialize,
 			errorDecoders,
 			signal,
+			undefined,
+			bulk,
 		);
 	}
 
@@ -1559,6 +1863,7 @@ export class Rpc<A> {
 			resolve: (path: number[], handle: CapHandle) => void,
 		) => void,
 		signal?: AbortSignal,
+		bulk = false,
 	): CapPromise<T> {
 		const toBytes = this.#encodeAddress(to);
 		const toKey = keyOf(toBytes);
@@ -1572,7 +1877,68 @@ export class Rpc<A> {
 			errorDecoders,
 			extractCaps,
 			signal,
+			undefined,
+			bulk,
 		);
+	}
+
+	async __resumeCap(
+		to: A,
+		interfaceId: number,
+		resumeId: Uint8Array,
+		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
+	): Promise<CapHandle> {
+		if (this.#closed) {
+			throw new RpcError('disconnected', 'rpc is closed');
+		}
+		const toBytes = this.#encodeAddress(to);
+		const toKey = keyOf(toBytes);
+		const statuses = await this.#sendCapSync(toKey, [
+			{ interface_id: interfaceId, resume_id: resumeId },
+		]);
+		const status = statuses[0];
+		if (status === undefined) {
+			throw new RpcError('protocol', 'empty cap_sync response');
+		}
+		if (status.kind === 'dead') {
+			throw wireErrorToError(status.value, errorDecoders);
+		}
+		return this.#adoptRemoteCap(
+			toKey,
+			toBytes,
+			status.value,
+			true,
+			interfaceId,
+			resumeId,
+		);
+	}
+
+	#sendCapSync(
+		toKey: Key,
+		entries: CapSyncEntry.Ty[],
+	): Promise<CapSyncStatus.Ty[]> {
+		if (this.#closed) {
+			return Promise.reject(new RpcError('disconnected', 'rpc is closed'));
+		}
+		const id = this.#nextRequestId();
+		return new Promise<CapSyncStatus.Ty[]>((resolve, reject) => {
+			this.#responses.set(id, {
+				target: toKey,
+				errorDecoders: EMPTY_DECODERS,
+				complete: (result) => {
+					if ('error' in result) {
+						reject(result.error);
+						return;
+					}
+					try {
+						resolve(internal.decodeCapSyncResponse(result.ok));
+					} catch (e) {
+						reject(new RpcError('decode', errorMessage(e), { cause: e }));
+					}
+				},
+			});
+			this.#deliver(toKey, internal.capSync(id, entries), { rid: id });
+		});
 	}
 
 	#requestOnTarget<T>(
@@ -1585,6 +1951,7 @@ export class Rpc<A> {
 		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
 		signal?: AbortSignal,
 		afterDeliver?: () => void,
+		bulk = false,
 	): Promise<T> {
 		if (this.#closed) {
 			afterDeliver?.();
@@ -1625,7 +1992,6 @@ export class Rpc<A> {
 				}
 			};
 			this.#responses.set(id, {
-				kind: 'unary',
 				target: toKey,
 				errorDecoders,
 				complete: (result) => {
@@ -1643,10 +2009,15 @@ export class Rpc<A> {
 				},
 			});
 			signal?.addEventListener('abort', onAbort, { once: true });
-			const message = internal.request(target, method, id, encoded.body, null);
+			const message = internal.request(target, method, id, encoded.body, bulk);
+			const lane = internal.requestLane(this.#meKey, toKey, target, bulk);
 			this.#registerResources(toKey, encoded.parked);
 			this.#startPumps(encoded.pumps, pumpAbort.signal);
-			this.#deliver(toKey, message, { rid: id, resources: encoded.parked });
+			this.#deliver(toKey, message, {
+				lane,
+				rid: id,
+				resources: encoded.parked,
+			});
 			runAfterSend(encoded, afterDeliver);
 		});
 	}
@@ -1665,6 +2036,7 @@ export class Rpc<A> {
 		) => void,
 		signal?: AbortSignal,
 		afterDeliver?: () => void,
+		bulk = false,
 	): CapPromise<T> {
 		if (this.#closed) {
 			afterDeliver?.();
@@ -1706,19 +2078,24 @@ export class Rpc<A> {
 						} else {
 							this.#deliver(toKey, internal.cancelRequest(id));
 						}
-						anchor.fail(errorMessage(signal!.reason));
+						anchor.fail({
+							kind: 'failure',
+							value: { kind: 'cancelled' },
+						});
 						reject(signal!.reason);
 					}
 				};
 				this.#responses.set(id, {
-					kind: 'unary',
 					target: toKey,
 					errorDecoders,
 					complete: (result) => {
 						signal?.removeEventListener('abort', onAbort);
 						pumpAbort.abort();
 						if ('error' in result) {
-							anchor.fail(errorMessage(result.error));
+							anchor.fail(
+								result.wireError ??
+									errorToWireError(result.error, new Map()),
+							);
 							reject(result.error);
 							return;
 						}
@@ -1748,152 +2125,20 @@ export class Rpc<A> {
 					method,
 					id,
 					encoded.body,
-					null,
+					bulk,
 					true,
 				);
+				const lane = internal.requestLane(this.#meKey, toKey, target, bulk);
 				this.#registerResources(toKey, encoded.parked);
 				this.#startPumps(encoded.pumps, pumpAbort.signal);
-				this.#deliver(toKey, message, { rid: id, resources: encoded.parked });
+				this.#deliver(toKey, message, {
+					lane,
+					rid: id,
+					resources: encoded.parked,
+				});
 				runAfterSend(encoded, afterDeliver);
 			});
 		});
-	}
-
-	__requestStream<T>(
-		to: A,
-		service: number,
-		method: number,
-		serialize: (output: EncodeOutput) => void,
-		deserialize: (input: DecodeInput) => T,
-		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
-		window = DEFAULT_STREAM_WINDOW,
-		signal?: AbortSignal,
-	): OutputStream<T> {
-		const toBytes = this.#encodeAddress(to);
-		const toKey = keyOf(toBytes);
-		return this.#requestStreamOnTarget(
-			toKey,
-			toBytes,
-			{ kind: 'service', value: service },
-			method,
-			serialize,
-			deserialize,
-			errorDecoders,
-			window,
-			signal,
-		);
-	}
-
-	#requestStreamOnTarget<T>(
-		toKey: Key,
-		toBytes: Uint8Array,
-		target: CallTarget,
-		method: number,
-		serialize: (output: EncodeOutput) => void,
-		deserialize: (input: DecodeInput) => T,
-		errorDecoders: ReadonlyMap<number, ErrorDecoder> = EMPTY_DECODERS,
-		window = DEFAULT_STREAM_WINDOW,
-		signal?: AbortSignal,
-		afterDeliver?: () => void,
-	): OutputStream<T> {
-		if (this.#closed) {
-			afterDeliver?.();
-			return OutputStream.failed(new RpcError('disconnected', 'rpc is closed'));
-		}
-		if (signal?.aborted) {
-			afterDeliver?.();
-			return OutputStream.failed(
-				signal.reason instanceof Error
-					? signal.reason
-					: new RpcError('cancelled', String(signal.reason ?? 'cancelled')),
-			);
-		}
-		let encoded: Encoded;
-		try {
-			encoded = encodeWith(
-				toBytes,
-				serialize,
-				(hint) => this.pipePair(hint),
-				this.__capEncodeHost(toKey),
-				this.__resourceIds,
-			);
-		} catch (e) {
-			afterDeliver?.();
-			return OutputStream.failed(
-				new RpcError('encode', errorMessage(e), { cause: e }),
-			);
-		}
-		const initialWindow = Math.max(1, window);
-		const id = this.#nextRequestId();
-		const queue = new AsyncQueue<OutputStreamEvent>();
-		const pumpAbort = new AbortController();
-
-		const onDone = () => {
-			signal?.removeEventListener('abort', onAbort);
-			pumpAbort.abort();
-		};
-
-		const cancelRemote = () => {
-			onDone();
-			if (this.#responses.delete(id)) {
-				const held = this.#unpark(toKey, id);
-				if (held !== undefined) {
-					this.#release(held.resources);
-				} else {
-					this.#deliver(toKey, internal.cancelRequest(id));
-				}
-			}
-		};
-
-		const onAbort = () => {
-			if (this.#responses.has(id)) {
-				cancelRemote();
-				const reason = signal!.reason instanceof Error
-					? signal!.reason
-					: new RpcError('cancelled', String(signal!.reason ?? 'cancelled'));
-				queue.push({ kind: 'error', error: reason });
-				queue.close();
-			}
-		};
-
-		this.#responses.set(id, {
-			kind: 'stream',
-			target: toKey,
-			creditsLeft: initialWindow,
-			errorDecoders,
-			queue,
-			onDone,
-		});
-		signal?.addEventListener('abort', onAbort, { once: true });
-
-		const message = internal.request(
-			target,
-			method,
-			id,
-			encoded.body,
-			initialWindow,
-		);
-		this.#registerResources(toKey, encoded.parked);
-		this.#startPumps(encoded.pumps, pumpAbort.signal);
-		this.#deliver(toKey, message, { rid: id, resources: encoded.parked });
-		runAfterSend(encoded, afterDeliver);
-
-		return new OutputStream<T>(
-			queue,
-			(body) => this.__decodeFrom(toKey, toBytes, body, deserialize),
-			initialWindow,
-			(credits) => {
-				const pending = this.#responses.get(id);
-				if (
-					pending !== undefined && pending.kind === 'stream' &&
-					pending.target === toKey && credits > 0
-				) {
-					pending.creditsLeft += credits;
-					this.#deliver(toKey, internal.streamCredit(id, credits));
-				}
-			},
-			cancelRemote,
-		);
 	}
 
 	__notify(
@@ -1901,6 +2146,7 @@ export class Rpc<A> {
 		service: number,
 		method: number,
 		serialize: (output: EncodeOutput) => void,
+		bulk = false,
 	): void {
 		const toBytes = this.#encodeAddress(to);
 		const toKey = keyOf(toBytes);
@@ -1910,6 +2156,8 @@ export class Rpc<A> {
 			{ kind: 'service', value: service },
 			method,
 			serialize,
+			undefined,
+			bulk,
 		);
 	}
 
@@ -1920,6 +2168,7 @@ export class Rpc<A> {
 		method: number,
 		serialize: (output: EncodeOutput) => void,
 		afterDeliver?: () => void,
+		bulk = false,
 	): void {
 		if (this.#closed) {
 			afterDeliver?.();
@@ -1938,10 +2187,11 @@ export class Rpc<A> {
 			afterDeliver?.();
 			throw e;
 		}
-		const message = internal.request(target, method, null, encoded.body, null);
+		const message = internal.request(target, method, null, encoded.body, bulk);
+		const lane = internal.requestLane(this.#meKey, toKey, target, bulk);
 		this.#registerResources(toKey, encoded.parked);
 		this.#startPumps(encoded.pumps, this.#closeAbort.signal);
-		this.#deliver(toKey, message, { resources: encoded.parked });
+		this.#deliver(toKey, message, { lane, resources: encoded.parked });
 		runAfterSend(encoded, afterDeliver);
 	}
 
@@ -1953,6 +2203,7 @@ export class Rpc<A> {
 		trackPromise: boolean,
 		signal?: AbortSignal,
 		afterDeliver?: () => void,
+		bulk = false,
 	): Promise<Uint8Array> {
 		if (this.#closed) {
 			afterDeliver?.();
@@ -1976,7 +2227,6 @@ export class Rpc<A> {
 				}
 			};
 			this.#responses.set(id, {
-				kind: 'unary',
 				target: toKey,
 				raw: true,
 				errorDecoders: EMPTY_DECODERS,
@@ -1995,97 +2245,13 @@ export class Rpc<A> {
 				method,
 				id,
 				body,
-				null,
+				bulk,
 				trackPromise,
 			);
-			this.#deliver(toKey, message, { rid: id });
+			const lane = internal.requestLane(this.#meKey, toKey, target, bulk);
+			this.#deliver(toKey, message, { lane, rid: id });
 			afterDeliver?.();
 		});
-	}
-
-	#proxyStreamRaw(
-		toKey: Key,
-		target: CallTarget,
-		method: number,
-		body: Uint8Array,
-		window: number,
-		signal?: AbortSignal,
-		afterDeliver?: () => void,
-	): AsyncIterable<Uint8Array> {
-		if (this.#closed) {
-			afterDeliver?.();
-			return OutputStream.failed(new RpcError('disconnected', 'rpc is closed'));
-		}
-		if (signal?.aborted) {
-			afterDeliver?.();
-			return OutputStream.failed(
-				signal.reason instanceof Error
-					? signal.reason
-					: new RpcError('cancelled', String(signal.reason ?? 'cancelled')),
-			);
-		}
-		const initialWindow = Math.max(1, window);
-		const id = this.#nextRequestId();
-		const queue = new AsyncQueue<OutputStreamEvent>();
-		const onDone = () => {
-			signal?.removeEventListener('abort', onAbort);
-		};
-		const cancelRemote = () => {
-			onDone();
-			if (this.#responses.delete(id)) {
-				const held = this.#unpark(toKey, id);
-				if (held !== undefined) {
-					this.#release(held.resources);
-				} else {
-					this.#deliver(toKey, internal.cancelRequest(id));
-				}
-			}
-		};
-		const onAbort = () => {
-			if (this.#responses.has(id)) {
-				cancelRemote();
-				const reason = signal!.reason instanceof Error
-					? signal!.reason
-					: new RpcError('cancelled', String(signal!.reason ?? 'cancelled'));
-				queue.push({ kind: 'error', error: reason });
-				queue.close();
-			}
-		};
-		this.#responses.set(id, {
-			kind: 'stream',
-			target: toKey,
-			raw: true,
-			creditsLeft: initialWindow,
-			errorDecoders: EMPTY_DECODERS,
-			queue,
-			onDone,
-		});
-		signal?.addEventListener('abort', onAbort, { once: true });
-		const message = internal.request(
-			target,
-			method,
-			id,
-			body,
-			initialWindow,
-		);
-		this.#deliver(toKey, message, { rid: id });
-		afterDeliver?.();
-		return new OutputStream<Uint8Array>(
-			queue,
-			(bytes) => bytes,
-			initialWindow,
-			(credits) => {
-				const pending = this.#responses.get(id);
-				if (
-					pending !== undefined && pending.kind === 'stream' &&
-					pending.target === toKey && credits > 0
-				) {
-					pending.creditsLeft += credits;
-					this.#deliver(toKey, internal.streamCredit(id, credits));
-				}
-			},
-			cancelRemote,
-		);
 	}
 
 	#proxyNotifyRaw(
@@ -2094,13 +2260,15 @@ export class Rpc<A> {
 		method: number,
 		body: Uint8Array,
 		afterDeliver?: () => void,
+		bulk = false,
 	): void {
 		if (this.#closed) {
 			afterDeliver?.();
 			return;
 		}
-		const message = internal.request(target, method, null, body, null);
-		this.#deliver(toKey, message);
+		const message = internal.request(target, method, null, body, bulk);
+		const lane = internal.requestLane(this.#meKey, toKey, target, bulk);
+		this.#deliver(toKey, message, { lane });
 		afterDeliver?.();
 	}
 
@@ -2189,6 +2357,11 @@ export class Rpc<A> {
 				host,
 			);
 		return [end(true), end(false)];
+	}
+
+	uniPipePair(hint: string): [PipeWriter, PipeReader] {
+		const [w, r] = this.pipePair(hint);
+		return [PipeWriter.__fromPipe(w), PipeReader.__fromPipe(r)];
 	}
 
 	get __rendezvousEmpty(): boolean {
@@ -2631,6 +2804,7 @@ export class Rpc<A> {
 				continue;
 			}
 			this.#flushParked(to);
+			this.#onPeerReachable(to);
 			const waiters = this.#waiters.get(to);
 			this.#waiters.delete(to);
 			for (const waiter of waiters ?? []) {
@@ -2638,6 +2812,54 @@ export class Rpc<A> {
 			}
 		}
 		this.#notifyReachability(changes);
+	}
+
+	#onPeerReachable(to: Key): void {
+		const set = this.#remoteCaps.get(to);
+		if (set === undefined || set.size === 0 || this.#capSyncInFlight.has(to)) {
+			return;
+		}
+		const detached: RemoteCapRef[] = [];
+		const entries: CapSyncEntry.Ty[] = [];
+		for (const ref of set) {
+			if (
+				ref.resumable && ref.status.kind === 'detached' &&
+				ref.resumeId !== null
+			) {
+				detached.push(ref);
+				entries.push({
+					interface_id: ref.interfaceId,
+					resume_id: ref.resumeId,
+				});
+			}
+		}
+		if (entries.length === 0) {
+			return;
+		}
+		this.#capSyncInFlight.add(to);
+		this.#sendCapSync(to, entries)
+			.then((statuses) => {
+				for (let i = 0; i < detached.length; i++) {
+					const ref = detached[i];
+					const status = statuses[i];
+					if (status === undefined) {
+						ref.markRevoked({
+							kind: 'failure',
+							value: { kind: 'expired' },
+						});
+					} else if (status.kind === 'alive') {
+						ref.markActive(status.value);
+					} else {
+						ref.markRevoked(status.value);
+					}
+				}
+			})
+			.catch((e) => {
+				log.debug('cap_sync failed on reconnect', e);
+			})
+			.finally(() => {
+				this.#capSyncInFlight.delete(to);
+			});
 	}
 
 	#nextRequestId(): number {
@@ -2817,22 +3039,26 @@ export class Rpc<A> {
 			}
 		}
 		this.#inbandCarrier(to, false);
+		const discErr = new RpcError('disconnected', 'peer disconnected');
+		const discWireErr = rpcErrorToWireError(discErr);
 		for (const [id, pending] of [...this.#responses]) {
 			if (pending.target === to) {
 				this.#responses.delete(id);
-				this.#failPending(
-					pending,
-					new RpcError('disconnected', 'peer disconnected'),
-				);
+				this.#failPending(pending, discErr, discWireErr);
 			}
 		}
 		for (const [runKey, entry] of [...this.#running]) {
-			if (entry.senderKey === to && entry.credits !== undefined) {
+			if (entry.senderKey === to) {
 				this.#running.delete(runKey);
-				entry.credits.close();
-				entry.controller.abort(
-					new RpcError('disconnected', 'peer disconnected'),
-				);
+				entry.controller.abort(discErr);
+			}
+		}
+		// Detach client-side remote capability refs targeting `to`.
+		this.#capSyncInFlight.delete(to);
+		const remoteSet = this.#remoteCaps.get(to);
+		if (remoteSet !== undefined) {
+			for (const ref of [...remoteSet]) {
+				ref.markDetached();
 			}
 		}
 		for (const [id, pipe] of [...this.#offeredPipes]) {
@@ -2852,16 +3078,84 @@ export class Rpc<A> {
 		for (const cleanup of cleanups) {
 			cleanup();
 		}
-		for (const [key, entry] of [...this.#exportedCaps]) {
-			if (entry.holder === to) {
-				this.#exportedCaps.delete(key);
+		// Partition exported capabilities for `to`:
+		// - Resumable caps move into the grace table (preserving scoped Pipes; dropping ephemeral child streams).
+		// - Non-resumable caps tear down immediately.
+		const capsForPeer = [...this.#exportedCaps.values()].filter(
+			(e) => e.holder === to,
+		);
+		for (const entry of capsForPeer) {
+			if (
+				!entry.resumable || entry.resumeId === null || entry.resumeKey === null
+			) {
+				this.#teardownExportedCap(to, entry.id, null);
+			}
+		}
+		for (const entry of capsForPeer) {
+			if (
+				!entry.resumable || entry.resumeId === null || entry.resumeKey === null
+			) {
+				continue;
+			}
+			const key = `${to}:${entry.id}`;
+			if (this.#exportedCaps.get(key) !== entry) {
+				continue;
+			}
+			this.#exportedCaps.delete(key);
+			for (const childId of [...entry.scopedChildCaps]) {
+				this.#teardownExportedCap(to, childId, null);
+			}
+			entry.scopedChildCaps.clear();
+			entry.scopedRequests.clear();
+			const resumeKey = entry.resumeKey;
+			if (this.#capGraceMs > 0) {
+				const existing = this.#graceCaps.get(resumeKey);
+				if (existing !== undefined) {
+					clearTimeout(existing.timer);
+					this.#graceCaps.delete(resumeKey);
+					existing.unhookControl?.();
+					for (const pipeId of existing.scopedPipes) {
+						this.#resetPipeForCap(to, pipeId, 'capability grace replaced');
+					}
+					existing.server.onRelease?.();
+				}
+				const grace: GraceCap = {
+					holder: to,
+					interfaceId: entry.interfaceId,
+					resumeId: entry.resumeId,
+					resumeKey,
+					server: entry.server,
+					raw: entry.raw,
+					control: entry.control,
+					unhookControl: entry.unhookControl,
+					scopedPipes: entry.scopedPipes,
+					timer: setTimeout(() => {
+						if (this.#graceCaps.get(resumeKey) !== grace) {
+							return;
+						}
+						this.#graceCaps.delete(resumeKey);
+						grace.unhookControl?.();
+						for (const pipeId of grace.scopedPipes) {
+							this.#resetPipeForCap(to, pipeId, 'capability grace expired');
+						}
+						grace.scopedPipes.clear();
+						grace.server.onRelease?.();
+					}, this.#capGraceMs),
+				};
+				this.#graceCaps.set(resumeKey, grace);
+			} else {
+				entry.unhookControl?.();
+				for (const pipeId of entry.scopedPipes) {
+					this.#resetPipeForCap(to, pipeId, 'peer disconnected');
+				}
+				entry.scopedPipes.clear();
 				entry.server.onRelease?.();
 			}
 		}
 		for (const [key, slot] of [...this.#promises]) {
 			if (slot.callerKey === to) {
 				this.#promises.delete(key);
-				this.#cleanupPromiseSlot(slot, 'peer disconnected');
+				this.#cleanupPromiseSlot(slot, discWireErr);
 			}
 		}
 	}
@@ -2996,24 +3290,20 @@ export class Rpc<A> {
 			case 'add_forwarded':
 			case 'update_forwarded':
 			case 'remove_forwarded':
+			case 'cap_sync':
 				return;
 			case 'cancel_request': {
 				const runKey = `${incoming.rid}:${source}`;
 				const entry = this.#running.get(runKey);
 				if (entry !== undefined) {
 					this.#running.delete(runKey);
-					entry.credits?.close();
+					if (entry.ownerCap !== null) {
+						this.#exportedCaps.get(`${source}:${entry.ownerCap}`)
+							?.scopedRequests.delete(runKey);
+					}
 					entry.controller.abort(
 						new RpcError('cancelled', 'request cancelled'),
 					);
-				}
-				return;
-			}
-			case 'stream_credit': {
-				const runKey = `${incoming.rid}:${source}`;
-				const entry = this.#running.get(runKey);
-				if (entry?.credits !== undefined) {
-					entry.credits.grant(incoming.credits);
 				}
 				return;
 			}
@@ -3025,9 +3315,12 @@ export class Rpc<A> {
 				}
 				entry.refCount -= incoming.count;
 				if (entry.refCount <= 0) {
-					this.#exportedCaps.delete(key);
-					entry.server.onRelease?.();
+					this.#teardownExportedCap(source, incoming.id, null);
 				}
+				return;
+			}
+			case 'cap_revoke': {
+				this.#handleCapRevoke(source, incoming.id, incoming.reason);
 				return;
 			}
 			case 'finish_promise': {
@@ -3037,7 +3330,7 @@ export class Rpc<A> {
 					this.#promises.delete(key);
 					this.#cleanupPromiseSlot(
 						slot,
-						'promise finished before resolution',
+						brokenWireError('promise finished before resolution'),
 					);
 				}
 				return;
@@ -3083,6 +3376,224 @@ export class Rpc<A> {
 		}
 	}
 
+	#handleCapRevoke(source: Key, id: CapId, reason: WireErrorTy): void {
+		const set = this.#remoteCaps.get(source);
+		if (set === undefined) {
+			return;
+		}
+		for (const ref of [...set]) {
+			if (ref.id === id) {
+				ref.markRevoked(reason);
+			}
+		}
+	}
+
+	#handleCapSync(
+		sender: A,
+		senderKey: Key,
+		rid: number,
+		caps: CapSyncEntry.Ty[],
+	): void {
+		// Zombie cleanup: any grace cap for sender omitted from caps is released immediately.
+		const requestedKeys = new Set(
+			caps.map((e) => resumeKeyOf(senderKey, e.interface_id, e.resume_id)),
+		);
+		for (const [rKey, grace] of [...this.#graceCaps]) {
+			if (grace.holder === senderKey && !requestedKeys.has(rKey)) {
+				clearTimeout(grace.timer);
+				this.#graceCaps.delete(rKey);
+				grace.unhookControl?.();
+				for (const pipeId of grace.scopedPipes) {
+					this.#resetPipeForCap(
+						senderKey,
+						pipeId,
+						'capability omitted from cap_sync',
+					);
+				}
+				grace.scopedPipes.clear();
+				grace.server.onRelease?.();
+			}
+		}
+
+		type Step =
+			| { kind: 'done'; status: CapSyncStatus.Ty }
+			| {
+				kind: 'invoke';
+				interfaceId: number;
+				resumeId: Uint8Array;
+				resumeKey: string;
+				reg: {
+					errorEncoders: ReadonlyMap<number, ErrorEncoder>;
+					handler: ResumeCapHandler<A>;
+				};
+			};
+
+		const plan: Step[] = [];
+		for (const entry of caps) {
+			const rKey = resumeKeyOf(senderKey, entry.interface_id, entry.resume_id);
+			const tombstone = this.#revokedResumeIds.get(rKey);
+			if (tombstone !== undefined) {
+				plan.push({
+					kind: 'done',
+					status: { kind: 'dead', value: tombstone },
+				});
+				continue;
+			}
+			let existingActive: ExportedCap | undefined;
+			for (const active of this.#exportedCaps.values()) {
+				if (active.holder === senderKey && active.resumeKey === rKey) {
+					existingActive = active;
+					break;
+				}
+			}
+			if (existingActive !== undefined) {
+				existingActive.refCount++;
+				plan.push({
+					kind: 'done',
+					status: { kind: 'alive', value: existingActive.id },
+				});
+				continue;
+			}
+			const grace = this.#graceCaps.get(rKey);
+			if (grace !== undefined) {
+				clearTimeout(grace.timer);
+				this.#graceCaps.delete(rKey);
+				grace.unhookControl?.();
+				const alreadyRevoked = grace.control?.revokedError() ?? null;
+				if (alreadyRevoked !== null) {
+					recordTombstone(this.#revokedResumeIds, rKey, alreadyRevoked);
+					for (const pipeId of grace.scopedPipes) {
+						this.#resetPipeForCap(senderKey, pipeId, 'capability revoked');
+					}
+					grace.scopedPipes.clear();
+					grace.server.onRelease?.();
+					plan.push({
+						kind: 'done',
+						status: { kind: 'dead', value: alreadyRevoked },
+					});
+					continue;
+				}
+				const newId = this.#allocCapId(senderKey);
+				const newKey = `${senderKey}:${newId}`;
+				const reExported: ExportedCap = {
+					holder: senderKey,
+					id: newId,
+					refCount: 1,
+					server: grace.server,
+					raw: grace.raw,
+					control: grace.control,
+					unhookControl: null,
+					ownerCap: null,
+					resumable: true,
+					interfaceId: grace.interfaceId,
+					resumeId: grace.resumeId,
+					resumeKey: rKey,
+					scopedRequests: new Set(),
+					scopedChildCaps: new Set(),
+					scopedPipes: grace.scopedPipes,
+				};
+				this.#exportedCaps.set(newKey, reExported);
+				if (grace.control !== null) {
+					reExported.unhookControl = grace.control.addHook((reason) => {
+						this.#revokeExportedCap(senderKey, newId, rKey, reason);
+					});
+				}
+				plan.push({
+					kind: 'done',
+					status: { kind: 'alive', value: newId },
+				});
+				continue;
+			}
+			const reg = this.#resumeHandlers.get(entry.interface_id);
+			if (reg !== undefined) {
+				plan.push({
+					kind: 'invoke',
+					interfaceId: entry.interface_id,
+					resumeId: entry.resume_id,
+					resumeKey: rKey,
+					reg,
+				});
+				continue;
+			}
+			plan.push({
+				kind: 'done',
+				status: {
+					kind: 'dead',
+					value: { kind: 'failure', value: { kind: 'expired' } },
+				},
+			});
+		}
+
+		const hasInvoke = plan.some((s) => s.kind === 'invoke');
+		if (!hasInvoke) {
+			const statuses = plan.map((s) =>
+				(s as { kind: 'done'; status: CapSyncStatus.Ty }).status
+			);
+			this.#deliver(
+				senderKey,
+				internal.responseOk(rid, internal.encodeCapSyncResponse(statuses)),
+			);
+			return;
+		}
+
+		(async () => {
+			const statuses: CapSyncStatus.Ty[] = [];
+			for (const step of plan) {
+				if (step.kind === 'done') {
+					statuses.push(step.status);
+					continue;
+				}
+				try {
+					const handle = await step.reg.handler(sender, step.resumeId);
+					if (this.#closed) {
+						handle.dispose();
+						return;
+					}
+					const st = handle.__inspect();
+					if (st.kind === 'local') {
+						const exported = this.#exportCap(
+							senderKey,
+							st.server,
+							st.raw,
+							st.control,
+							null,
+							step.resumeId,
+						);
+						statuses.push({ kind: 'alive', value: exported.id });
+					} else if (st.kind === 'broken') {
+						statuses.push({ kind: 'dead', value: st.error });
+					} else {
+						const proxy = new ProxyCapServer(handle, {
+							interfaceId: step.interfaceId,
+							isResumable: true,
+							resumeId: step.resumeId,
+						});
+						const exported = this.#exportCap(
+							senderKey,
+							proxy,
+							proxy,
+							proxy.control,
+							null,
+							step.resumeId,
+						);
+						statuses.push({ kind: 'alive', value: exported.id });
+					}
+				} catch (e) {
+					statuses.push({
+						kind: 'dead',
+						value: errorToWireError(e, step.reg.errorEncoders),
+					});
+				}
+			}
+			if (!this.#closed) {
+				this.#deliver(
+					senderKey,
+					internal.responseOk(rid, internal.encodeCapSyncResponse(statuses)),
+				);
+			}
+		})();
+	}
+
 	#enqueue(source: Connection, message: Uint8Array): Promise<void> {
 		return new Promise((done) => {
 			this.#incoming.push([source, message, done]);
@@ -3116,15 +3627,22 @@ export class Rpc<A> {
 	#respondFailure(
 		rid: number,
 		to: Key,
-		streaming: boolean,
+		bulk: boolean,
 		failure: RpcFailure.Ty,
 	): void {
-		if (streaming) {
-			const lane = internal.streamLane(this.#meKey, to, rid);
-			this.#deliver(to, internal.responseStreamFailed(rid, failure), { lane });
-		} else {
-			this.#deliver(to, internal.responseFailed(rid, failure));
-		}
+		const lane = internal.responseLane(this.#meKey, to, rid, bulk);
+		this.#deliver(to, internal.responseFailed(rid, failure, bulk), { lane });
+	}
+
+	#respondWireError(
+		rid: number,
+		to: Key,
+		bulk: boolean,
+		error: WireErrorTy,
+		ownerCap: CapId | null = null,
+	): void {
+		const lane = internal.responseLane(this.#meKey, to, rid, bulk, ownerCap);
+		this.#deliver(to, internal.responseWireError(rid, error, bulk), { lane });
 	}
 
 	#handle(
@@ -3190,7 +3708,7 @@ export class Rpc<A> {
 				from,
 				origin,
 				response.rid,
-				response.status,
+				response.bulk,
 			);
 			if (!forwarder.outbox.route(message, transit, lane)) {
 				log.warn('failed to forward');
@@ -3199,9 +3717,7 @@ export class Rpc<A> {
 		}
 		const request = header.body.value;
 		const rid = request.rid.kind === 'some' ? request.rid.value : null;
-		const streamCredits = request.stream_credits.kind === 'some'
-			? request.stream_credits.value
-			: null;
+		const bulk = request.bulk;
 		const trackPromise = request.track_promise;
 		if (!this.#set.mayBeForwarderFor(packetSource, senderKey)) {
 			log.warn('request came through a peer which can not forward it');
@@ -3223,7 +3739,7 @@ export class Rpc<A> {
 					this.#respondFailure(
 						rid,
 						senderKey,
-						streamCredits !== null,
+						bulk,
 						{ kind: 'internal', value: 'could not forward message: refused' },
 					);
 				}
@@ -3235,7 +3751,7 @@ export class Rpc<A> {
 					this.#respondFailure(
 						rid,
 						senderKey,
-						streamCredits !== null,
+						bulk,
 						{
 							kind: 'internal',
 							value: 'could not forward message: no connection',
@@ -3253,20 +3769,22 @@ export class Rpc<A> {
 				);
 				return;
 			}
-			const lane = internal.forwardLane(
-				request.target,
-				request.method,
-				senderKey,
-				receiverKey,
-				request.body,
-			);
+			const lane = bulk
+				? internal.requestLane(senderKey, receiverKey, request.target, true)
+				: internal.forwardLane(
+					request.target,
+					request.method,
+					senderKey,
+					receiverKey,
+					request.body,
+				);
 			if (!forwarder.outbox.route(message, transit, lane)) {
 				log.warn('failed to forward');
 				if (rid !== null) {
 					this.#respondFailure(
 						rid,
 						senderKey,
-						streamCredits !== null,
+						bulk,
 						{
 							kind: 'internal',
 							value: 'could not forward message: no connection',
@@ -3279,19 +3797,23 @@ export class Rpc<A> {
 		const senderBytes = bytesOf(senderKey);
 		const { target, method } = request;
 		if (target.kind === 'cap') {
-			const entry = this.#exportedCaps.get(`${senderKey}:${target.value}`);
+			const capKey = `${senderKey}:${target.value}`;
+			const entry = this.#exportedCaps.get(capKey);
 			if (entry === undefined) {
+				const tombstone = this.#revokedCapIds.get(capKey);
+				const wireErr: WireErrorTy = tombstone ?? {
+					kind: 'failure',
+					value: { kind: 'unknown_capability' },
+				};
 				if (trackPromise && rid !== null) {
 					this.#promises.set(`${senderKey}:${rid}`, {
 						kind: 'failed',
 						callerKey: senderKey,
-						reason: 'unknown capability',
+						error: wireErr,
 					});
 				}
 				if (rid !== null) {
-					this.#respondFailure(rid, senderKey, streamCredits !== null, {
-						kind: 'unknown_capability',
-					});
+					this.#respondWireError(rid, senderKey, bulk, wireErr);
 				}
 				return;
 			}
@@ -3301,9 +3823,10 @@ export class Rpc<A> {
 				senderBytes,
 				method,
 				rid,
-				streamCredits,
+				bulk,
 				trackPromise,
 				request.body,
+				entry.id,
 			);
 		}
 		if (target.kind === 'promise') {
@@ -3311,37 +3834,37 @@ export class Rpc<A> {
 			const promisePath = target.value.path;
 			const slot = this.#promises.get(`${senderKey}:${promiseRid}`);
 			if (slot === undefined) {
-				const reason = 'unknown or finished promise';
+				const wireErr = brokenWireError('unknown or finished promise');
 				if (trackPromise && rid !== null) {
 					this.#promises.set(`${senderKey}:${rid}`, {
 						kind: 'failed',
 						callerKey: senderKey,
-						reason,
+						error: wireErr,
 					});
 				}
 				if (rid !== null) {
-					this.#respondFailure(rid, senderKey, streamCredits !== null, {
-						kind: 'broken_promise',
-						value: reason,
-					});
+					this.#respondWireError(rid, senderKey, bulk, wireErr);
 				}
 				return;
 			}
 			if (slot.kind === 'pending') {
 				if (slot.queued.length >= PROMISE_QUEUE_LIMIT) {
-					const reason = 'promise pipeline queue limit exceeded';
+					const wireErr: WireErrorTy = {
+						kind: 'failure',
+						value: {
+							kind: 'protocol',
+							value: 'promise pipeline queue limit exceeded',
+						},
+					};
 					if (trackPromise && rid !== null) {
 						this.#promises.set(`${senderKey}:${rid}`, {
 							kind: 'failed',
 							callerKey: senderKey,
-							reason,
+							error: wireErr,
 						});
 					}
 					if (rid !== null) {
-						this.#respondFailure(rid, senderKey, streamCredits !== null, {
-							kind: 'protocol',
-							value: reason,
-						});
+						this.#respondWireError(rid, senderKey, bulk, wireErr);
 					}
 					return;
 				}
@@ -3358,7 +3881,7 @@ export class Rpc<A> {
 					path: Array.from(promisePath),
 					method,
 					rid,
-					streamCredits,
+					bulk,
 					trackPromise,
 					body: request.body,
 				});
@@ -3369,32 +3892,26 @@ export class Rpc<A> {
 					this.#promises.set(`${senderKey}:${rid}`, {
 						kind: 'failed',
 						callerKey: senderKey,
-						reason: slot.reason,
+						error: slot.error,
 					});
 				}
 				if (rid !== null) {
-					this.#respondFailure(rid, senderKey, streamCredits !== null, {
-						kind: 'broken_promise',
-						value: slot.reason,
-					});
+					this.#respondWireError(rid, senderKey, bulk, slot.error);
 				}
 				return;
 			}
 			const handle = slot.caps.get(pathKey(promisePath));
 			if (handle === undefined) {
-				const reason = 'missing capability at promise path';
+				const wireErr = brokenWireError('missing capability at promise path');
 				if (trackPromise && rid !== null) {
 					this.#promises.set(`${senderKey}:${rid}`, {
 						kind: 'failed',
 						callerKey: senderKey,
-						reason,
+						error: wireErr,
 					});
 				}
 				if (rid !== null) {
-					this.#respondFailure(rid, senderKey, streamCredits !== null, {
-						kind: 'broken_promise',
-						value: reason,
-					});
+					this.#respondWireError(rid, senderKey, bulk, wireErr);
 				}
 				return;
 			}
@@ -3404,7 +3921,7 @@ export class Rpc<A> {
 				senderBytes,
 				method,
 				rid,
-				streamCredits,
+				bulk,
 				trackPromise,
 				request.body,
 			);
@@ -3422,7 +3939,7 @@ export class Rpc<A> {
 			try {
 				incoming = internal.decode(method, request.body);
 			} catch (e) {
-				log.warn('malformed internal notification', sender, e);
+				log.warn('malformed internal message', sender, e);
 				return;
 			}
 			if (internal.isRoute(method)) {
@@ -3431,6 +3948,10 @@ export class Rpc<A> {
 					return;
 				}
 				this.#handleRoute(connection, incoming, rid);
+				return;
+			}
+			if (incoming.kind === 'cap_sync' && rid !== null) {
+				this.#handleCapSync(sender, senderKey, rid, incoming.caps);
 				return;
 			}
 			if (rid !== null) {
@@ -3460,19 +3981,9 @@ export class Rpc<A> {
 			senderKey,
 			senderBytes,
 			request.body,
+			bulk,
 		);
 		if (endpoint?.kind === 'request' && rid !== null) {
-			if (streamCredits !== null) {
-				if (trackPromise) {
-					this.#promises.set(`${senderKey}:${rid}`, {
-						kind: 'failed',
-						callerKey: senderKey,
-						reason: 'method is not streaming',
-					});
-				}
-				this.#respondFailure(rid, senderKey, true, { kind: 'not_streaming' });
-				return;
-			}
 			if (trackPromise) {
 				this.#promises.set(`${senderKey}:${rid}`, {
 					kind: 'pending',
@@ -3482,37 +3993,13 @@ export class Rpc<A> {
 					argWaiters: [],
 				});
 			}
-			this.#runRequest(endpoint, sender, senderKey, rid, trackPromise, call);
-			return;
-		}
-		if (endpoint?.kind === 'stream' && rid !== null) {
-			if (trackPromise) {
-				this.#promises.set(`${senderKey}:${rid}`, {
-					kind: 'failed',
-					callerKey: senderKey,
-					reason: 'streaming methods cannot track promises',
-				});
-			}
-			if (streamCredits === null) {
-				this.#respondFailure(rid, senderKey, false, {
-					kind: 'protocol',
-					value: 'streaming method requires stream_credits',
-				});
-				return;
-			}
-			if (streamCredits === 0) {
-				this.#respondFailure(rid, senderKey, true, {
-					kind: 'protocol',
-					value: 'initial stream_credits must be > 0',
-				});
-				return;
-			}
-			this.#runStream(
+			this.#runRequest(
 				endpoint,
 				sender,
 				senderKey,
 				rid,
-				streamCredits,
+				bulk,
+				trackPromise,
 				call,
 			);
 			return;
@@ -3539,17 +4026,17 @@ export class Rpc<A> {
 				this.#promises.set(`${senderKey}:${rid}`, {
 					kind: 'failed',
 					callerKey: senderKey,
-					reason: failure.kind,
+					error: { kind: 'failure', value: failure },
 				});
 			}
-			this.#respondFailure(rid, senderKey, streamCredits !== null, failure);
+			this.#respondFailure(rid, senderKey, bulk, failure);
 			return;
 		}
 		if (endpoint === undefined) {
 			log.warn(`no handler found for ${hex(service)}/${method} notification`);
 			return;
 		}
-		if (endpoint.kind === 'request' || endpoint.kind === 'stream') {
+		if (endpoint.kind === 'request') {
 			log.warn(
 				`${
 					hex(service)
@@ -3557,26 +4044,30 @@ export class Rpc<A> {
 			);
 			return;
 		}
+		const protoErr: RpcFailure.Ty = {
+			kind: 'protocol',
+			value: 'method is a notification',
+		};
 		if (trackPromise && rid !== null) {
 			this.#promises.set(`${senderKey}:${rid}`, {
 				kind: 'failed',
 				callerKey: senderKey,
-				reason: 'method is a notification',
+				error: { kind: 'failure', value: protoErr },
 			});
 		}
-		this.#respondFailure(rid!, senderKey, streamCredits !== null, {
-			kind: 'protocol',
-			value: 'method is a notification',
-		});
+		this.#respondFailure(rid!, senderKey, bulk, protoErr);
 	}
 
 	#createDynCall(
 		senderKey: Key,
 		senderBytes: Uint8Array,
 		body: Uint8Array,
+		ownerCap: CapId | null,
+		bulk: boolean,
 	): DynCall {
 		return {
 			body,
+			bulk,
 			decode: <T>(deserialize: (input: DecodeInput) => T): T => {
 				try {
 					return this.__decodeFrom(senderKey, senderBytes, body, deserialize);
@@ -3592,24 +4083,26 @@ export class Rpc<A> {
 					(hint) => this.pipePair(hint),
 					this.__capEncodeHost(senderKey),
 					this.__resourceIds,
+					ownerCap,
 				);
 			},
 			encodePromise: (
 				serialize: (output: EncodeOutput) => void,
 				collect: (resolve: (path: number[], handle: CapHandle) => void) => void,
 			): Encoded => {
+				const encoded = encodeWith(
+					senderBytes,
+					serialize,
+					(hint) => this.pipePair(hint),
+					this.__capEncodeHost(senderKey),
+					this.__resourceIds,
+					ownerCap,
+				);
 				const promiseCaps: Array<[number[], CapHandle]> = [];
-				collect((path, handle) => {
-					promiseCaps.push([path, handle.retain()]);
-				});
 				try {
-					const encoded = encodeWith(
-						senderBytes,
-						serialize,
-						(hint) => this.pipePair(hint),
-						this.__capEncodeHost(senderKey),
-						this.__resourceIds,
-					);
+					collect((path, handle) => {
+						promiseCaps.push([path, handle.retain()]);
+					});
 					return { ...encoded, promiseCaps };
 				} catch (e) {
 					for (const [, h] of promiseCaps) {
@@ -3627,117 +4120,59 @@ export class Rpc<A> {
 		senderBytes: Uint8Array,
 		method: number,
 		rid: number | null,
-		streamCredits: number | null,
+		bulk: boolean,
 		trackPromise: boolean,
 		body: Uint8Array,
 	): Promise<void> | undefined {
 		const state = handle.__inspect();
 		if (state.kind === 'local') {
+			const alreadyRevoked = state.control?.revokedError() ?? null;
+			if (alreadyRevoked !== null) {
+				if (trackPromise && rid !== null) {
+					this.#failPromiseSlot(senderKey, rid, alreadyRevoked);
+				}
+				if (rid !== null) {
+					this.#respondWireError(rid, senderKey, bulk, alreadyRevoked);
+				}
+				return;
+			}
 			return this.#dispatchCapServer(
 				state.server,
 				senderKey,
 				senderBytes,
 				method,
 				rid,
-				streamCredits,
+				bulk,
 				trackPromise,
 				body,
+				null,
 			);
 		}
 		if (state.kind === 'broken') {
 			if (trackPromise && rid !== null) {
-				this.#failPromiseSlot(senderKey, rid, state.reason);
+				this.#failPromiseSlot(senderKey, rid, state.error);
 			}
 			if (rid !== null) {
-				this.#respondFailure(rid, senderKey, streamCredits !== null, {
-					kind: 'broken_promise',
-					value: state.reason,
-				});
+				this.#respondWireError(rid, senderKey, bulk, state.error);
 			}
 			return;
 		}
 		// Remote / Promised / IncomingPromise cap stored in a promise slot:
-		// proxy the raw request/stream/notification directly onto it!
+		// proxy the raw request/notification directly onto it!
 		if (rid === null) {
-			handle.__proxyNotifyRaw(method, body);
-			return;
-		}
-		if (streamCredits !== null) {
-			if (trackPromise) {
-				this.#failPromiseSlot(
-					senderKey,
-					rid,
-					'streaming methods cannot track promises',
-				);
-			}
-			if (streamCredits === 0) {
-				this.#respondFailure(rid, senderKey, true, {
-					kind: 'protocol',
-					value: 'initial stream_credits must be > 0',
-				});
-				return;
-			}
-			const controller = new AbortController();
-			const credits = new CreditTracker(streamCredits);
-			const runKey = `${rid}:${senderKey}`;
-			const entry: RunningEntry = { senderKey, controller, credits };
-			this.#running.set(runKey, entry);
-			const lane = internal.streamLane(this.#meKey, senderKey, rid);
-			const retained = handle.retain();
-			(async () => {
-				let iterator: AsyncIterator<Uint8Array> | null = null;
-				try {
-					const items = retained.__proxyStreamRaw(
-						method,
-						body,
-						streamCredits,
-						controller.signal,
-					);
-					iterator = items[Symbol.asyncIterator]();
-					while (!controller.signal.aborted && !this.#closed) {
-						const step = await iterator.next();
-						if (step.done) {
-							break;
-						}
-						const gotCredit = await credits.acquire();
-						if (!gotCredit || controller.signal.aborted || this.#closed) {
-							await iterator.return?.().catch(() => {});
-							return;
-						}
-						this.#deliver(
-							senderKey,
-							internal.responseItem(rid, step.value),
-							{ lane },
-						);
-					}
-					if (controller.signal.aborted || this.#closed) {
-						await iterator?.return?.().catch(() => {});
-						return;
-					}
-					this.#deliver(senderKey, internal.responseStreamEnd(rid), { lane });
-				} catch (e) {
-					if (controller.signal.aborted || this.#closed) {
-						await iterator?.return?.().catch(() => {});
-						return;
-					}
-					this.#deliver(
-						senderKey,
-						encodeHandlerError(rid, true, e, new Map()),
-						{ lane },
-					);
-				} finally {
-					retained.dispose();
-					credits.close();
-					if (this.#running.get(runKey) === entry) {
-						this.#running.delete(runKey);
-					}
-				}
-			})();
+			handle.__proxyNotifyRaw(method, body, bulk);
 			return;
 		}
 		const controller = new AbortController();
 		const runKey = `${rid}:${senderKey}`;
-		const entry: RunningEntry = { senderKey, controller };
+		const entry: RunningEntry = {
+			senderKey,
+			rid,
+			bulk,
+			trackPromise,
+			ownerCap: null,
+			controller,
+		};
 		this.#running.set(runKey, entry);
 		const retained = handle.retain();
 		if (trackPromise && !this.#promises.has(`${senderKey}:${rid}`)) {
@@ -3756,22 +4191,32 @@ export class Rpc<A> {
 					body,
 					false,
 					controller.signal,
+					bulk,
 				);
 				if (this.#running.get(runKey) === entry) {
 					this.#running.delete(runKey);
 				}
 				if (controller.signal.aborted || this.#closed) {
 					if (trackPromise) {
-						this.#failPromiseSlot(senderKey, rid, 'request cancelled');
+						this.#failPromiseSlot(
+							senderKey,
+							rid,
+							{ kind: 'failure', value: { kind: 'cancelled' } },
+						);
 					}
 					return;
 				}
-				this.#deliver(senderKey, internal.responseOk(rid, respBody));
+				const lane = internal.responseLane(this.#meKey, senderKey, rid, bulk);
+				this.#deliver(senderKey, internal.responseOk(rid, respBody, bulk), {
+					lane,
+				});
 				if (trackPromise) {
 					this.#failPromiseSlot(
 						senderKey,
 						rid,
-						'pipelining through proxied capability is not supported',
+						brokenWireError(
+							'pipelining through proxied capability is not supported',
+						),
 					);
 				}
 			} catch (e) {
@@ -3780,16 +4225,19 @@ export class Rpc<A> {
 				}
 				if (controller.signal.aborted || this.#closed) {
 					if (trackPromise) {
-						this.#failPromiseSlot(senderKey, rid, 'request cancelled');
+						this.#failPromiseSlot(
+							senderKey,
+							rid,
+							{ kind: 'failure', value: { kind: 'cancelled' } },
+						);
 					}
 					return;
 				}
-				this.#deliver(
-					senderKey,
-					encodeHandlerError(rid, false, e, new Map()),
-				);
+				const encodedErr = encodeHandlerError(rid, e, new Map(), bulk);
+				const lane = internal.responseLane(this.#meKey, senderKey, rid, bulk);
+				this.#deliver(senderKey, encodedErr.packet, { lane });
 				if (trackPromise) {
-					this.#failPromiseSlot(senderKey, rid, errorMessage(e));
+					this.#failPromiseSlot(senderKey, rid, encodedErr.wireError);
 				}
 			} finally {
 				retained.dispose();
@@ -3804,20 +4252,29 @@ export class Rpc<A> {
 		senderBytes: Uint8Array,
 		method: number,
 		rid: number | null,
-		streamCredits: number | null,
+		bulk: boolean,
 		trackPromise: boolean,
 		body: Uint8Array,
+		ownerCap: CapId | null,
 	): Promise<void> | undefined {
 		const flags = server.methodFlags(method);
-		const call = this.#createDynCall(senderKey, senderBytes, body);
+		const call = this.#createDynCall(
+			senderKey,
+			senderBytes,
+			body,
+			ownerCap,
+			bulk,
+		);
 		if (flags === undefined) {
+			const wireErr: WireErrorTy = {
+				kind: 'failure',
+				value: { kind: 'unknown_method' },
+			};
 			if (trackPromise && rid !== null) {
-				this.#failPromiseSlot(senderKey, rid, 'unknown_method');
+				this.#failPromiseSlot(senderKey, rid, wireErr);
 			}
 			if (rid !== null) {
-				this.#respondFailure(rid, senderKey, streamCredits !== null, {
-					kind: 'unknown_method',
-				});
+				this.#respondWireError(rid, senderKey, bulk, wireErr, ownerCap);
 			}
 			return;
 		}
@@ -3828,24 +4285,6 @@ export class Rpc<A> {
 						log.warn(`proxy cap notification ${method} failed`, e);
 					},
 				);
-				return;
-			}
-			if (streamCredits !== null) {
-				if (trackPromise) {
-					this.#failPromiseSlot(
-						senderKey,
-						rid,
-						'streaming methods cannot track promises',
-					);
-				}
-				if (streamCredits === 0) {
-					this.#respondFailure(rid, senderKey, true, {
-						kind: 'protocol',
-						value: 'initial stream_credits must be > 0',
-					});
-					return;
-				}
-				this.#runCapStream(server, method, senderKey, rid, streamCredits, call);
 				return;
 			}
 			if (trackPromise && !this.#promises.has(`${senderKey}:${rid}`)) {
@@ -3863,19 +4302,14 @@ export class Rpc<A> {
 				true,
 				senderKey,
 				rid,
+				bulk,
 				trackPromise,
 				call,
+				ownerCap,
 			);
 			return;
 		}
 		if (flags.kind === 'request' && rid !== null) {
-			if (streamCredits !== null) {
-				if (trackPromise) {
-					this.#failPromiseSlot(senderKey, rid, 'not_streaming');
-				}
-				this.#respondFailure(rid, senderKey, true, { kind: 'not_streaming' });
-				return;
-			}
 			if (trackPromise && !this.#promises.has(`${senderKey}:${rid}`)) {
 				this.#promises.set(`${senderKey}:${rid}`, {
 					kind: 'pending',
@@ -3885,40 +4319,18 @@ export class Rpc<A> {
 					argWaiters: [],
 				});
 			}
+			const effectiveBulk = bulk || (flags.bulk ?? false);
 			this.#runCapRequest(
 				server,
 				method,
 				flags.cancel,
 				senderKey,
 				rid,
+				effectiveBulk,
 				trackPromise,
 				call,
+				ownerCap,
 			);
-			return;
-		}
-		if (flags.kind === 'stream' && rid !== null) {
-			if (trackPromise) {
-				this.#failPromiseSlot(
-					senderKey,
-					rid,
-					'streaming methods cannot track promises',
-				);
-			}
-			if (streamCredits === null) {
-				this.#respondFailure(rid, senderKey, false, {
-					kind: 'protocol',
-					value: 'streaming method requires stream_credits',
-				});
-				return;
-			}
-			if (streamCredits === 0) {
-				this.#respondFailure(rid, senderKey, true, {
-					kind: 'protocol',
-					value: 'initial stream_credits must be > 0',
-				});
-				return;
-			}
-			this.#runCapStream(server, method, senderKey, rid, streamCredits, call);
 			return;
 		}
 		if (flags.kind === 'notification' && rid === null) {
@@ -3940,13 +4352,14 @@ export class Rpc<A> {
 			);
 			return;
 		}
+		const protoErr: WireErrorTy = {
+			kind: 'failure',
+			value: { kind: 'protocol', value: 'method is a notification' },
+		};
 		if (trackPromise) {
-			this.#failPromiseSlot(senderKey, rid, 'method is a notification');
+			this.#failPromiseSlot(senderKey, rid, protoErr);
 		}
-		this.#respondFailure(rid, senderKey, streamCredits !== null, {
-			kind: 'protocol',
-			value: 'method is a notification',
-		});
+		this.#respondWireError(rid, senderKey, bulk, protoErr, ownerCap);
 	}
 
 	#runCapRequest(
@@ -3955,14 +4368,27 @@ export class Rpc<A> {
 		cancellable: boolean,
 		senderKey: Key,
 		rid: number,
+		bulk: boolean,
 		trackPromise: boolean,
 		call: DynCall,
+		ownerCap: CapId | null,
 	): void {
 		const controller = new AbortController();
 		const runKey = `${rid}:${senderKey}`;
-		const entry: RunningEntry = { senderKey, controller };
-		if (cancellable) {
+		const entry: RunningEntry = {
+			senderKey,
+			rid,
+			bulk,
+			trackPromise,
+			ownerCap,
+			controller,
+		};
+		if (cancellable || ownerCap !== null) {
 			this.#running.set(runKey, entry);
+		}
+		if (ownerCap !== null) {
+			this.#exportedCaps.get(`${senderKey}:${ownerCap}`)
+				?.scopedRequests.add(runKey);
 		}
 		(async () => {
 			let caught: unknown;
@@ -3977,6 +4403,10 @@ export class Rpc<A> {
 			if (this.#running.get(runKey) === entry) {
 				this.#running.delete(runKey);
 			}
+			if (ownerCap !== null) {
+				this.#exportedCaps.get(`${senderKey}:${ownerCap}`)
+					?.scopedRequests.delete(runKey);
+			}
 			if (controller.signal.aborted || this.#closed) {
 				for (const [, cleanup] of encoded?.parked ?? []) {
 					cleanup();
@@ -3986,16 +4416,29 @@ export class Rpc<A> {
 				}
 				disposePromiseCaps(encoded);
 				if (trackPromise) {
-					this.#failPromiseSlot(senderKey, rid, 'request cancelled');
+					this.#failPromiseSlot(
+						senderKey,
+						rid,
+						{ kind: 'failure', value: { kind: 'cancelled' } },
+					);
 				}
 				return;
 			}
+			const lane = internal.responseLane(
+				this.#meKey,
+				senderKey,
+				rid,
+				bulk,
+				ownerCap,
+			);
 			if (!failed && encoded !== null) {
 				const promiseCaps = encoded.promiseCaps;
 				encoded.promiseCaps = undefined;
 				this.#registerResources(senderKey, encoded.parked);
 				this.#startPumps(encoded.pumps, this.#closeAbort.signal);
-				this.#deliver(senderKey, internal.responseOk(rid, encoded.body));
+				this.#deliver(senderKey, internal.responseOk(rid, encoded.body, bulk), {
+					lane,
+				});
 				runAfterSend(encoded);
 				if (trackPromise) {
 					this.#resolvePromiseSlot(senderKey, rid, promiseCaps ?? []);
@@ -4006,88 +4449,15 @@ export class Rpc<A> {
 				}
 			} else {
 				disposePromiseCaps(encoded);
-				this.#deliver(
-					senderKey,
-					encodeHandlerError(
-						rid,
-						false,
-						caught,
-						server.errorEncoders(method),
-					),
+				const encodedErr = encodeHandlerError(
+					rid,
+					caught,
+					server.errorEncoders(method),
+					bulk,
 				);
+				this.#deliver(senderKey, encodedErr.packet, { lane });
 				if (trackPromise) {
-					this.#failPromiseSlot(senderKey, rid, errorMessage(caught));
-				}
-			}
-		})();
-	}
-
-	#runCapStream(
-		server: DynCapServer,
-		method: number,
-		senderKey: Key,
-		rid: number,
-		initialCredits: number,
-		call: DynCall,
-	): void {
-		const controller = new AbortController();
-		const credits = new CreditTracker(initialCredits);
-		const runKey = `${rid}:${senderKey}`;
-		const entry: RunningEntry = { senderKey, controller, credits };
-		this.#running.set(runKey, entry);
-		const lane = internal.streamLane(this.#meKey, senderKey, rid);
-		(async () => {
-			let iterator: AsyncIterator<unknown> | null = null;
-			let errorEncoders = server.errorEncoders(method);
-			try {
-				const dispatched = server.dispatchStream(
-					method,
-					call,
-					controller.signal,
-				);
-				errorEncoders = dispatched.errorEncoders;
-				iterator = dispatched.items[Symbol.asyncIterator]();
-				while (!controller.signal.aborted && !this.#closed) {
-					const step = await iterator.next();
-					if (step.done) {
-						break;
-					}
-					const gotCredit = await credits.acquire();
-					if (!gotCredit || controller.signal.aborted || this.#closed) {
-						await iterator.return?.().catch(() => {});
-						return;
-					}
-					const encoded = call.encode((output) =>
-						dispatched.encodeItem(step.value, output)
-					);
-					this.#registerResources(senderKey, encoded.parked);
-					this.#startPumps(encoded.pumps, this.#closeAbort.signal);
-					this.#deliver(
-						senderKey,
-						internal.responseItem(rid, encoded.body),
-						{ lane },
-					);
-					runAfterSend(encoded);
-				}
-				if (controller.signal.aborted || this.#closed) {
-					await iterator?.return?.().catch(() => {});
-					return;
-				}
-				this.#deliver(senderKey, internal.responseStreamEnd(rid), { lane });
-			} catch (e) {
-				if (controller.signal.aborted || this.#closed) {
-					await iterator?.return?.().catch(() => {});
-					return;
-				}
-				this.#deliver(
-					senderKey,
-					encodeHandlerError(rid, true, e, errorEncoders),
-					{ lane },
-				);
-			} finally {
-				credits.close();
-				if (this.#running.get(runKey) === entry) {
-					this.#running.delete(runKey);
+					this.#failPromiseSlot(senderKey, rid, encodedErr.wireError);
 				}
 			}
 		})();
@@ -4125,15 +4495,12 @@ export class Rpc<A> {
 		for (const q of slot.queued) {
 			const handle = caps.get(pathKey(q.path));
 			if (handle === undefined) {
-				const reason = 'missing capability at promise path';
+				const wireErr = brokenWireError('missing capability at promise path');
 				if (q.trackPromise && q.rid !== null) {
-					this.#failPromiseSlot(callerKey, q.rid, reason);
+					this.#failPromiseSlot(callerKey, q.rid, wireErr);
 				}
 				if (q.rid !== null) {
-					this.#respondFailure(q.rid, callerKey, q.streamCredits !== null, {
-						kind: 'broken_promise',
-						value: reason,
-					});
+					this.#respondWireError(q.rid, callerKey, q.bulk, wireErr);
 				}
 				continue;
 			}
@@ -4143,41 +4510,38 @@ export class Rpc<A> {
 				slot.callerBytes,
 				q.method,
 				q.rid,
-				q.streamCredits,
+				q.bulk,
 				q.trackPromise,
 				q.body,
 			);
 		}
 	}
 
-	#failPromiseSlot(callerKey: Key, rid: number, reason: string): void {
+	#failPromiseSlot(callerKey: Key, rid: number, error: WireErrorTy): void {
 		const key = `${callerKey}:${rid}`;
 		const slot = this.#promises.get(key);
 		if (slot === undefined) {
-			this.#promises.set(key, { kind: 'failed', callerKey, reason });
+			this.#promises.set(key, { kind: 'failed', callerKey, error });
 			return;
 		}
 		if (slot.kind !== 'pending') {
 			return;
 		}
-		this.#promises.set(key, { kind: 'failed', callerKey, reason });
+		this.#promises.set(key, { kind: 'failed', callerKey, error });
 		for (const [, waiter] of slot.argWaiters) {
-			waiter.fail(reason);
+			waiter.fail(error);
 		}
 		for (const q of slot.queued) {
 			if (q.rid !== null) {
-				this.#respondFailure(q.rid, callerKey, q.streamCredits !== null, {
-					kind: 'broken_promise',
-					value: reason,
-				});
+				this.#respondWireError(q.rid, callerKey, q.bulk, error);
 				if (q.trackPromise) {
-					this.#failPromiseSlot(callerKey, q.rid, reason);
+					this.#failPromiseSlot(callerKey, q.rid, error);
 				}
 			}
 		}
 	}
 
-	#cleanupPromiseSlot(slot: PromiseSlot, reason: string): void {
+	#cleanupPromiseSlot(slot: PromiseSlot, error: WireErrorTy): void {
 		if (slot.kind === 'resolved') {
 			for (const h of slot.caps.values()) {
 				h.dispose();
@@ -4185,11 +4549,11 @@ export class Rpc<A> {
 			slot.caps.clear();
 		} else if (slot.kind === 'pending') {
 			for (const [, waiter] of slot.argWaiters) {
-				waiter.fail(reason);
+				waiter.fail(error);
 			}
 			for (const q of slot.queued) {
 				if (q.rid !== null && q.trackPromise) {
-					this.#failPromiseSlot(slot.callerKey, q.rid, reason);
+					this.#failPromiseSlot(slot.callerKey, q.rid, error);
 				}
 			}
 		}
@@ -4204,12 +4568,20 @@ export class Rpc<A> {
 		sender: A,
 		senderKey: Key,
 		rid: number,
+		bulk: boolean,
 		trackPromise: boolean,
 		call: Call<A>,
 	): void {
 		const controller = new AbortController();
 		const runKey = `${rid}:${senderKey}`;
-		const entry: RunningEntry = { senderKey, controller };
+		const entry: RunningEntry = {
+			senderKey,
+			rid,
+			bulk,
+			trackPromise,
+			ownerCap: null,
+			controller,
+		};
 		if (endpoint.cancellable) {
 			this.#running.set(runKey, entry);
 		}
@@ -4235,16 +4607,23 @@ export class Rpc<A> {
 				}
 				disposePromiseCaps(encoded);
 				if (trackPromise) {
-					this.#failPromiseSlot(senderKey, rid, 'request cancelled');
+					this.#failPromiseSlot(
+						senderKey,
+						rid,
+						{ kind: 'failure', value: { kind: 'cancelled' } },
+					);
 				}
 				return;
 			}
+			const lane = internal.responseLane(this.#meKey, senderKey, rid, bulk);
 			if (!failed && encoded !== null) {
 				const promiseCaps = encoded.promiseCaps;
 				encoded.promiseCaps = undefined;
 				this.#registerResources(senderKey, encoded.parked);
 				this.#startPumps(encoded.pumps, this.#closeAbort.signal);
-				this.#deliver(senderKey, internal.responseOk(rid, encoded.body));
+				this.#deliver(senderKey, internal.responseOk(rid, encoded.body, bulk), {
+					lane,
+				});
 				runAfterSend(encoded);
 				if (trackPromise) {
 					this.#resolvePromiseSlot(senderKey, rid, promiseCaps ?? []);
@@ -4255,85 +4634,15 @@ export class Rpc<A> {
 				}
 			} else {
 				disposePromiseCaps(encoded);
-				this.#deliver(
-					senderKey,
-					encodeHandlerError(rid, false, caught, endpoint.errorEncoders),
+				const encodedErr = encodeHandlerError(
+					rid,
+					caught,
+					endpoint.errorEncoders,
+					bulk,
 				);
+				this.#deliver(senderKey, encodedErr.packet, { lane });
 				if (trackPromise) {
-					this.#failPromiseSlot(senderKey, rid, errorMessage(caught));
-				}
-			}
-		})();
-	}
-
-	#runStream(
-		endpoint: {
-			errorEncoders: ReadonlyMap<number, ErrorEncoder>;
-			handler: StreamHandler<A, unknown>;
-			encodeItem: (item: unknown, output: EncodeOutput) => void;
-		},
-		sender: A,
-		senderKey: Key,
-		rid: number,
-		initialCredits: number,
-		call: Call<A>,
-	): void {
-		const controller = new AbortController();
-		const credits = new CreditTracker(initialCredits);
-		const runKey = `${rid}:${senderKey}`;
-		const entry: RunningEntry = { senderKey, controller, credits };
-		this.#running.set(runKey, entry);
-		const lane = internal.streamLane(this.#meKey, senderKey, rid);
-		(async () => {
-			let iterator: AsyncIterator<unknown> | null = null;
-			try {
-				const iterable = await endpoint.handler(
-					sender,
-					call,
-					controller.signal,
-				);
-				iterator = iterable[Symbol.asyncIterator]();
-				while (!controller.signal.aborted && !this.#closed) {
-					const step = await iterator.next();
-					if (step.done) {
-						break;
-					}
-					const gotCredit = await credits.acquire();
-					if (!gotCredit || controller.signal.aborted || this.#closed) {
-						await iterator.return?.().catch(() => {});
-						return;
-					}
-					const encoded = call.encode((output) =>
-						endpoint.encodeItem(step.value, output)
-					);
-					this.#registerResources(senderKey, encoded.parked);
-					this.#startPumps(encoded.pumps, this.#closeAbort.signal);
-					this.#deliver(
-						senderKey,
-						internal.responseItem(rid, encoded.body),
-						{ lane },
-					);
-					runAfterSend(encoded);
-				}
-				if (controller.signal.aborted || this.#closed) {
-					await iterator?.return?.().catch(() => {});
-					return;
-				}
-				this.#deliver(senderKey, internal.responseStreamEnd(rid), { lane });
-			} catch (e) {
-				if (controller.signal.aborted || this.#closed) {
-					await iterator?.return?.().catch(() => {});
-					return;
-				}
-				this.#deliver(
-					senderKey,
-					encodeHandlerError(rid, true, e, endpoint.errorEncoders),
-					{ lane },
-				);
-			} finally {
-				credits.close();
-				if (this.#running.get(runKey) === entry) {
-					this.#running.delete(runKey);
+					this.#failPromiseSlot(senderKey, rid, encodedErr.wireError);
 				}
 			}
 		})();
@@ -4345,78 +4654,18 @@ export class Rpc<A> {
 			log.warn(`response for unknown or completed request ${id}`);
 			return;
 		}
-		const isFailure = status.kind === 'failed' ||
-			status.kind === 'stream_failed';
+		const isFailure = status.kind === 'failed';
 		if (!isFailure && pending.target !== from) {
 			log.warn(`response to ${id} came from another peer`);
 			return;
 		}
-		if (pending.kind === 'unary') {
-			this.#responses.delete(id);
-			switch (status.kind) {
-				case 'ok':
-					pending.complete({ ok: status.value });
-					return;
-				case 'thrown':
-					pending.complete({
-						error: pending.raw
-							? new RawThrownError(
-								status.value.id,
-								status.value.name,
-								status.value.message,
-								status.value.body,
-							)
-							: decodeThrownError(status.value, pending.errorDecoders),
-					});
-					return;
-				case 'failed':
-					pending.complete({
-						error: internal.failureToRpcError(status.value),
-					});
-					return;
-				case 'item':
-				case 'stream_end':
-				case 'stream_thrown':
-				case 'stream_failed':
-					pending.complete({
-						error: new RpcError(
-							'protocol',
-							'received streaming response frame for unary request',
-						),
-					});
-					return;
-			}
-		}
+		this.#responses.delete(id);
 		switch (status.kind) {
-			case 'item':
-				if (pending.creditsLeft <= 0) {
-					this.#responses.delete(id);
-					pending.onDone();
-					pending.queue.push({
-						kind: 'error',
-						error: new RpcError(
-							'protocol',
-							'peer exceeded stream credit window',
-						),
-					});
-					pending.queue.close();
-					this.#deliver(pending.target, internal.cancelRequest(id));
-					return;
-				}
-				pending.creditsLeft--;
-				pending.queue.push({ kind: 'item', body: status.value });
+			case 'ok':
+				pending.complete({ ok: status.value });
 				return;
-			case 'stream_end':
-				this.#responses.delete(id);
-				pending.onDone();
-				pending.queue.push({ kind: 'end' });
-				pending.queue.close();
-				return;
-			case 'stream_thrown':
-				this.#responses.delete(id);
-				pending.onDone();
-				pending.queue.push({
-					kind: 'error',
+			case 'thrown':
+				pending.complete({
 					error: pending.raw
 						? new RawThrownError(
 							status.value.id,
@@ -4425,34 +4674,15 @@ export class Rpc<A> {
 							status.value.body,
 						)
 						: decodeThrownError(status.value, pending.errorDecoders),
+					wireError: { kind: 'thrown', value: status.value },
 				});
-				pending.queue.close();
 				return;
-			case 'stream_failed':
-				this.#responses.delete(id);
-				pending.onDone();
-				pending.queue.push({
-					kind: 'error',
+			case 'failed':
+				pending.complete({
 					error: internal.failureToRpcError(status.value),
+					wireError: { kind: 'failure', value: status.value },
 				});
-				pending.queue.close();
 				return;
-			case 'ok':
-			case 'thrown':
-			case 'failed': {
-				this.#responses.delete(id);
-				pending.onDone();
-				const error = status.kind === 'failed'
-					? internal.failureToRpcError(status.value)
-					: new RpcError(
-						'protocol',
-						'received unary response frame for streaming request',
-					);
-				pending.queue.push({ kind: 'error', error });
-				pending.queue.close();
-				this.#deliver(pending.target, internal.cancelRequest(id));
-				return;
-			}
 		}
 	}
 }

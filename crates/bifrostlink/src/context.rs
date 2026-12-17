@@ -2,10 +2,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::cap::{AnchorSendToken, CapHandle};
+use crate::cap::{AnchorSendToken, CapHandle, CapId};
 use crate::pds;
 use crate::peer::DynPeer;
-use crate::pipe::Pipe;
 use crate::resource::{Cleanup, Pump, ResourceId, ResourceIds};
 
 pub trait EncodeSink {
@@ -37,6 +36,7 @@ pub struct EncodeContext {
 	parked: Vec<(ResourceId, Cleanup)>,
 	pumps: Vec<Pump>,
 	mode: EncodeMode,
+	owner_cap: Option<CapId>,
 	own_resource_ids: Option<Arc<ResourceIds>>,
 }
 
@@ -48,29 +48,41 @@ pub(crate) struct Collected {
 }
 
 impl EncodeContext {
-	fn new(mode: EncodeMode) -> Self {
+	fn new(mode: EncodeMode, owner_cap: Option<CapId>) -> Self {
 		Self {
 			parked: Vec::new(),
 			pumps: Vec::new(),
 			mode,
+			owner_cap,
 			own_resource_ids: None,
 		}
 	}
 
 	pub(crate) fn peer(peer: Arc<dyn DynPeer>) -> Self {
-		Self::new(EncodeMode::Peer {
-			peer,
-			send_tokens: Vec::new(),
-		})
+		Self::peer_scoped(peer, None)
+	}
+
+	pub(crate) fn peer_scoped(peer: Arc<dyn DynPeer>, owner_cap: Option<CapId>) -> Self {
+		Self::new(
+			EncodeMode::Peer {
+				peer,
+				send_tokens: Vec::new(),
+			},
+			owner_cap,
+		)
 	}
 
 	pub(crate) fn local() -> Self {
-		Self::new(EncodeMode::Local { caps: Vec::new() })
+		Self::new(EncodeMode::Local { caps: Vec::new() }, None)
 	}
 
 	#[cfg(test)]
 	pub(crate) fn detached(destination: Vec<u8>) -> Self {
-		Self::new(EncodeMode::Detached { destination })
+		Self::new(EncodeMode::Detached { destination }, None)
+	}
+
+	pub(crate) fn owner_cap(&self) -> Option<CapId> {
+		self.owner_cap
 	}
 
 	pub(crate) fn encode(
@@ -81,6 +93,17 @@ impl EncodeContext {
 		let result = serialize(&mut output);
 		let collected = output.sink_mut().collect();
 		(result.map(|()| output.into_inner()), collected)
+	}
+
+	pub(crate) fn sub_encode(
+		&mut self,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+	) -> pds::Result<Vec<u8>> {
+		let owned = std::mem::replace(self, Self::local());
+		let mut sub = pds::Output::with_sink(owned);
+		let res = serialize(&mut sub);
+		*self = std::mem::replace(sub.sink_mut(), Self::local());
+		res.map(|()| sub.into_inner())
 	}
 
 	fn collect(&mut self) -> Collected {
@@ -109,9 +132,6 @@ impl EncodeContext {
 		}
 	}
 
-	pub(crate) fn push_pump(&mut self, pump: Pump) {
-		self.pumps.push(pump);
-	}
 
 	pub(crate) fn encode_peer(&self) -> Option<&Arc<dyn DynPeer>> {
 		match &self.mode {
@@ -142,10 +162,6 @@ impl EncodeContext {
 			#[cfg(test)]
 			EncodeMode::Detached { destination } => Some(destination),
 		}
-	}
-
-	pub(crate) fn make_pipe_pair(&self, hint: &str) -> Option<(Pipe, Pipe)> {
-		self.encode_peer().and_then(|peer| peer.pipe_pair(hint))
 	}
 }
 

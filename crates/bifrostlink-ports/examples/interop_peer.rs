@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use bifrostlink::pds::protobuf::{read_varint, write_varint};
 use bifrostlink::{
-	AddressT, Config, InputStream, Pipe, PipeStream, Resource, ResponseSink, Rpc, Rtt, WeakRpc,
+	AddressT, CollectionFrame, CollectionSink, Config, Pipe, PipeStream, Resource, Rpc,
+	RpcError, Rtt, Stream, WeakRpc,
 };
 use bifrostlink_ports::stdio::from_stdio;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -28,8 +29,8 @@ mod pds_native {
 mod generated;
 
 use generated::test::{
-	Counter, CounterPair, Denied, FutureError, IoFailed, NotFound, Stdio, counter, errors, factory,
-	giver, pinger, piper, streamer, taker,
+	Counter, CounterPair, Denied, FutureError, IoFailed, NoGrant, NotFound, Session, Stdio,
+	counter, errors, factory, giver, pinger, piper, session, streamer, taker,
 };
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
@@ -209,22 +210,26 @@ impl streamer::Server<Link> for Arc<Peer> {
 		_from: Address,
 		count: u64,
 		fail_at: Option<u64>,
-		sink: ResponseSink<u64>,
-	) -> Result<(), streamer::range::Error> {
-		for i in 0..count {
-			if fail_at == Some(i) {
-				return Err(NotFound { key: i }.into());
+	) -> Result<Stream<u64, streamer::range::Error>, streamer::range::Error> {
+		let (stream, sink) = Stream::channel();
+		tokio::spawn(async move {
+			for i in 0..count {
+				if fail_at == Some(i) {
+					sink.fail(NotFound { key: i }.into());
+					return;
+				}
+				if sink.send(i).await.is_err() {
+					return;
+				}
 			}
-			if sink.send(i).await.is_err() {
-				return Ok(());
-			}
-		}
-		Ok(())
+			sink.end();
+		});
+		Ok(stream)
 	}
 	async fn sum(
 		&self,
 		_from: Address,
-		mut values: InputStream<u64>,
+		mut values: Stream<u64>,
 	) -> Result<u64, streamer::sum::Error> {
 		let mut total = 0u64;
 		while let Some(item) = values.next().await {
@@ -238,23 +243,34 @@ impl streamer::Server<Link> for Arc<Peer> {
 	async fn echo_stream(
 		&self,
 		_from: Address,
-		mut values: InputStream<u64>,
-		sink: ResponseSink<u64>,
-	) -> Result<(), streamer::echo_stream::Error> {
-		while let Some(item) = values.next().await {
-			let v = item.map_err(|e| IoFailed {
-				message: e.to_string(),
-			})?;
-			if sink.send(v * 2).await.is_err() {
-				return Ok(());
+		mut values: Stream<u64>,
+	) -> Result<Stream<u64, streamer::echo_stream::Error>, streamer::echo_stream::Error> {
+		let (stream, sink) = Stream::channel();
+		tokio::spawn(async move {
+			while let Some(item) = values.next().await {
+				match item {
+					Ok(v) => {
+						if sink.send(v * 2).await.is_err() {
+							return;
+						}
+					}
+					Err(e) => {
+						sink.fail(IoFailed {
+							message: e.to_string(),
+						}
+						.into());
+						return;
+					}
+				}
 			}
-		}
-		Ok(())
+			sink.end();
+		});
+		Ok(stream)
 	}
 	async fn reject_early(
 		&self,
 		_from: Address,
-		_values: InputStream<u64>,
+		_values: Stream<u64>,
 	) -> Result<u64, streamer::reject_early::Error> {
 		Err(NotFound { key: 404 }.into())
 	}
@@ -266,7 +282,7 @@ impl streamer::Server<Link> for Arc<Peer> {
 	) -> Result<generated::test::LabeledStream, streamer::labeled_stream::Error> {
 		Ok(generated::test::LabeledStream {
 			label,
-			values: InputStream::from_iter(0..count),
+			values: Stream::from_iter(0..count),
 		})
 	}
 	async fn stream_of_streams(
@@ -274,19 +290,20 @@ impl streamer::Server<Link> for Arc<Peer> {
 		_from: Address,
 		groups: u64,
 		per_group: u64,
-		sink: ResponseSink<generated::test::LabeledStream>,
-	) -> Result<(), streamer::stream_of_streams::Error> {
-		for g in 0..groups {
-			let start = g * per_group;
-			let item = generated::test::LabeledStream {
-				label: format!("group-{g}"),
-				values: InputStream::from_iter(start..start + per_group),
-			};
-			if sink.send(item).await.is_err() {
-				return Ok(());
-			}
-		}
-		Ok(())
+	) -> Result<
+		Stream<generated::test::LabeledStream, streamer::stream_of_streams::Error>,
+		streamer::stream_of_streams::Error,
+	> {
+		let items: Vec<_> = (0..groups)
+			.map(|g| {
+				let start = g * per_group;
+				generated::test::LabeledStream {
+					label: format!("group-{g}"),
+					values: Stream::from_iter(start..start + per_group),
+				}
+			})
+			.collect();
+		Ok(Stream::from_iter(items))
 	}
 }
 
@@ -339,14 +356,12 @@ impl counter::Server for InteropCounter {
 			self.drops.clone(),
 		)))
 	}
-	async fn add_stream(&self, count: u64, sink: ResponseSink<u64>) -> Result<(), counter::Error> {
+	async fn add_stream(&self, count: u64) -> Result<Stream<u64, counter::Error>, counter::Error> {
+		let mut vals = Vec::with_capacity(count as usize);
 		for _ in 0..count {
-			let v = self.value.fetch_add(1, Ordering::SeqCst) + 1;
-			if sink.send(v).await.is_err() {
-				return Ok(());
-			}
+			vals.push(self.value.fetch_add(1, Ordering::SeqCst) + 1);
 		}
-		Ok(())
+		Ok(Stream::from_iter(vals))
 	}
 	async fn add_notify(&self, by: u64) {
 		self.value.fetch_add(by, Ordering::SeqCst);
@@ -420,19 +435,165 @@ impl factory::Server<Link> for Arc<Peer> {
 		&self,
 		from: Address,
 		count: u64,
-		sink: ResponseSink<Counter>,
-	) -> Result<(), factory::Error> {
-		for i in 0..count {
-			let c = Counter::new(InteropCounter::new(
-				i * 10,
-				self.pinger(from),
-				self.cap_drops.clone(),
-			));
-			if sink.send(c).await.is_err() {
-				return Ok(());
-			}
+	) -> Result<Stream<Counter, factory::Error>, factory::Error> {
+		let items: Vec<Counter> = (0..count)
+			.map(|i| {
+				Counter::new(InteropCounter::new(
+					i * 10,
+					self.pinger(from),
+					self.cap_drops.clone(),
+				))
+			})
+			.collect();
+		Ok(Stream::from_iter(items))
+	}
+	async fn create_session(
+		&self,
+		from: Address,
+		name: String,
+	) -> Result<Session, factory::Error> {
+		let ctrl_slot: Arc<Mutex<Option<bifrostlink::CapControl<session::Error>>>> =
+			Arc::new(Mutex::new(None));
+		let (cap, ctrl) = Session::controlled(InteropSession {
+			name,
+			rpc: self.rpc.clone(),
+			peer: from,
+			ctrl: ctrl_slot.clone(),
+		});
+		*ctrl_slot.lock().expect("lock") = Some(ctrl);
+		Ok(cap)
+	}
+}
+
+struct InteropSession {
+	name: String,
+	rpc: WeakRpc<Link>,
+	peer: Address,
+	ctrl: Arc<Mutex<Option<bifrostlink::CapControl<session::Error>>>>,
+}
+
+impl session::Server for InteropSession {
+	fn resume_id(&self) -> Option<Vec<u8>> {
+		Some(format!("sess:{}", self.name).into_bytes())
+	}
+
+	async fn ping(&self, n: u64) -> Result<u64, session::Error> {
+		Ok(n + 100)
+	}
+
+	async fn config(&self) -> Result<Stream<String, session::Error>, session::Error> {
+		let (stream, sink) = Stream::channel();
+		let name = self.name.clone();
+		tokio::spawn(async move {
+			let _ = sink.push(format!("{name}:v1"));
+			tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+			let _ = sink.push(format!("{name}:v2"));
+			sink.end();
+		});
+		Ok(stream)
+	}
+
+	async fn items(
+		&self,
+	) -> Result<Stream<CollectionFrame<String, u64>, session::Error>, session::Error> {
+		let (stream, sink) = CollectionSink::channel();
+		tokio::spawn(async move {
+			let _ = sink.send_snapshot(vec![("a".to_owned(), 1u64), ("b".to_owned(), 2u64)]).await;
+			tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+			let _ = sink.upsert("b".to_owned(), 20);
+			let _ = sink.upsert("c".to_owned(), 30);
+			let _ = sink.remove("a".to_owned());
+			sink.end();
+		});
+		Ok(stream)
+	}
+
+	async fn events(
+		&self,
+		from: Option<u64>,
+	) -> Result<Stream<(u64, String), session::Error>, session::Error> {
+		let start = from.map(|c| c + 1).unwrap_or(1);
+		if start > 100 {
+			return Err(RpcError::Expired.into());
 		}
-		Ok(())
+		let (stream, sink) = Stream::channel();
+		let name = self.name.clone();
+		tokio::spawn(async move {
+			let _ = sink.ready();
+			for seq in start..=start + 2 {
+				let _ = sink.push((seq, format!("{name}:ev{seq}")));
+			}
+			sink.end();
+		});
+		Ok(stream)
+	}
+
+	async fn output(
+		&self,
+		from: Option<u64>,
+	) -> Result<Stream<(u64, Vec<u8>), session::Error>, session::Error> {
+		let data = b"hello world!";
+		let offset = from.unwrap_or(0) as usize;
+		if offset > data.len() {
+			return Err(RpcError::Expired.into());
+		}
+		let (stream, sink) = Stream::channel();
+		let _ = sink.push((data.len() as u64, data[offset..].to_vec()));
+		sink.end();
+		Ok(stream)
+	}
+
+	async fn log(
+		&self,
+		from: Option<u64>,
+	) -> Result<Stream<(u64, String), session::Error>, session::Error> {
+		let start = from.map(|c| c + 1).unwrap_or(1);
+		let (stream, sink) = Stream::channel();
+		tokio::spawn(async move {
+			let _ = sink.ready();
+			for i in start..=start + 1 {
+				if sink.send((i, format!("line-{i}"))).await.is_err() {
+					return;
+				}
+			}
+			sink.end();
+		});
+		Ok(stream)
+	}
+
+	async fn attach_pipe(&self, detached: bool) -> Result<Pipe, session::Error> {
+		let rpc = self.rpc.clone().upgrade().ok_or_else(|| IoFailed { message: "rpc closed".into() })?;
+		let (mut pipe, accept) = rpc
+			.remote(self.peer)
+			.pipe("session-pipe")
+			.await
+			.map_err(|e| IoFailed { message: e.to_string() })?;
+		if detached {
+			pipe.detach();
+		}
+		tokio::spawn(async move {
+			if let Ok(stream) = accept.accept().await {
+				echo(stream);
+			}
+		});
+		Ok(pipe)
+	}
+
+	async fn slow_op(&self, id: u64) -> Result<u64, session::Error> {
+		if id == 999 {
+			// Trigger typed NoGrant revocation of this session!
+			if let Some(ctrl) = self.ctrl.lock().expect("lock").clone() {
+				ctrl.revoke(session::Error::NoGrant(NoGrant {
+					grant: "session".into(),
+				}));
+			}
+			tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+		}
+		Ok(id)
+	}
+
+	async fn compacted(&self) -> Result<Stream<String, session::Error>, session::Error> {
+		Ok(Stream::from_iter(["k1".to_owned(), "k2".to_owned()]))
 	}
 }
 
@@ -461,6 +622,35 @@ async fn main() {
 	errors::Server::register_endpoints(served.clone(), &rpc);
 	streamer::Server::register_endpoints(served.clone(), &rpc);
 	factory::Server::register_endpoints(served, &rpc);
+	let weak_rpc = rpc.clone().downgrade();
+	Session::register_resume(&rpc, move |from, resume_id| {
+		let weak_rpc = weak_rpc.clone();
+		async move {
+			let s = String::from_utf8(resume_id.to_vec()).map_err(|_| RpcError::Expired)?;
+			let Some(name) = s.strip_prefix("sess:") else {
+				return Err(RpcError::Expired.into());
+			};
+			if name == "expired" {
+				return Err(RpcError::Expired.into());
+			}
+			if name == "nogrant" {
+				return Err(NoGrant {
+					grant: "resume".into(),
+				}
+				.into());
+			}
+			let ctrl_slot: Arc<Mutex<Option<bifrostlink::CapControl<session::Error>>>> =
+				Arc::new(Mutex::new(None));
+			let (cap, ctrl) = Session::controlled(InteropSession {
+				name: name.to_owned(),
+				rpc: weak_rpc,
+				peer: from,
+				ctrl: ctrl_slot.clone(),
+			});
+			*ctrl_slot.lock().expect("lock") = Some(ctrl);
+			Ok(cap)
+		}
+	});
 	rpc.add_direct(peer, from_stdio(), Rtt(0))
 		.expect("first connection");
 	std::future::pending::<()>().await;

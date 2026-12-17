@@ -76,6 +76,20 @@ export function closeStream(stream: PipeStream): void {
 export class Pipe {
 	#state: State;
 	#held: Held;
+	#detached = false;
+
+	/**
+	 * Opt this server-created pipe out of automatic capability-scoped teardown.
+	 * Clients cannot unilaterally detach a pipe out of its server capability scope.
+	 */
+	detach(): this {
+		this.#detached = true;
+		return this;
+	}
+
+	get detached(): boolean {
+		return this.#detached;
+	}
 
 	private constructor(state: State) {
 		this.#state = state;
@@ -277,6 +291,9 @@ export class Pipe {
 		}
 		state.forget = null;
 		pipe.#rearm();
+		if (!pipe.#detached && output.ownerCap !== null) {
+			output.capHost?.registerPipeOwnerCap?.(state.id, output.ownerCap);
+		}
 		PipeHandle.serialize(handle(pipe), output);
 	}
 
@@ -466,4 +483,174 @@ export class PipeAccept {
 			log.debug('pipe accept settled');
 		}
 	}
+}
+
+function intoReadOnly(stream: PipeStream): ReadableStream<Uint8Array> {
+	// Half-close the unused outbound direction immediately.
+	stream.writable.close().catch(() => {});
+	return stream.readable;
+}
+
+function intoWriteOnly(stream: PipeStream): WritableStream<Uint8Array> {
+	// Stop the unused inbound direction immediately.
+	stream.readable.cancel().catch(() => {});
+	return stream.writable;
+}
+
+/**
+ * Unidirectional read-only pipe end (`pipe(read)` in PDS schemas).
+ */
+export class PipeReader {
+	readonly #pipe: Pipe;
+
+	private constructor(pipe: Pipe) {
+		this.#pipe = pipe;
+	}
+
+	static __fromPipe(pipe: Pipe): PipeReader {
+		return new PipeReader(pipe);
+	}
+
+	static __inner(reader: PipeReader): Pipe {
+		return reader.#pipe;
+	}
+
+	detach(): this {
+		this.#pipe.detach();
+		return this;
+	}
+
+	get detached(): boolean {
+		return this.#pipe.detached;
+	}
+
+	async connect(signal?: AbortSignal): Promise<ReadableStream<Uint8Array>> {
+		return intoReadOnly(await this.#pipe.connect(signal));
+	}
+
+	dispose(): void {
+		this.#pipe.dispose();
+	}
+
+	[Symbol.dispose](): void {
+		this.dispose();
+	}
+}
+
+/**
+ * Unidirectional write-only pipe end (`pipe(write)` in PDS schemas).
+ */
+export class PipeWriter {
+	readonly #pipe: Pipe;
+
+	private constructor(pipe: Pipe) {
+		this.#pipe = pipe;
+	}
+
+	static __fromPipe(pipe: Pipe): PipeWriter {
+		return new PipeWriter(pipe);
+	}
+
+	static __inner(writer: PipeWriter): Pipe {
+		return writer.#pipe;
+	}
+
+	detach(): this {
+		this.#pipe.detach();
+		return this;
+	}
+
+	get detached(): boolean {
+		return this.#pipe.detached;
+	}
+
+	async connect(signal?: AbortSignal): Promise<WritableStream<Uint8Array>> {
+		return intoWriteOnly(await this.#pipe.connect(signal));
+	}
+
+	dispose(): void {
+		this.#pipe.dispose();
+	}
+
+	[Symbol.dispose](): void {
+		this.dispose();
+	}
+}
+
+export class PipeReadAccept {
+	readonly #accept: PipeAccept;
+
+	constructor(accept: PipeAccept) {
+		this.#accept = accept;
+	}
+
+	get providers(): string[] {
+		return this.#accept.providers;
+	}
+
+	dispose(): void {
+		this.#accept.dispose();
+	}
+
+	[Symbol.dispose](): void {
+		this.dispose();
+	}
+
+	async accept(): Promise<ReadableStream<Uint8Array>> {
+		return intoReadOnly(await this.#accept.accept());
+	}
+}
+
+export class PipeWriteAccept {
+	readonly #accept: PipeAccept;
+
+	constructor(accept: PipeAccept) {
+		this.#accept = accept;
+	}
+
+	get providers(): string[] {
+		return this.#accept.providers;
+	}
+
+	dispose(): void {
+		this.#accept.dispose();
+	}
+
+	[Symbol.dispose](): void {
+		this.dispose();
+	}
+
+	async accept(): Promise<WritableStream<Uint8Array>> {
+		return intoWriteOnly(await this.#accept.accept());
+	}
+}
+
+export function serializeReader(
+	reader: PipeReader,
+	output: EncodeOutput,
+): void {
+	serialize(PipeReader.__inner(reader), output);
+}
+
+export function deserializeReader(input: DecodeInput): PipeReader {
+	return PipeReader.__fromPipe(deserialize(input));
+}
+
+export function sizeOfReader(reader: PipeReader): number {
+	return size_of(PipeReader.__inner(reader));
+}
+
+export function serializeWriter(
+	writer: PipeWriter,
+	output: EncodeOutput,
+): void {
+	serialize(PipeWriter.__inner(writer), output);
+}
+
+export function deserializeWriter(input: DecodeInput): PipeWriter {
+	return PipeWriter.__fromPipe(deserialize(input));
+}
+
+export function sizeOfWriter(writer: PipeWriter): number {
+	return size_of(PipeWriter.__inner(writer));
 }

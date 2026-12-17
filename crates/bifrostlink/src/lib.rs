@@ -20,28 +20,40 @@ mod resource;
 pub use resource::{Resource, ResourceId};
 
 mod pipe;
-pub use pipe::{Pipe, PipeAccept, PipeCarrier, PipeOffer, PipeProvider, PipeStream};
-
-mod iterator;
-pub use iterator::{InputStream, StreamSender};
+pub use pipe::{
+	Pipe, PipeAccept, PipeCarrier, PipeOffer, PipeProvider, PipeReadAccept, PipeReadStream,
+	PipeReader, PipeStream, PipeWriteAccept, PipeWriteStream, PipeWriter,
+};
 
 mod stream;
-pub use stream::{DEFAULT_STREAM_WINDOW, OutputStream, ResponseSink};
+pub use stream::{
+	CoalesceItem, DEFAULT_COALESCE_BYTES, DEFAULT_COMPACT_MAX, DEFAULT_STREAM_WINDOW,
+	KeyedStreamSink, Overflow, Stream, StreamSink,
+};
+
+mod collection;
+pub use collection::{
+	COLLECTION_RESET_CHUNK_SIZE, CollectionBackend, CollectionFrame, CollectionOp, CollectionSink,
+	CollectionStream, CollectionUpdate,
+};
+
+mod resume;
+pub use resume::{ReconnectWaiter, ResumableStream, WatchStream};
 
 mod cap;
 mod clock;
 mod peer;
-pub use cap::{CapHandle, CapId, Promised};
+pub use cap::{CapControl, CapHandle, CapId, Promised};
 pub use clock::{Clock, TokioClock};
 
 // pub(crate) mod polling;
 // pub use polling::request::PollingRequest;
 
 mod rpc;
-pub use rpc::{AlreadyConnected, Reachability, Remote, Rpc, WaitError, WeakRpc};
+pub use rpc::{AlreadyConnected, DEFAULT_CAP_GRACE, Reachability, Remote, Rpc, WaitError, WeakRpc};
 
 pub mod error;
-pub use error::{RpcError, StreamClosed, StreamError, TrySendError};
+pub use error::{PushResult, RpcError, StreamClosed, TrySendError};
 
 pub mod pds {
 	pub use pds_bits_runtime as bits;
@@ -51,19 +63,22 @@ pub mod pds {
 	pub use futures::future::BoxFuture;
 
 	pub use crate::cap::{
-		CapMethodFlags, DynCall, DynCapServer, PromiseCtx, PromiseResolver, decode_unit,
-		wire as cap,
+		CapMethodFlags, DynCall, DynCapServer, PromiseCtx, PromiseResolver, RawCapControl,
+		decode_unit, wire as cap,
 	};
+	pub use crate::collection::wire as collection;
 	pub use crate::context::{
 		DecodeBacking, DecodeBytes, DecodeContext, DecodeInput, EncodeContext, EncodeOutput,
 		EncodeSink,
 	};
 	pub use crate::error::{HandlerError, decode_error};
-	pub use crate::iterator::wire as iterator;
 	pub use crate::pipe::wire as pipe;
+	pub use crate::pipe::wire_reader as pipe_reader;
+	pub use crate::pipe::wire_writer as pipe_writer;
 	pub use crate::resource::wire as resource;
+	pub use crate::resume::{decode_cursor, decode_opt_cursor, encode_opt_cursor};
 	pub use crate::rpc::{Call, Encoded};
-	pub use crate::stream::{DynRawSink, RawSink, into_dyn_response_sink, into_response_sink};
+	pub use crate::stream::wire as stream;
 }
 pub mod pds_native;
 
@@ -79,11 +94,11 @@ pub mod pds_native;
 mod generated;
 
 #[cfg(test)]
+mod resilience_tests;
+#[cfg(test)]
 mod sim;
 #[cfg(test)]
 mod testing;
-
-// pub use polling::notification::PollingNotification;
 
 pub trait AddressT: Clone + Hash + Eq + fmt::Debug + Send + Sync + 'static {
 	fn encode(&self, output: &mut pds::Output) -> pds::Result<()>;

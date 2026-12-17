@@ -2,3 +2,5 @@
 /.direnv
 node_modules
 dist
+/docs
+

@@ -9,8 +9,7 @@ use crate::generated::view::{
 	ThrownError, header,
 };
 use crate::generated::{
-	HeaderBodyRequestRid, HeaderBodyRequestStreamCredits, HeaderBodyRequestTarget, PromiseRef,
-	TrackPromise,
+	BulkFlag, HeaderBodyRequestRid, HeaderBodyRequestTarget, PromiseRef, TrackPromise,
 };
 use crate::link::PEER;
 use crate::outbox::{Lane, flow_of};
@@ -36,7 +35,7 @@ pub(crate) fn request<A: AddressT>(
 	target: &CallTarget,
 	method: u32,
 	rid: Option<&RequestId>,
-	stream_credits: Option<u32>,
+	bulk: bool,
 	track_promise: TrackPromise,
 	body: &[u8],
 ) -> OutgoingMessage<A> {
@@ -52,10 +51,7 @@ pub(crate) fn request<A: AddressT>(
 		Some(r) => HeaderBodyRequestRid::Some(r.clone()),
 		None => HeaderBodyRequestRid::None,
 	};
-	let stream_credits = match stream_credits {
-		Some(c) => HeaderBodyRequestStreamCredits::Some(c),
-		None => HeaderBodyRequestStreamCredits::None,
-	};
+	let bulk = if bulk { BulkFlag::Yes } else { BulkFlag::No };
 	OutgoingMessage {
 		to: receiver.clone(),
 		message: envelope(&Header {
@@ -65,7 +61,7 @@ pub(crate) fn request<A: AddressT>(
 				target,
 				method,
 				rid,
-				stream_credits,
+				bulk,
 				track_promise,
 				body,
 			}),
@@ -76,8 +72,10 @@ pub(crate) fn request<A: AddressT>(
 pub(crate) fn response<A: AddressT>(
 	rid: &RequestId,
 	to: &A,
+	bulk: bool,
 	status: &ResponseStatus<'_>,
 ) -> OutgoingMessage<A> {
+	let bulk = if bulk { BulkFlag::Yes } else { BulkFlag::No };
 	OutgoingMessage {
 		to: to.clone(),
 		message: envelope(&Header {
@@ -85,19 +83,26 @@ pub(crate) fn response<A: AddressT>(
 				rid: rid.clone(),
 				from: &UNSTAMPED,
 				to: &UNSTAMPED,
+				bulk,
 				status: status.clone(),
 			}),
 		}),
 	}
 }
 
-pub(crate) fn response_ok<A: AddressT>(rid: &RequestId, to: &A, body: &[u8]) -> OutgoingMessage<A> {
-	response(rid, to, &ResponseStatus::Ok(body))
+pub(crate) fn response_ok<A: AddressT>(
+	rid: &RequestId,
+	to: &A,
+	bulk: bool,
+	body: &[u8],
+) -> OutgoingMessage<A> {
+	response(rid, to, bulk, &ResponseStatus::Ok(body))
 }
 
 pub(crate) fn response_thrown<A: AddressT>(
 	rid: &RequestId,
 	to: &A,
+	bulk: bool,
 	id: u32,
 	name: &str,
 	message: &str,
@@ -106,6 +111,7 @@ pub(crate) fn response_thrown<A: AddressT>(
 	response(
 		rid,
 		to,
+		bulk,
 		&ResponseStatus::Thrown(ThrownError {
 			id,
 			name,
@@ -118,49 +124,10 @@ pub(crate) fn response_thrown<A: AddressT>(
 pub(crate) fn response_failed<A: AddressT>(
 	rid: &RequestId,
 	to: &A,
+	bulk: bool,
 	failure: &RpcFailure<'_>,
 ) -> OutgoingMessage<A> {
-	response(rid, to, &ResponseStatus::Failed(failure.clone()))
-}
-
-pub(crate) fn response_item<A: AddressT>(
-	rid: &RequestId,
-	to: &A,
-	body: &[u8],
-) -> OutgoingMessage<A> {
-	response(rid, to, &ResponseStatus::Item(body))
-}
-
-pub(crate) fn response_stream_end<A: AddressT>(rid: &RequestId, to: &A) -> OutgoingMessage<A> {
-	response(rid, to, &ResponseStatus::StreamEnd)
-}
-
-pub(crate) fn response_stream_thrown<A: AddressT>(
-	rid: &RequestId,
-	to: &A,
-	id: u32,
-	name: &str,
-	message: &str,
-	body: &[u8],
-) -> OutgoingMessage<A> {
-	response(
-		rid,
-		to,
-		&ResponseStatus::StreamThrown(ThrownError {
-			id,
-			name,
-			message,
-			body,
-		}),
-	)
-}
-
-pub(crate) fn response_stream_failed<A: AddressT>(
-	rid: &RequestId,
-	to: &A,
-	failure: &RpcFailure<'_>,
-) -> OutgoingMessage<A> {
-	response(rid, to, &ResponseStatus::StreamFailed(failure.clone()))
+	response(rid, to, bulk, &ResponseStatus::Failed(failure.clone()))
 }
 
 pub(crate) fn failure_to_rpc_error(failure: &RpcFailure<'_>) -> RpcError {
@@ -170,10 +137,32 @@ pub(crate) fn failure_to_rpc_error(failure: &RpcFailure<'_>) -> RpcError {
 		RpcFailure::BadRequest(msg) => RpcError::BadRequest((*msg).to_owned()),
 		RpcFailure::Cancelled => RpcError::Cancelled,
 		RpcFailure::Internal(msg) => RpcError::Internal((*msg).to_owned()),
-		RpcFailure::NotStreaming => RpcError::NotStreaming,
 		RpcFailure::Protocol(msg) => RpcError::Protocol((*msg).to_owned()),
 		RpcFailure::UnknownCapability => RpcError::UnknownCapability,
 		RpcFailure::BrokenPromise(msg) => RpcError::BrokenPromise((*msg).to_owned()),
+		RpcFailure::Revoked(msg) => RpcError::Revoked((*msg).to_owned()),
+		RpcFailure::Lagged => RpcError::Lagged,
+		RpcFailure::Expired => RpcError::Expired,
+	}
+}
+
+pub(crate) fn bulk_lane(from: &impl Hash, to: &impl Hash, flow_key: impl Hash) -> Lane {
+	Lane::Bulk(flow_of((from, to, flow_key)))
+}
+
+pub(crate) fn request_lane(
+	from: &impl Hash,
+	to: &impl Hash,
+	target: &CallTarget,
+	bulk: bool,
+) -> Lane {
+	if !bulk || matches!(target, CallTarget::Promise { .. }) {
+		return Lane::Control;
+	}
+	match target {
+		CallTarget::Service(svc) => bulk_lane(from, to, (0u8, *svc)),
+		CallTarget::Cap(cap) => bulk_lane(from, to, (1u8, cap.0)),
+		CallTarget::Promise { .. } => Lane::Control,
 	}
 }
 
@@ -181,21 +170,13 @@ pub(crate) fn response_lane(
 	from: &impl Hash,
 	to: &impl Hash,
 	rid: u64,
-	status: &ResponseStatus<'_>,
+	bulk: bool,
 ) -> Lane {
-	match status {
-		ResponseStatus::Ok(_) | ResponseStatus::Thrown(_) | ResponseStatus::Failed(_) => {
-			Lane::Control
-		}
-		ResponseStatus::Item(_)
-		| ResponseStatus::StreamEnd
-		| ResponseStatus::StreamThrown(_)
-		| ResponseStatus::StreamFailed(_) => Lane::Bulk(flow_of((from, to, rid))),
+	if bulk {
+		bulk_lane(from, to, (3u8, rid))
+	} else {
+		Lane::Control
 	}
-}
-
-pub(crate) fn stream_lane(from: &impl Hash, to: &impl Hash, rid: &RequestId) -> Lane {
-	Lane::Bulk(flow_of((from, to, rid.0)))
 }
 
 pub(crate) fn decode(message: &[u8]) -> pds::Result<HeaderBody<'_>> {

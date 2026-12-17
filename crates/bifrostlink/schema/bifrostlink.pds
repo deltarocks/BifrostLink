@@ -7,11 +7,21 @@ output() {
 		codec(bytes) {
 			def(Address);
 			def(ThrownError);
+			def(WireThrownError);
 			def(RpcFailure);
+			def(WireError);
 			def(PromiseRef);
+			def(ResumableCapRef);
 			def(CapRef);
+			def(CapSyncEntry);
+			def(CapSyncStatus);
+			def(StreamStep);
+			def(StreamBatch);
+			def(CollectionEntry);
+			def(CollectionFrame);
 			def(ResponseStatus);
 			def(TrackPromise);
+			def(BulkFlag);
 			def(Header);
 			def(PipeCandidate);
 			def(PipeHandle);
@@ -20,18 +30,27 @@ output() {
 			def(PipeFrame);
 			def(PipeCarrierHello);
 			def(CarrierFrame);
-			def(IteratorFrame);
 		};
 	};
 	repr(ts::default) {
 		codec(bytes) {
 			def(Address);
 			def(ThrownError);
+			def(WireThrownError);
 			def(RpcFailure);
+			def(WireError);
 			def(PromiseRef);
+			def(ResumableCapRef);
 			def(CapRef);
+			def(CapSyncEntry);
+			def(CapSyncStatus);
+			def(StreamStep);
+			def(StreamBatch);
+			def(CollectionEntry);
+			def(CollectionFrame);
 			def(ResponseStatus);
 			def(TrackPromise);
+			def(BulkFlag);
 			def(Header);
 			def(PipeCandidate);
 			def(PipeHandle);
@@ -40,7 +59,6 @@ output() {
 			def(PipeFrame);
 			def(PipeCarrierHello);
 			def(CarrierFrame);
-			def(IteratorFrame);
 		};
 	};
 };
@@ -61,11 +79,21 @@ output(view) {
 		codec(bytes) {
 			def(Address);
 			def(ThrownError);
+			def(WireThrownError);
 			def(RpcFailure);
+			def(WireError);
 			def(PromiseRef);
+			def(ResumableCapRef);
 			def(CapRef);
+			def(CapSyncEntry);
+			def(CapSyncStatus);
+			def(StreamStep);
+			def(StreamBatch);
+			def(CollectionEntry);
+			def(CollectionFrame);
 			def(ResponseStatus);
 			def(TrackPromise);
+			def(BulkFlag);
 			def(Header);
 			def(PipeCandidate);
 			def(PipeHandle);
@@ -73,7 +101,6 @@ output(view) {
 			def(PipeAck);
 			def(PipeCarrierHello);
 			def(CarrierFrame);
-			def(IteratorFrame);
 			namespace(bifrostlink);
 		};
 	};
@@ -102,6 +129,13 @@ def(ThrownError) => container {
 	field(body) => restBuffer;
 };
 
+def(WireThrownError) => container {
+	field(id) => u32be;
+	field(name) => pstring(Count: varu32);
+	field(message) => pstring(Count: varu32);
+	field(body) => buffer(Count: varu32);
+};
+
 def(RpcFailure) => union(Tag: u8) {
 	variant(unknown_service, match: 0);
 
@@ -113,13 +147,24 @@ def(RpcFailure) => union(Tag: u8) {
 
 	variant(internal, match: 4) => pstring(Count: varu32);
 
-	variant(not_streaming, match: 5);
 
 	variant(protocol, match: 6) => pstring(Count: varu32);
 
 	variant(unknown_capability, match: 7);
 
 	variant(broken_promise, match: 8) => pstring(Count: varu32);
+
+	variant(revoked, match: 9) => pstring(Count: varu32);
+
+	variant(lagged, match: 10);
+
+	variant(expired, match: 11);
+};
+
+def(WireError) => union(Tag: u8) {
+	variant(failure, match: 0) => RpcFailure;
+
+	variant(thrown, match: 1) => WireThrownError;
 };
 
 def(PromiseRef) => container {
@@ -144,22 +189,70 @@ def(CapId) {
 	nominal;
 } => varu32;
 
+def(ResumableCapRef) => container {
+	field(id) => CapId;
+	field(interface_id) => u32be;
+	field(resume_id) => buffer(Count: varu32);
+};
+
 def(CapRef) => union(Tag: u8) {
 	variant(sender_hosted, match: 0) => CapId;
 
 	variant(receiver_hosted, match: 1) => CapId;
 
 	variant(promise, match: 2) => PromiseRef;
+
+	variant(resumable, match: 3) => ResumableCapRef;
 };
 
+def(CapSyncEntry) => container {
+	field(interface_id) => u32be;
+	field(resume_id) => buffer(Count: varu32);
+};
+
+def(CapSyncStatus) => union(Tag: u8) {
+	variant(alive, match: 0) => CapId;
+
+	variant(dead, match: 1) => WireError;
+};
+
+def(StreamStep) => union(Tag: u8) {
+	variant(item, match: 0) => buffer(Count: varu32);
+
+	variant(checkpoint, match: 1) => buffer(Count: varu32);
+
+	variant(end, match: 2);
+};
+
+def(StreamBatch) => container {
+	field(steps) => array(Count: varu32) => StreamStep;
+};
+
+def(CollectionEntry) => container {
+	field(key) => buffer(Count: varu32);
+	field(value) => buffer(Count: varu32);
+};
+
+def(CollectionFrame) => union(Tag: u8) {
+	variant(snapshot, match: 0) => array(Count: varu32) => CollectionEntry;
+
+	variant(reset_start, match: 1);
+
+	variant(reset_chunk, match: 2) => array(Count: varu32) => CollectionEntry;
+
+	variant(reset_commit, match: 3);
+
+	variant(upsert, match: 4) => CollectionEntry;
+
+	variant(remove, match: 5) => buffer(Count: varu32);
+};
+
+def(BulkBit) => flag(size: 1);
+
 def(ResponseStatusKind) => choice {
-	variant(ok, bits: 'b000);
-	variant(thrown, bits: 'b001);
-	variant(failed, bits: 'b010);
-	variant(item, bits: 'b011);
-	variant(stream_end, bits: 'b100);
-	variant(stream_thrown, bits: 'b101);
-	variant(stream_failed, bits: 'b110);
+	variant(ok, bits: 'b00);
+	variant(thrown, bits: 'b01);
+	variant(failed, bits: 'b10);
 };
 
 def(HeaderFlags) {
@@ -172,13 +265,14 @@ def(HeaderFlags) {
 			variant(promise, bits: 'b10);
 		};
 		field(has_rid) => flag(size: 1);
-		field(has_credits) => flag(size: 1);
+		field(bulk) => BulkBit;
 		field(track_promise) => flag(size: 1);
 		field(reserved) => spare(size: 2);
 	};
 
 	variant(response, bits: 'b1) => bits_container {
 		field(status) => ResponseStatusKind;
+		field(bulk) => BulkBit;
 		field(reserved) => spare(size: 4);
 	};
 };
@@ -191,17 +285,19 @@ def(ResponseStatus) {
 	variant(thrown, match: thrown) => ThrownError;
 
 	variant(failed, match: failed) => RpcFailure;
-
-	variant(item, match: item) => restBuffer;
-
-	variant(stream_end, match: stream_end);
-
-	variant(stream_thrown, match: stream_thrown) => ThrownError;
-
-	variant(stream_failed, match: stream_failed) => RpcFailure;
 };
 
 def(TrackPromise) {
+	argument(tag);
+	derive(Copy, Eq);
+	ts_bool(yes);
+} => union(tag: ./$tag) {
+	variant(no, match: false);
+
+	variant(yes, match: true);
+};
+
+def(BulkFlag) {
 	argument(tag);
 	derive(Copy, Eq);
 	ts_bool(yes);
@@ -218,12 +314,13 @@ def(Header) => container {
 			(request: $r) => (request: (
 				target: ./$r/target/@tag,
 				has_rid: ./$r/rid/@tag,
-				has_credits: ./$r/stream_credits/@tag,
+				bulk: ./$r/bulk/@tag,
 				track_promise: ./$r/track_promise/@tag,
 				reserved: (),
 			));
 			(response: $r) => (response: (
 				status: ./$r/status/@tag,
+				bulk: ./$r/bulk/@tag,
 				reserved: (),
 			));
 		},
@@ -243,10 +340,7 @@ def(Header) => container {
 				variant(none, match: false);
 				variant(some, match: true) => RequestId;
 			};
-			field(stream_credits) => union(tag: ../../$f/has_credits) {
-				variant(none, match: false);
-				variant(some, match: true) => varu32;
-			};
+			field(bulk) => BulkFlag(tag: ../../$f/bulk);
 			field(track_promise) => TrackPromise(tag: ../../$f/track_promise);
 			field(body) => restBuffer;
 		};
@@ -255,6 +349,7 @@ def(Header) => container {
 			field(rid) => RequestId;
 			field(from) => addressIndex;
 			field(to) => addressIndex;
+			field(bulk) => BulkFlag(tag: ../../$f/bulk);
 			field(status) => ResponseStatus(tag: ../../$f/status);
 		};
 	};
@@ -318,15 +413,13 @@ def(PipeCarrierHello) => container {
 
 def(CarrierFrame) => buffer(Count: varu32);
 
-def(IteratorFrame) => union(Tag: u8) {
-	variant(item, match: 0) => buffer(Count: varu32);
-
-	variant(end, match: 1);
-
-	variant(abort, match: 2) => pstring(Count: varu32);
-};
-
 namespace(bifrostlink) {
+	interface(Stream) {
+		request(pull, id: 0, cancel: true, bulk: true) {
+			field(max) => varu32;
+		} => StreamBatch;
+	};
+
 	service(Internal) {
 		notification(add_forwarded, id: 0) {
 			field(index) => u16be;
@@ -406,10 +499,6 @@ namespace(bifrostlink) {
 			field(id) => ResourceId;
 		};
 
-		notification(stream_credit, id: 15) {
-			field(rid) => RequestId;
-			field(credits) => varu32;
-		};
 
 		notification(cap_release, id: 16) {
 			field(id) => CapId;
@@ -419,5 +508,14 @@ namespace(bifrostlink) {
 		notification(finish_promise, id: 17) {
 			field(rid) => RequestId;
 		};
+
+		notification(cap_revoke, id: 18) {
+			field(id) => CapId;
+			field(reason) => WireError;
+		};
+
+		request(cap_sync, id: 19) {
+			field(caps) => array(Count: varu32) => CapSyncEntry;
+		} => array(Count: varu32) => CapSyncStatus;
 	};
 };

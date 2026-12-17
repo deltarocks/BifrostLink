@@ -1,1095 +1,2106 @@
+use std::any::Any;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::future::Future;
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
-use bytes::Bytes;
-use futures::Stream;
+use bytes::{Bytes, BytesMut};
+use futures::Stream as FuturesStream;
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
 
-use crate::cap::PromiseAnchor;
-use crate::context::{DecodeContext, DecodeInput, EncodeContext, EncodeOutput};
-use crate::error::{RpcError, StreamClosed, TrySendError};
-use crate::packet::RequestId;
-use crate::peer::DynPeer;
-use crate::{Config, pds};
+use crate::cap::{CapHandle, CapMethodFlags, DynCall, DynCapServer, Promised};
+use crate::context::{DecodeBacking, DecodeInput, EncodeOutput};
+use crate::error::{
+	HandlerError, PushResult, RpcError, StreamClosed, TrySendError, wire_error_to_handler_error,
+};
+use crate::generated::bifrostlink::stream as wire_stream;
+use crate::generated::bifrostlink::stream_rpc::pull as wire_pull;
+use crate::generated::{StreamBatch, StreamStep, WireError, stream_batch};
+use crate::pds;
 
 /// Default per-stream item credit window.
 pub const DEFAULT_STREAM_WINDOW: u32 = 32;
 
-const MAX_CREDITS: usize = Semaphore::MAX_PERMITS / 2;
+/// Default maximum distinct keys retained by Overflow::Compact.
+pub const DEFAULT_COMPACT_MAX: usize = 256;
 
-pub(crate) struct StreamCredits {
-	sem: Semaphore,
-	closed: Notify,
+/// Default maximum bytes coalesced by Overflow::Coalesce.
+pub const DEFAULT_COALESCE_BYTES: usize = 65_536;
+
+/// Maximum serialized payload bytes batched into a single Stream::pull response.
+const STREAM_BATCH_MAX_BYTES: usize = 64 * 1024;
+
+
+/// Server-side overflow policy when consumer credits reach 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overflow {
+	/// Producer awaits consumer credit (default).
+	Block,
+	/// Bounded FIFO of `max` items; item `max + 1` drops buffer and ends stream with `RpcError::Lagged`.
+	Lag(usize),
+	/// Single-slot latest-wins buffer; overwrites pending item and never lags.
+	Conflate,
+	/// Insertion-ordered keyed LVQ capped at `max` distinct keys; same key updates in place, `> max` keys lags.
+	Compact(usize),
+	/// Concatenates adjacent byte/string chunks up to `max_bytes`, keeping latest cursor.
+	Coalesce(usize),
 }
 
-impl StreamCredits {
-	pub(crate) fn new(initial: u32) -> Self {
-		Self {
-			sem: Semaphore::new((initial as usize).min(MAX_CREDITS)),
-			closed: Notify::new(),
-		}
-	}
+/// Implemented by stream item types that support `Overflow::Coalesce` byte/text merging.
+pub trait CoalesceItem: Sized {
+	fn byte_len(&self) -> usize;
+	fn coalesce_into(&mut self, next: Self);
+}
 
-	pub(crate) fn grant(&self, credits: u32) {
-		let room = MAX_CREDITS.saturating_sub(self.sem.available_permits());
-		self.sem.add_permits((credits as usize).min(room));
+impl CoalesceItem for Bytes {
+	fn byte_len(&self) -> usize {
+		self.len()
 	}
-
-	pub(crate) fn close(&self) {
-		self.sem.close();
-		self.closed.notify_waiters();
-	}
-
-	pub(crate) fn is_closed(&self) -> bool {
-		self.sem.is_closed()
-	}
-
-	pub(crate) fn try_acquire(&self) -> Result<(), TryAcquireError> {
-		match self.sem.try_acquire() {
-			Ok(permit) => {
-				permit.forget();
-				Ok(())
-			}
-			Err(tokio::sync::TryAcquireError::NoPermits) => Err(TryAcquireError::Full),
-			Err(tokio::sync::TryAcquireError::Closed) => Err(TryAcquireError::Closed),
-		}
-	}
-
-	pub(crate) async fn acquire(&self) -> Result<(), StreamClosed> {
-		self.sem.acquire().await.map_err(|_| StreamClosed)?.forget();
-		Ok(())
-	}
-
-	pub(crate) async fn closed(&self) {
-		let notified = self.closed.notified();
-		tokio::pin!(notified);
-		notified.as_mut().enable();
-		if self.sem.is_closed() {
+	fn coalesce_into(&mut self, next: Self) {
+		if next.is_empty() {
 			return;
 		}
-		notified.await;
-	}
-}
-
-pub(crate) enum TryAcquireError {
-	Full,
-	Closed,
-}
-
-pub(crate) trait RawSinkErased: Send + Sync {
-	fn try_send_item(
-		&self,
-		serialize: &mut dyn FnMut(&mut EncodeOutput) -> pds::Result<()>,
-	) -> Result<(), TryAcquireError>;
-	fn send_item(
-		self: Arc<Self>,
-		serialize: Box<dyn FnOnce(&mut EncodeOutput) -> pds::Result<()> + Send>,
-	) -> BoxFuture<'static, Result<(), StreamClosed>>;
-	fn send_raw_item(
-		self: Arc<Self>,
-		body: Vec<u8>,
-	) -> BoxFuture<'static, Result<(), StreamClosed>>;
-	fn is_closed(&self) -> bool;
-	fn closed(self: Arc<Self>) -> BoxFuture<'static, ()>;
-}
-
-/// Internal raw sink handed to generated `Server` registration closures.
-#[doc(hidden)]
-pub struct RawSink<C: Config> {
-	pub(crate) inner: Arc<dyn RawSinkErased>,
-	pub(crate) _marker: std::marker::PhantomData<fn() -> C>,
-}
-
-/// Type-erased raw sink handed to generated `interface::Server` streaming handlers.
-#[doc(hidden)]
-pub struct DynRawSink {
-	pub(crate) inner: Arc<dyn RawSinkErased>,
-}
-
-struct LocalRawSink {
-	tx: UnboundedSender<StreamEvent>,
-}
-
-impl RawSinkErased for LocalRawSink {
-	fn try_send_item(
-		&self,
-		serialize: &mut dyn FnMut(&mut EncodeOutput) -> pds::Result<()>,
-	) -> Result<(), TryAcquireError> {
-		if self.tx.is_closed() {
-			return Err(TryAcquireError::Closed);
+		if self.is_empty() {
+			*self = next;
+			return;
 		}
-		let (body, collected) = EncodeContext::local().encode(serialize);
-		let Ok(body) = body else {
-			return Err(TryAcquireError::Closed);
-		};
-		self.tx
-			.send(StreamEvent::LocalItem(
-				Bytes::from(body),
-				collected.local_caps,
-			))
-			.map_err(|_| TryAcquireError::Closed)
-	}
-
-	fn send_item(
-		self: Arc<Self>,
-		serialize: Box<dyn FnOnce(&mut EncodeOutput) -> pds::Result<()> + Send>,
-	) -> BoxFuture<'static, Result<(), StreamClosed>> {
-		Box::pin(async move {
-			if self.tx.is_closed() {
-				return Err(StreamClosed);
-			}
-			let (body, collected) = EncodeContext::local().encode(serialize);
-			let Ok(body) = body else {
-				return Err(StreamClosed);
-			};
-			self.tx
-				.send(StreamEvent::LocalItem(
-					Bytes::from(body),
-					collected.local_caps,
-				))
-				.map_err(|_| StreamClosed)
-		})
-	}
-
-	fn send_raw_item(
-		self: Arc<Self>,
-		body: Vec<u8>,
-	) -> BoxFuture<'static, Result<(), StreamClosed>> {
-		Box::pin(async move {
-			self.tx
-				.send(StreamEvent::Item(Bytes::from(body)))
-				.map_err(|_| StreamClosed)
-		})
-	}
-
-	fn is_closed(&self) -> bool {
-		self.tx.is_closed()
-	}
-
-	fn closed(self: Arc<Self>) -> BoxFuture<'static, ()> {
-		Box::pin(async move {
-			self.tx.closed().await;
-		})
+		let mut buf = BytesMut::with_capacity(self.len() + next.len());
+		buf.extend_from_slice(self);
+		buf.extend_from_slice(&next);
+		*self = buf.freeze();
 	}
 }
 
-impl DynRawSink {
-	pub(crate) fn new(inner: Arc<dyn RawSinkErased>) -> Self {
-		Self { inner }
+impl CoalesceItem for Vec<u8> {
+	fn byte_len(&self) -> usize {
+		self.len()
 	}
-
-	pub(crate) fn local(tx: UnboundedSender<StreamEvent>) -> Self {
-		Self {
-			inner: Arc::new(LocalRawSink { tx }),
-		}
-	}
-
-	pub(crate) fn send_raw_item(
-		&self,
-		body: Vec<u8>,
-	) -> BoxFuture<'static, Result<(), StreamClosed>> {
-		self.inner.clone().send_raw_item(body)
+	fn coalesce_into(&mut self, next: Self) {
+		self.extend_from_slice(&next);
 	}
 }
 
-/// Internal helper used by generated streaming service code to construct a [`ResponseSink`].
-#[doc(hidden)]
-pub fn into_response_sink<C: Config, T: Send + 'static>(
-	raw: RawSink<C>,
-	encode: impl Fn(&T, &mut EncodeOutput) -> pds::Result<()> + Send + Sync + 'static,
-) -> ResponseSink<T> {
-	ResponseSink {
-		raw: raw.inner,
-		encode: Arc::new(encode),
+impl CoalesceItem for String {
+	fn byte_len(&self) -> usize {
+		self.len()
+	}
+	fn coalesce_into(&mut self, next: Self) {
+		self.push_str(&next);
 	}
 }
 
-/// Internal helper used by generated streaming interface code to construct a [`ResponseSink`].
-#[doc(hidden)]
-pub fn into_dyn_response_sink<T: Send + 'static>(
-	raw: DynRawSink,
-	encode: impl Fn(&T, &mut EncodeOutput) -> pds::Result<()> + Send + Sync + 'static,
-) -> ResponseSink<T> {
-	ResponseSink {
-		raw: raw.inner,
-		encode: Arc::new(encode),
+impl<C, T: CoalesceItem> CoalesceItem for (C, T) {
+	fn byte_len(&self) -> usize {
+		self.1.byte_len()
+	}
+	fn coalesce_into(&mut self, next: Self) {
+		// Keep the latest cursor while concatenating the payload bytes.
+		self.0 = next.0;
+		self.1.coalesce_into(next.1);
 	}
 }
 
-/// Server-side credit-controlled sink for streaming responses (`=> iterator => T`).
-pub struct ResponseSink<T> {
-	raw: Arc<dyn RawSinkErased>,
-	encode: Arc<dyn Fn(&T, &mut EncodeOutput) -> pds::Result<()> + Send + Sync>,
+// ---------------------------------------------------------------------------
+// Type-erased Hash + Eq key for `Overflow::Compact`
+// ---------------------------------------------------------------------------
+
+pub(crate) trait DynKey: Send + Sync {
+	fn eq_dyn(&self, other: &dyn DynKey) -> bool;
+	fn hash_dyn(&self, state: &mut dyn Hasher);
+	fn as_any(&self) -> &dyn Any;
 }
 
-impl<T> Clone for ResponseSink<T> {
-	fn clone(&self) -> Self {
-		Self {
-			raw: self.raw.clone(),
-			encode: self.encode.clone(),
-		}
+impl<K: Eq + Hash + Send + Sync + 'static> DynKey for K {
+	fn eq_dyn(&self, other: &dyn DynKey) -> bool {
+		other
+			.as_any()
+			.downcast_ref::<K>()
+			.is_some_and(|o| self == o)
 	}
-}
-
-impl<T> fmt::Debug for ResponseSink<T> {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("ResponseSink").finish_non_exhaustive()
+	fn hash_dyn(&self, mut state: &mut dyn Hasher) {
+		self.hash(&mut state);
 	}
-}
-
-impl<T: Send + 'static> ResponseSink<T> {
-	/// Send an item to the caller, awaiting credit backpressure if the caller's window is full.
-	///
-	/// Returns `Err(StreamClosed)` if the caller cancelled the stream or disconnected.
-	pub async fn send(&self, item: T) -> Result<(), StreamClosed> {
-		let encode = self.encode.clone();
-		self.raw
-			.clone()
-			.send_item(Box::new(move |output| encode(&item, output)))
-			.await
-	}
-
-	/// Try to send an item immediately without waiting for credits.
-	pub fn try_send(&self, item: T) -> Result<(), TrySendError<T>> {
-		let encode = &self.encode;
-		match self.raw.try_send_item(&mut |output| encode(&item, output)) {
-			Ok(()) => Ok(()),
-			Err(TryAcquireError::Full) => Err(TrySendError::Full(item)),
-			Err(TryAcquireError::Closed) => Err(TrySendError::Closed(item)),
-		}
-	}
-
-	/// Returns `true` if the caller has cancelled or disconnected.
-	pub fn is_closed(&self) -> bool {
-		self.raw.is_closed()
-	}
-
-	/// Resolves when the caller cancels the stream or disconnects.
-	pub async fn closed(&self) {
-		self.raw.clone().closed().await
+	fn as_any(&self) -> &dyn Any {
+		self
 	}
 }
 
-pub(crate) enum StreamEvent {
-	Item(Bytes),
-	LocalItem(Bytes, Vec<crate::cap::CapHandle>),
+#[derive(Clone)]
+pub(crate) struct ArcKey(Arc<dyn DynKey>);
+
+impl ArcKey {
+	pub(crate) fn new<K: Eq + Hash + Send + Sync + 'static>(k: K) -> Self {
+		Self(Arc::new(k))
+	}
+}
+
+impl PartialEq for ArcKey {
+	fn eq(&self, other: &Self) -> bool {
+		self.0.eq_dyn(other.0.as_ref())
+	}
+}
+impl Eq for ArcKey {}
+impl Hash for ArcKey {
+	fn hash<H: Hasher>(&self, state: &mut H) {
+		self.0.hash_dyn(state);
+	}
+}
+
+/// Classification of an item for `CollectionFrame`-aware compaction.
+pub(crate) enum CompactAction {
+	/// Keyed update (`Upsert` or `Remove`); replaces existing pending entry with same key.
+	Keyed(ArcKey),
+	/// Full snapshot/reset start: clears all older pending keyed updates and enqueues in order.
+	ResetClear,
+	/// Ordered control frame (`ResetChunk`, `ResetCommit`): enqueues in order without clearing.
+	Ordered,
+}
+
+type KeyExtractor<T> = Arc<dyn Fn(&T) -> CompactAction + Send + Sync>;
+type CursorEncoder = Arc<dyn Fn(&dyn Any, &mut pds::Output) -> pds::Result<()> + Send + Sync>;
+
+// ---------------------------------------------------------------------------
+// Unified Policy Queue (`StreamBuffer<T, E>`)
+// ---------------------------------------------------------------------------
+
+enum CheckpointData {
+	Empty,
+	Typed(Box<dyn Any + Send>),
+	Raw(Bytes),
+}
+
+enum BufferEntry<T> {
+	Item(T),
+	Checkpoint(CheckpointData),
+}
+
+enum TerminalOutcome<E> {
 	End,
-	Thrown {
-		id: u32,
-		name: String,
-		message: String,
-		body: Bytes,
-	},
-	Failed(RpcError),
+	Lagged,
+	Err(E),
+	Wire(WireError),
 }
 
-struct StreamCancelGuard {
-	peer: Option<Arc<dyn DynPeer>>,
-	rid: RequestId,
-	pumps: Vec<AbortHandle>,
-	_upstream: Option<Arc<PromiseAnchor>>,
-	armed: bool,
+struct BufferState<T, E> {
+	policy: Overflow,
+	explicit_policy: bool,
+	/// For `Block` / `Lag` / ordered reset prefix in `Compact`.
+	fifo: VecDeque<BufferEntry<T>>,
+	/// For `Conflate` / `Coalesce`.
+	slot: Option<T>,
+	/// For `Compact`: insertion order + key->item map.
+	compact_order: VecDeque<ArcKey>,
+	compact_map: HashMap<ArcKey, T>,
+	/// Pending checkpoint when queue is empty or conflated/coalesced.
+	pending_checkpoint: Option<CheckpointData>,
+	/// Coalesce hooks (only populated for `Overflow::Coalesce`).
+	coalesce_len: Option<fn(&T) -> usize>,
+	coalesce_merge: Option<fn(&mut T, T)>,
+	/// Key extractor for `CollectionFrame` compaction.
+	key_extractor: Option<KeyExtractor<T>>,
+	/// Cursor encoder for `sink.checkpoint(cursor)` on cursor-resumable streams.
+	cursor_encoder: Option<CursorEncoder>,
+	/// Terminal outcome once producer ends/fails or buffer lags.
+	terminal: Option<TerminalOutcome<E>>,
+	/// Closed by consumer (drop/cancel/release) or terminal error.
+	consumer_closed: bool,
+	/// Number of live `StreamSink` handles.
+	sink_count: usize,
 }
 
-impl StreamCancelGuard {
-	fn remote(
-		peer: Arc<dyn DynPeer>,
-		rid: RequestId,
-		pumps: Vec<AbortHandle>,
-		upstream: Option<Arc<PromiseAnchor>>,
-	) -> Self {
+impl<T, E: From<RpcError>> BufferState<T, E> {
+	fn new(policy: Overflow, explicit_policy: bool) -> Self {
 		Self {
-			peer: Some(peer),
-			rid,
-			pumps,
-			_upstream: upstream,
-			armed: true,
+			policy,
+			explicit_policy,
+			fifo: VecDeque::new(),
+			slot: None,
+			compact_order: VecDeque::new(),
+			compact_map: HashMap::new(),
+			pending_checkpoint: None,
+			coalesce_len: None,
+			coalesce_merge: None,
+			key_extractor: None,
+			cursor_encoder: None,
+			terminal: None,
+			consumer_closed: false,
+			sink_count: 1,
 		}
 	}
 
-	fn local(task: AbortHandle) -> Self {
-		Self {
-			peer: None,
-			rid: RequestId(0),
-			pumps: vec![task],
-			_upstream: None,
-			armed: true,
+	fn is_closed_for_producer(&self) -> bool {
+		self.consumer_closed || self.terminal.is_some()
+	}
+
+	fn trigger_lagged(&mut self) {
+		self.fifo.clear();
+		self.slot = None;
+		self.compact_order.clear();
+		self.compact_map.clear();
+		self.pending_checkpoint = None;
+		if self.terminal.is_none() {
+			self.terminal = Some(TerminalOutcome::Lagged);
 		}
 	}
 
-	fn defuse(&mut self) {
-		self.armed = false;
-		if self.peer.is_some() {
-			for p in self.pumps.drain(..) {
-				p.abort();
+	fn can_accept_blocking(&self, item: &T) -> bool {
+		match self.policy {
+			Overflow::Block => self.fifo.is_empty(),
+			Overflow::Lag(max) => {
+				let item_count = self
+					.fifo
+					.iter()
+					.filter(|e| matches!(e, BufferEntry::Item(_)))
+					.count();
+				item_count < max.max(1)
 			}
-		} else {
-			self.pumps.clear();
+			Overflow::Coalesce(max_bytes) => match (&self.slot, self.coalesce_len) {
+				(None, _) => true,
+				(Some(existing), Some(len_fn)) => len_fn(existing) + len_fn(item) <= max_bytes,
+				(Some(_), None) => false,
+			},
+			Overflow::Conflate | Overflow::Compact(_) => true,
 		}
 	}
 
-	fn cancel_now(&mut self) {
-		if self.armed {
-			self.armed = false;
-			if let Some(peer) = &self.peer {
-				peer.cancel_request(self.rid.clone());
+	fn push_unkeyed(&mut self, item: T) -> PushResult {
+		if self.is_closed_for_producer() {
+			return PushResult::Closed;
+		}
+		if let Some(ext) = self.key_extractor.clone()
+			&& matches!(self.policy, Overflow::Compact(_))
+		{
+			return match ext(&item) {
+				CompactAction::Keyed(key) => self.push_keyed_inner(key, item),
+				CompactAction::ResetClear => {
+					self.compact_order.clear();
+					self.compact_map.clear();
+					self.fifo.push_back(BufferEntry::Item(item));
+					PushResult::Ok
+				}
+				CompactAction::Ordered => {
+					self.fifo.push_back(BufferEntry::Item(item));
+					PushResult::Ok
+				}
+			};
+		}
+		match self.policy {
+			Overflow::Block => {
+				if !self.fifo.is_empty() {
+					return PushResult::Full;
+				}
+				self.fifo.push_back(BufferEntry::Item(item));
+				PushResult::Ok
 			}
-		}
-		for p in self.pumps.drain(..) {
-			p.abort();
-		}
-	}
-}
-
-impl Drop for StreamCancelGuard {
-	fn drop(&mut self) {
-		self.cancel_now();
-	}
-}
-
-type DecodeItemFn<T> = Box<dyn Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync>;
-type DecodeErrFn<E> = Box<dyn FnOnce(u32, String, String, Bytes) -> E + Send>;
-
-struct ActiveStream<T, E> {
-	rx: UnboundedReceiver<StreamEvent>,
-	decode: DecodeItemFn<T>,
-	decode_err: Option<DecodeErrFn<E>>,
-	peer: Option<Arc<dyn DynPeer>>,
-	rid: RequestId,
-	window: u32,
-	consumed: u32,
-	guard: StreamCancelGuard,
-}
-
-enum OutputState<T, E> {
-	Active(ActiveStream<T, E>),
-	ImmediateError(Option<E>),
-	Done,
-}
-
-/// Client-side stream of response items returned by a streaming RPC method (`=> iterator => T`).
-///
-/// Dropping an unfinished `OutputStream` automatically cancels the remote stream and
-/// cleans up any attached input streams.
-pub struct OutputStream<T, E> {
-	state: OutputState<T, E>,
-}
-
-impl<T, E> fmt::Debug for OutputStream<T, E> {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("OutputStream").finish_non_exhaustive()
-	}
-}
-
-impl<T, E> OutputStream<T, E> {
-	#[allow(clippy::too_many_arguments)]
-	pub(crate) fn active(
-		rx: UnboundedReceiver<StreamEvent>,
-		decode: DecodeItemFn<T>,
-		decode_err: DecodeErrFn<E>,
-		peer: Arc<dyn DynPeer>,
-		rid: RequestId,
-		window: u32,
-		pumps: Vec<AbortHandle>,
-		upstream: Option<Arc<PromiseAnchor>>,
-	) -> Self {
-		let guard = StreamCancelGuard::remote(peer.clone(), rid.clone(), pumps, upstream);
-		Self {
-			state: OutputState::Active(ActiveStream {
-				rx,
-				decode,
-				decode_err: Some(decode_err),
-				peer: Some(peer),
-				rid,
-				window: window.max(1),
-				consumed: 0,
-				guard,
-			}),
-		}
-	}
-
-	pub(crate) fn local(
-		rx: UnboundedReceiver<StreamEvent>,
-		decode: DecodeItemFn<T>,
-		decode_err: DecodeErrFn<E>,
-		task: AbortHandle,
-	) -> Self {
-		Self {
-			state: OutputState::Active(ActiveStream {
-				rx,
-				decode,
-				decode_err: Some(decode_err),
-				peer: None,
-				rid: RequestId(0),
-				window: DEFAULT_STREAM_WINDOW,
-				consumed: 0,
-				guard: StreamCancelGuard::local(task),
-			}),
-		}
-	}
-
-	pub(crate) fn failed(err: E) -> Self {
-		Self {
-			state: OutputState::ImmediateError(Some(err)),
-		}
-	}
-
-	/// Explicitly cancel the stream, notifying the server immediately.
-	pub fn cancel(&mut self) {
-		if let OutputState::Active(active) = &mut self.state {
-			active.guard.cancel_now();
-		}
-		self.state = OutputState::Done;
-	}
-}
-
-impl<T, E: From<RpcError>> OutputStream<T, E> {
-	/// Await the next item from the stream.
-	pub async fn next(&mut self) -> Option<Result<T, E>> {
-		StreamExt::next(self).await
-	}
-}
-
-impl<T, E> Unpin for OutputStream<T, E> {}
-
-impl<T, E: From<RpcError>> Stream for OutputStream<T, E> {
-	type Item = Result<T, E>;
-
-	fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-		match &mut self.state {
-			OutputState::Done => Poll::Ready(None),
-			OutputState::ImmediateError(slot) => {
-				let err = slot.take();
-				self.state = OutputState::Done;
-				Poll::Ready(err.map(Err))
+			Overflow::Lag(max) => {
+				let item_count = self
+					.fifo
+					.iter()
+					.filter(|e| matches!(e, BufferEntry::Item(_)))
+					.count();
+				if item_count >= max.max(1) {
+					self.trigger_lagged();
+					return PushResult::Closed;
+				}
+				self.fifo.push_back(BufferEntry::Item(item));
+				PushResult::Ok
 			}
-			OutputState::Active(active) => match active.rx.poll_recv(cx) {
-				Poll::Pending => Poll::Pending,
-				Poll::Ready(None) => {
-					active.guard.defuse();
-					self.state = OutputState::Done;
-					Poll::Ready(Some(Err(RpcError::Disconnected.into())))
+			Overflow::Conflate => {
+				self.slot = Some(item);
+				PushResult::Ok
+			}
+			Overflow::Compact(max) => {
+				// Unkeyed push on a Compact stream behaves like bounded FIFO (e.g. snapshots).
+				let count = self
+					.fifo
+					.iter()
+					.filter(|e| matches!(e, BufferEntry::Item(_)))
+					.count() + self.compact_map.len();
+				if count >= max.max(1) {
+					self.trigger_lagged();
+					return PushResult::Closed;
 				}
-				Poll::Ready(Some(StreamEvent::End)) => {
-					active.guard.defuse();
-					self.state = OutputState::Done;
-					Poll::Ready(None)
+				self.fifo.push_back(BufferEntry::Item(item));
+				PushResult::Ok
+			}
+			Overflow::Coalesce(max_bytes) => match (&mut self.slot, self.coalesce_len, self.coalesce_merge) {
+				(None, _, _) => {
+					self.slot = Some(item);
+					PushResult::Ok
 				}
-				Poll::Ready(Some(StreamEvent::Failed(err))) => {
-					active.guard.defuse();
-					self.state = OutputState::Done;
-					Poll::Ready(Some(Err(err.into())))
-				}
-				Poll::Ready(Some(StreamEvent::Thrown {
-					id,
-					name,
-					message,
-					body,
-				})) => {
-					active.guard.defuse();
-					let decode_err = active.decode_err.take();
-					self.state = OutputState::Done;
-					let err = match decode_err {
-						Some(f) => f(id, name, message, body),
-						None => RpcError::UnknownError {
-							id,
-							name,
-							message,
-							body,
-						}
-						.into(),
-					};
-					Poll::Ready(Some(Err(err)))
-				}
-				Poll::Ready(Some(StreamEvent::Item(body))) => {
-					let decoded = match &active.peer {
-						Some(peer) => DecodeContext::peer(peer.clone())
-							.decode(&body, |input| (active.decode)(input)),
-						None => {
-							DecodeContext::local(&[]).decode(&body, |input| (active.decode)(input))
-						}
-					};
-					match decoded {
-						Ok(item) => {
-							if let Some(peer) = &active.peer {
-								active.consumed += 1;
-								let threshold = (active.window / 2).max(1);
-								if active.consumed >= threshold {
-									let n = active.consumed;
-									active.consumed = 0;
-									peer.grant_stream_credit(active.rid.clone(), n);
-								}
-							}
-							Poll::Ready(Some(Ok(item)))
-						}
-						Err(e) => {
-							active.guard.cancel_now();
-							self.state = OutputState::Done;
-							Poll::Ready(Some(Err(RpcError::Decode(e).into())))
-						}
+				(Some(existing), Some(len_fn), Some(merge_fn)) => {
+					if len_fn(existing) + len_fn(&item) > max_bytes.max(1) {
+						self.trigger_lagged();
+						return PushResult::Closed;
 					}
+					merge_fn(existing, item);
+					PushResult::Ok
 				}
-				Poll::Ready(Some(StreamEvent::LocalItem(body, local_caps))) => {
-					let decoded = DecodeContext::local(&local_caps)
-						.decode(&body, |input| (active.decode)(input));
-					match decoded {
-						Ok(item) => Poll::Ready(Some(Ok(item))),
-						Err(e) => {
-							active.guard.cancel_now();
-							self.state = OutputState::Done;
-							Poll::Ready(Some(Err(RpcError::Decode(e).into())))
-						}
-					}
+				(Some(_), _, _) => {
+					// Fallback if no coalescer registered: treat like lag(1)
+					self.trigger_lagged();
+					PushResult::Closed
 				}
 			},
 		}
 	}
+
+	fn push_keyed_inner(&mut self, key: ArcKey, item: T) -> PushResult {
+		if self.is_closed_for_producer() {
+			return PushResult::Closed;
+		}
+		match self.policy {
+			Overflow::Compact(max) => {
+				if let Some(slot) = self.compact_map.get_mut(&key) {
+					*slot = item;
+					return PushResult::Ok;
+				}
+				if self.compact_map.len() >= max.max(1) {
+					self.trigger_lagged();
+					return PushResult::Closed;
+				}
+				self.compact_order.push_back(key.clone());
+				self.compact_map.insert(key, item);
+				PushResult::Ok
+			}
+			_ => self.push_unkeyed(item),
+		}
+	}
+
+	fn push_checkpoint(&mut self, data: CheckpointData) {
+		if self.is_closed_for_producer() {
+			return;
+		}
+		match self.policy {
+			Overflow::Block | Overflow::Lag(_) => {
+				self.fifo.push_back(BufferEntry::Checkpoint(data));
+			}
+			Overflow::Conflate | Overflow::Coalesce(_) | Overflow::Compact(_) => {
+				self.pending_checkpoint = Some(data);
+			}
+		}
+	}
+
+	fn apply_default_overflow(&mut self, policy: Overflow) {
+		if self.explicit_policy || self.consumer_closed {
+			return;
+		}
+		if self.policy == policy {
+			return;
+		}
+		// Drain any items that were buffered before export under the new policy.
+		// Temporarily preserve producer terminal state (e.g. `sink.push(x); sink.end();`)
+		// so already-buffered items are migrated rather than dropped as closed.
+		let prev_terminal = self.terminal.take();
+		let mut prev_items = Vec::new();
+		while let Some(entry) = self.fifo.pop_front() {
+			match entry {
+				BufferEntry::Item(v) => prev_items.push(v),
+				BufferEntry::Checkpoint(c) => self.pending_checkpoint = Some(c),
+			}
+		}
+		if let Some(v) = self.slot.take() {
+			prev_items.push(v);
+		}
+		while let Some(k) = self.compact_order.pop_front() {
+			if let Some(v) = self.compact_map.remove(&k) {
+				prev_items.push(v);
+			}
+		}
+		self.policy = policy;
+		for item in prev_items {
+			let _ = self.push_unkeyed(item);
+		}
+		if self.terminal.is_none() {
+			self.terminal = prev_terminal;
+		}
+	}
+
+	fn pop_next(&mut self) -> Option<BufferEntry<T>> {
+		if let Some(entry) = self.fifo.pop_front() {
+			return Some(entry);
+		}
+		if let Some(item) = self.slot.take() {
+			return Some(BufferEntry::Item(item));
+		}
+		while let Some(k) = self.compact_order.pop_front() {
+			if let Some(item) = self.compact_map.remove(&k) {
+				return Some(BufferEntry::Item(item));
+			}
+		}
+		if let Some(cp) = self.pending_checkpoint.take() {
+			return Some(BufferEntry::Checkpoint(cp));
+		}
+		None
+	}
+
 }
 
-#[cfg(test)]
-mod tests {
-	use std::sync::Arc;
-	use std::sync::atomic::{AtomicUsize, Ordering};
-	#[cfg(madsim)]
-	use std::time::Duration;
+pub(crate) struct StreamBuffer<T, E> {
+	state: Mutex<BufferState<T, E>>,
+	item_notify: Arc<Notify>,
+	space_notify: Notify,
+	closed_notify: Notify,
+	drain_abort: Mutex<Option<AbortHandle>>,
+}
 
-	use tokio::sync::oneshot;
+impl<T, E: From<RpcError>> StreamBuffer<T, E> {
+	fn new(policy: Overflow, explicit_policy: bool) -> Arc<Self> {
+		Arc::new(Self {
+			state: Mutex::new(BufferState::new(policy, explicit_policy)),
+			item_notify: Arc::new(Notify::new()),
+			space_notify: Notify::new(),
+			closed_notify: Notify::new(),
+			drain_abort: Mutex::new(None),
+		})
+	}
 
-	#[cfg(madsim)]
-	use crate::Rpc;
-	use crate::testing::generated::test::{
-		self, Denied, FutureError, IoFailed, NotFound, errors, streamer,
-	};
-	#[cfg(madsim)]
-	use crate::testing::link;
-	#[cfg(madsim)]
-	use crate::testing::time::{sleep, timeout};
-	use crate::testing::{TestConfig, linked};
-	use crate::{InputStream, ResponseSink, RpcError, StreamError};
+	fn set_drain_abort(&self, handle: AbortHandle) {
+		*self.drain_abort.lock().expect("drain_abort lock") = Some(handle);
+	}
 
-	#[cfg(madsim)]
-	const WAIT: Duration = Duration::from_secs(5);
-
-	struct ErrorsServer;
-	impl errors::Server<TestConfig> for ErrorsServer {
-		async fn ok_or_service_err(
-			&self,
-			_from: u32,
-			mode: u8,
-		) -> Result<u64, errors::ok_or_service_err::Error> {
-			match mode {
-				0 => Ok(42),
-				1 => {
-					// Protocol error upcasts into service error via `?`
-					let proto_err: test::Error = Denied {}.into();
-					Err(proto_err)?
-				}
-				2 => Err(IoFailed {
-					message: "disk full".into(),
-				}
-				.into()),
-				_ => panic!("intentional handler panic"),
-			}
+	fn close_consumer(&self) {
+		if let Some(a) = self.drain_abort.lock().expect("drain_abort lock").take() {
+			a.abort();
 		}
+		let mut st = self.state.lock().expect("stream buffer lock");
+		if !st.consumer_closed {
+			st.consumer_closed = true;
+			st.fifo.clear();
+			st.slot = None;
+			st.compact_order.clear();
+			st.compact_map.clear();
+			st.pending_checkpoint = None;
+			drop(st);
+			self.closed_notify.notify_waiters();
+			self.space_notify.notify_waiters();
+			self.item_notify.notify_waiters();
+		}
+	}
 
-		async fn lookup(&self, _from: u32, key: u64) -> Result<u64, errors::lookup::Error> {
-			match key {
-				0 => Err(NotFound { key }.into()),
-				1 => {
-					// Protocol error upcasts directly into method error via `?`
-					let proto_err: test::Error = Denied {}.into();
-					Err(proto_err)?
+	fn revoke_consumer(&self, reason: WireError) {
+		if let Some(a) = self.drain_abort.lock().expect("drain_abort lock").take() {
+			a.abort();
+		}
+		let mut st = self.state.lock().expect("stream buffer lock");
+		st.consumer_closed = true;
+		st.fifo.clear();
+		st.slot = None;
+		st.compact_order.clear();
+		st.compact_map.clear();
+		st.pending_checkpoint = None;
+		if st.terminal.is_none() {
+			st.terminal = Some(TerminalOutcome::Wire(reason));
+		}
+		drop(st);
+		self.closed_notify.notify_waiters();
+		self.space_notify.notify_waiters();
+		self.item_notify.notify_waiters();
+	}
+
+	fn is_closed_for_producer(&self) -> bool {
+		self.state
+			.lock()
+			.expect("stream buffer lock")
+			.is_closed_for_producer()
+	}
+
+	async fn wait_closed(&self) {
+		loop {
+			let notified = self.closed_notify.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable();
+			if self.is_closed_for_producer() {
+				return;
+			}
+			notified.await;
+		}
+	}
+
+	fn push(&self, item: T) -> PushResult {
+		let mut st = self.state.lock().expect("stream buffer lock");
+		let res = st.push_unkeyed(item);
+		let lagged = st.terminal.is_some();
+		drop(st);
+		if res == PushResult::Ok || lagged {
+			self.item_notify.notify_one();
+		}
+		if lagged {
+			self.closed_notify.notify_waiters();
+			self.space_notify.notify_waiters();
+		}
+		res
+	}
+
+	fn push_keyed(&self, key: ArcKey, item: T) -> PushResult {
+		let mut st = self.state.lock().expect("stream buffer lock");
+		let res = st.push_keyed_inner(key, item);
+		let lagged = st.terminal.is_some();
+		drop(st);
+		if res == PushResult::Ok || lagged {
+			self.item_notify.notify_one();
+		}
+		if lagged {
+			self.closed_notify.notify_waiters();
+			self.space_notify.notify_waiters();
+		}
+		res
+	}
+
+	async fn send(&self, item: T) -> Result<(), StreamClosed> {
+		let mut pending = Some(item);
+		loop {
+			let notified = self.space_notify.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable();
+			{
+				let mut st = self.state.lock().expect("stream buffer lock");
+				if st.is_closed_for_producer() {
+					return Err(StreamClosed);
 				}
-				2 => {
-					// Service error upcasts into method error via `?`
-					let svc_err: errors::Error = IoFailed {
-						message: "boom".into(),
+				let item_ref = pending.as_ref().expect("pending item");
+				if st.can_accept_blocking(item_ref) {
+					let res = st.push_unkeyed(pending.take().expect("pending item"));
+					let lagged = st.terminal.is_some();
+					drop(st);
+					self.item_notify.notify_one();
+					if lagged {
+						self.closed_notify.notify_waiters();
+						self.space_notify.notify_waiters();
 					}
-					.into();
-					Err(svc_err)?
+					return match res {
+						PushResult::Ok => Ok(()),
+						PushResult::Closed | PushResult::Full => Err(StreamClosed),
+					};
 				}
-				k => Ok(k * 10),
 			}
-		}
-
-		async fn unknown_err(&self, _from: u32) -> Result<u64, errors::unknown_err::Error> {
-			Err(FutureError {
-				detail: "v2 detail".into(),
-			}
-			.into())
+			notified.await;
 		}
 	}
 
-	struct StreamerServer {
-		sent_count: Arc<AtomicUsize>,
-		cancelled: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
+	fn try_send(&self, item: T) -> Result<(), TrySendError<T>> {
+		let mut st = self.state.lock().expect("stream buffer lock");
+		if st.is_closed_for_producer() {
+			return Err(TrySendError::Closed(item));
+		}
+		if !st.can_accept_blocking(&item) {
+			return Err(TrySendError::Full(item));
+		}
+		let _ = st.push_unkeyed(item);
+		let lagged = st.terminal.is_some();
+		drop(st);
+		self.item_notify.notify_one();
+		if lagged {
+			self.closed_notify.notify_waiters();
+		}
+		Ok(())
 	}
 
-	impl Default for StreamerServer {
-		fn default() -> Self {
-			Self {
-				sent_count: Arc::new(AtomicUsize::new(0)),
-				cancelled: Arc::new(std::sync::Mutex::new(None)),
-			}
+	fn checkpoint(&self, data: CheckpointData) {
+		let mut st = self.state.lock().expect("stream buffer lock");
+		st.push_checkpoint(data);
+		drop(st);
+		self.item_notify.notify_one();
+	}
+
+	fn finish(&self, outcome: Result<(), E>) {
+		let mut st = self.state.lock().expect("stream buffer lock");
+		if st.terminal.is_none() {
+			st.terminal = Some(match outcome {
+				Ok(()) => TerminalOutcome::End,
+				Err(e) => TerminalOutcome::Err(e),
+			});
+		}
+		drop(st);
+		self.item_notify.notify_waiters();
+		self.closed_notify.notify_waiters();
+		self.space_notify.notify_waiters();
+	}
+
+	fn dec_sink(&self) {
+		let mut st = self.state.lock().expect("stream buffer lock");
+		st.sink_count = st.sink_count.saturating_sub(1);
+		if st.sink_count == 0 && st.terminal.is_none() {
+			st.terminal = Some(TerminalOutcome::End);
+			drop(st);
+			self.item_notify.notify_waiters();
+			self.closed_notify.notify_waiters();
+			self.space_notify.notify_waiters();
 		}
 	}
 
-	impl streamer::Server<TestConfig> for StreamerServer {
-		async fn range(
-			&self,
-			_from: u32,
-			count: u64,
-			fail_at: Option<u64>,
-			sink: ResponseSink<u64>,
-		) -> Result<(), streamer::range::Error> {
-			for i in 0..count {
-				if fail_at == Some(i) {
-					return Err(NotFound { key: i }.into());
-				}
-				if sink.send(i).await.is_err() {
-					if let Some(tx) = self.cancelled.lock().unwrap().take() {
-						let _ = tx.send(());
-					}
-					return Ok(());
-				}
-				self.sent_count.fetch_add(1, Ordering::SeqCst);
-			}
-			Ok(())
-		}
+	fn inc_sink(&self) {
+		let mut st = self.state.lock().expect("stream buffer lock");
+		st.sink_count += 1;
+	}
 
-		async fn sum(
-			&self,
-			_from: u32,
-			mut values: InputStream<u64>,
-		) -> Result<u64, streamer::sum::Error> {
-			let mut total = 0u64;
-			while let Some(item) = values.next().await {
-				let v = item.map_err(|e| IoFailed {
-					message: e.to_string(),
-				})?;
-				total = total.wrapping_add(v);
-			}
-			Ok(total)
-		}
-
-		async fn echo_stream(
-			&self,
-			_from: u32,
-			mut values: InputStream<u64>,
-			sink: ResponseSink<u64>,
-		) -> Result<(), streamer::echo_stream::Error> {
-			while let Some(item) = values.next().await {
-				let v = item.map_err(|e| IoFailed {
-					message: e.to_string(),
-				})?;
-				if sink.send(v * 2).await.is_err() {
-					return Ok(());
+	/// Wait until an entry (item or checkpoint) or terminal outcome is available.
+	/// Returns `Ok(BufferEntry)` or `Err(Option<E>)` where `None` means clean end.
+	async fn next_entry(&self) -> Result<BufferEntry<T>, TerminalOutcome<E>> {
+		loop {
+			let notified = self.item_notify.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable();
+			{
+				let mut st = self.state.lock().expect("stream buffer lock");
+				if let Some(entry) = st.pop_next() {
+					drop(st);
+					self.space_notify.notify_one();
+					return Ok(entry);
+				}
+				if let Some(term) = st.terminal.take() {
+					return Err(term);
+				}
+				if st.consumer_closed {
+					return Err(TerminalOutcome::End);
 				}
 			}
-			Ok(())
+			notified.await;
 		}
+	}
 
-		async fn reject_early(
-			&self,
-			_from: u32,
-			_values: InputStream<u64>,
-		) -> Result<u64, streamer::reject_early::Error> {
-			Err(NotFound { key: 404 }.into())
+}
+
+// ---------------------------------------------------------------------------
+// StreamSink<T, E> and KeyedStreamSink<K, T, E>
+// ---------------------------------------------------------------------------
+
+/// Producer-side sink for pushing items into a [`Stream`].
+///
+/// Dropping all clones of a `StreamSink` cleanly ends the stream (`StreamEnd`).
+pub struct StreamSink<T, E = RpcError>
+where
+	E: From<RpcError>,
+{
+	pub(crate) buf: Arc<StreamBuffer<T, E>>,
+}
+
+impl<T, E: From<RpcError>> Clone for StreamSink<T, E> {
+	fn clone(&self) -> Self {
+		self.buf.inc_sink();
+		Self {
+			buf: self.buf.clone(),
 		}
+	}
+}
 
-		async fn labeled_stream(
-			&self,
-			_from: u32,
-			label: String,
-			count: u64,
-		) -> Result<test::LabeledStream, streamer::labeled_stream::Error> {
-			Ok(test::LabeledStream {
-				label,
-				values: InputStream::from_iter(0..count),
+impl<T, E: From<RpcError>> Drop for StreamSink<T, E> {
+	fn drop(&mut self) {
+		self.buf.dec_sink();
+	}
+}
+
+impl<T, E: From<RpcError>> fmt::Debug for StreamSink<T, E> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("StreamSink").finish_non_exhaustive()
+	}
+}
+
+impl<T: Send + 'static, E: From<RpcError> + Send + 'static> StreamSink<T, E> {
+	/// Credit-paced async send. Awaits backpressure for `Block` (and `Coalesce` when full).
+	/// Returns `Err(StreamClosed)` if the consumer cancelled/dropped or the stream ended.
+	pub async fn send(&self, item: T) -> Result<(), StreamClosed> {
+		self.buf.send(item).await
+	}
+
+	/// Non-blocking push applying the stream's configured [`Overflow`] policy
+	/// (`Lag`, `Conflate`, `Coalesce`, `Compact`, or `Full` for `Block`).
+	pub fn push(&self, item: T) -> PushResult {
+		self.buf.push(item)
+	}
+
+	/// Non-blocking send for `Block` streams returning the unsent item on `Full`/`Closed`.
+	pub fn try_send(&self, item: T) -> Result<(), TrySendError<T>> {
+		self.buf.try_send(item)
+	}
+
+	/// Emit an empty `StreamCheckpoint` frame (signals `stream.ready()` immediately even when empty).
+	pub fn ready(&self) {
+		self.buf.checkpoint(CheckpointData::Empty);
+	}
+
+	/// Emit a `StreamCheckpoint` frame with pre-encoded raw cursor bytes.
+	pub fn checkpoint_raw(&self, bytes: impl Into<Bytes>) {
+		self.buf.checkpoint(CheckpointData::Raw(bytes.into()));
+	}
+
+	/// Cleanly end the stream (`StreamEnd`).
+	pub fn end(self) {
+		self.buf.finish(Ok(()));
+	}
+
+	/// Terminate the stream with a typed or RPC error (`StreamThrown` / `StreamFailed`).
+	pub fn fail(self, error: E) {
+		self.buf.finish(Err(error));
+	}
+
+	/// Returns `true` if the consumer cancelled/dropped or the stream already ended.
+	pub fn is_closed(&self) -> bool {
+		self.buf.is_closed_for_producer()
+	}
+
+	/// Resolves immediately when the consumer cancels/drops, releases the owning capability,
+	/// or the stream ends.
+	pub async fn closed(&self) {
+		self.buf.wait_closed().await
+	}
+}
+
+impl<C: Send + 'static, T: Send + 'static, E: From<RpcError> + Send + 'static>
+	StreamSink<(C, T), E>
+{
+	/// Emit a cursor bookmark (`StreamCheckpoint`) without yielding a fake item.
+	/// Resolves `stream.ready()` and advances the client's `ResumableStream` cursor.
+	pub fn checkpoint(&self, cursor: C) {
+		self.buf.checkpoint(CheckpointData::Typed(Box::new(cursor)));
+	}
+}
+
+/// Producer-side keyed sink for `Overflow::Compact(N)` streams.
+pub struct KeyedStreamSink<K, T, E = RpcError>
+where
+	E: From<RpcError>,
+{
+	sink: StreamSink<T, E>,
+	_key: PhantomData<fn(K)>,
+}
+
+impl<K, T, E: From<RpcError>> Clone for KeyedStreamSink<K, T, E> {
+	fn clone(&self) -> Self {
+		Self {
+			sink: self.sink.clone(),
+			_key: PhantomData,
+		}
+	}
+}
+
+impl<K, T, E: From<RpcError>> fmt::Debug for KeyedStreamSink<K, T, E> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("KeyedStreamSink").finish_non_exhaustive()
+	}
+}
+
+impl<K, T, E> KeyedStreamSink<K, T, E>
+where
+	K: Eq + Hash + Send + Sync + 'static,
+	T: Send + 'static,
+	E: From<RpcError> + Send + 'static,
+{
+	/// Non-blocking keyed push into the `Overflow::Compact(N)` LVQ.
+	/// Updates `key` in place if already queued; lags with `RpcError::Lagged` if `> N` distinct keys.
+	pub fn push_keyed(&self, key: K, item: T) -> PushResult {
+		self.sink.buf.push_keyed(ArcKey::new(key), item)
+	}
+
+	pub async fn send(&self, item: T) -> Result<(), StreamClosed> {
+		self.sink.send(item).await
+	}
+
+	pub fn push(&self, item: T) -> PushResult {
+		self.sink.push(item)
+	}
+
+	pub fn ready(&self) {
+		self.sink.ready();
+	}
+
+	pub fn end(self) {
+		self.sink.end();
+	}
+
+	pub fn fail(self, error: E) {
+		self.sink.fail(error);
+	}
+
+	pub fn is_closed(&self) -> bool {
+		self.sink.is_closed()
+	}
+
+	pub async fn closed(&self) {
+		self.sink.closed().await
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Deterministic FIFO lock for sequential Stream::pull execution
+// ---------------------------------------------------------------------------
+
+struct FifoLockState {
+	locked: bool,
+	waiters: VecDeque<oneshot::Sender<()>>,
+}
+
+struct FifoLock {
+	state: Mutex<FifoLockState>,
+}
+
+impl FifoLock {
+	fn new() -> Arc<Self> {
+		Arc::new(Self {
+			state: Mutex::new(FifoLockState {
+				locked: false,
+				waiters: VecDeque::new(),
+			}),
+		})
+	}
+
+	fn acquire_sync(self: &Arc<Self>) -> impl Future<Output = FifoPermit> + Send + 'static {
+		let mut st = self.state.lock().expect("fifo lock");
+		let rx = if !st.locked {
+			st.locked = true;
+			None
+		} else {
+			let (tx, rx) = oneshot::channel();
+			st.waiters.push_back(tx);
+			Some(rx)
+		};
+		drop(st);
+		let lock = self.clone();
+		async move {
+			if let Some(rx) = rx {
+				let _ = rx.await;
+			}
+			FifoPermit { lock }
+		}
+	}
+
+	fn release(&self) {
+		let mut st = self.state.lock().expect("fifo lock");
+		while let Some(tx) = st.waiters.pop_front() {
+			if tx.send(()).is_ok() {
+				return;
+			}
+		}
+		st.locked = false;
+	}
+}
+
+struct FifoPermit {
+	lock: Arc<FifoLock>,
+}
+
+impl Drop for FifoPermit {
+	fn drop(&mut self) {
+		self.lock.release();
+	}
+}
+
+enum BatchPoll<T> {
+	Entry(BufferEntry<T>),
+	End,
+	None,
+}
+
+impl<T, E: From<RpcError>> StreamBuffer<T, E> {
+	fn try_next_for_batch(&self) -> BatchPoll<T> {
+		let mut st = self.state.lock().expect("stream buffer lock");
+		if let Some(entry) = st.pop_next() {
+			drop(st);
+			self.space_notify.notify_one();
+			return BatchPoll::Entry(entry);
+		}
+		if matches!(st.terminal, Some(TerminalOutcome::End)) {
+			st.terminal = None;
+			return BatchPoll::End;
+		}
+		if st.consumer_closed {
+			return BatchPoll::End;
+		}
+		BatchPoll::None
+	}
+}
+
+fn encode_checkpoint<T, E: From<RpcError>>(
+	buf: &StreamBuffer<T, E>,
+	cp: CheckpointData,
+) -> Result<Vec<u8>, HandlerError> {
+	match cp {
+		CheckpointData::Empty => Ok(Vec::new()),
+		CheckpointData::Raw(bytes) => Ok(bytes.to_vec()),
+		CheckpointData::Typed(val) => {
+			let enc = buf
+				.state
+				.lock()
+				.expect("stream buffer lock")
+				.cursor_encoder
+				.clone();
+			match enc {
+				Some(f) => {
+					let mut out = pds::Output::new();
+					f(val.as_ref(), &mut out).map_err(|e| HandlerError::Rpc(RpcError::Encode(e)))?;
+					Ok(out.into_inner())
+				}
+				None => Err(HandlerError::Rpc(RpcError::Protocol(
+					"typed checkpoint sent on a stream without a cursor encoder".to_owned(),
+				))),
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Built-in StreamCapServer (implements generated bifrostlink::Stream)
+// ---------------------------------------------------------------------------
+
+struct StreamCapServer<T, E>
+where
+	E: From<RpcError>,
+{
+	buf: Arc<StreamBuffer<T, E>>,
+	pull_lock: Arc<FifoLock>,
+	sticky_terminal: Arc<Mutex<Option<Result<(), WireError>>>>,
+	encode_item: Arc<dyn Fn(&T, &mut EncodeOutput) -> pds::Result<()> + Send + Sync>,
+	encode_err: fn(E) -> HandlerError,
+}
+
+impl<T, E> StreamCapServer<T, E>
+where
+	T: Send + 'static,
+	E: From<RpcError> + Send + 'static,
+{
+	fn new(
+		buf: Arc<StreamBuffer<T, E>>,
+		encode_item: Arc<dyn Fn(&T, &mut EncodeOutput) -> pds::Result<()> + Send + Sync>,
+		encode_err: fn(E) -> HandlerError,
+	) -> Self {
+		Self {
+			buf,
+			pull_lock: FifoLock::new(),
+			sticky_terminal: Arc::new(Mutex::new(None)),
+			encode_item,
+			encode_err,
+		}
+	}
+}
+
+impl<T, E: From<RpcError>> Drop for StreamCapServer<T, E> {
+	fn drop(&mut self) {
+		self.buf.close_consumer();
+	}
+}
+
+impl<T, E> DynCapServer for StreamCapServer<T, E>
+where
+	T: Send + 'static,
+	E: From<RpcError> + Send + 'static,
+{
+	fn interface_id(&self) -> u32 {
+		wire_stream::INTERFACE_ID
+	}
+
+	fn interface_name(&self) -> &'static str {
+		wire_stream::INTERFACE_NAME
+	}
+
+	fn on_release(&self) {
+		self.buf.close_consumer();
+	}
+
+	fn on_revoke(&self, reason: &WireError) {
+		*self.sticky_terminal.lock().expect("sticky_terminal lock") = Some(Err(reason.clone()));
+		self.buf.revoke_consumer(reason.clone());
+	}
+
+	fn method_flags(&self, method: u32) -> Option<CapMethodFlags> {
+		if method == wire_stream::method::PULL {
+			Some(CapMethodFlags::Request {
+				cancel: true,
+				bulk: true,
 			})
-		}
-
-		async fn stream_of_streams(
-			&self,
-			_from: u32,
-			groups: u64,
-			per_group: u64,
-			sink: ResponseSink<test::LabeledStream>,
-		) -> Result<(), streamer::stream_of_streams::Error> {
-			for g in 0..groups {
-				let start = g * per_group;
-				let item = test::LabeledStream {
-					label: format!("group-{g}"),
-					values: InputStream::from_iter(start..start + per_group),
-				};
-				if sink.send(item).await.is_err() {
-					return Ok(());
-				}
-			}
-			Ok(())
+		} else {
+			None
 		}
 	}
 
-	#[cfg(not(madsim))]
-	#[tokio::test]
-	async fn three_level_typed_errors_and_upcasts() {
-		let (a, b) = linked();
-		errors::Server::register_endpoints(ErrorsServer, &b);
-		let client = errors::Client::new(a.remote(2));
+	fn dispatch_request(
+		&self,
+		method: u32,
+		call: DynCall,
+	) -> BoxFuture<'static, Result<crate::rpc::Encoded, HandlerError>> {
+		if method != wire_stream::method::PULL {
+			return Box::pin(async { Err(HandlerError::Rpc(RpcError::UnknownMethod)) });
+		}
+		let req = match call.decode(wire_pull::request::deserialize_bytes) {
+			Ok(r) => r,
+			Err(e) => return Box::pin(async move { Err(e) }),
+		};
+		let max = req.max;
+		if max == 0 {
+			return Box::pin(async {
+				Err(HandlerError::Rpc(RpcError::Protocol(
+					"Stream::pull max must be > 0".to_owned(),
+				)))
+			});
+		}
+		let permit_fut = self.pull_lock.acquire_sync();
+		let buf = self.buf.clone();
+		let sticky = self.sticky_terminal.clone();
+		let encode_item = self.encode_item.clone();
+		let encode_err = self.encode_err;
 
-		assert_eq!(client.ok_or_service_err(0).await.unwrap(), 42);
+		Box::pin(async move {
+			let _permit = permit_fut.await;
 
-		let err = client.ok_or_service_err(1).await.unwrap_err();
-		assert!(matches!(err, errors::Error::Denied(Denied {})), "{err:?}");
-		assert_eq!(err.to_string(), "access denied");
+			if let Some(prev) = sticky.lock().expect("sticky_terminal lock").as_ref() {
+				return match prev {
+					Ok(()) => {
+						let batch = StreamBatch {
+							steps: vec![StreamStep::End],
+						};
+						call.encode(|out| stream_batch::serialize_bytes(&batch, out))
+					}
+					Err(w) => Err(wire_error_to_handler_error(w.clone())),
+				};
+			}
 
-		let err = client.ok_or_service_err(2).await.unwrap_err();
-		assert!(
-			matches!(&err, errors::Error::IoFailed(IoFailed { message }) if message == "disk full"),
-			"{err:?}"
+			let first = match buf.next_entry().await {
+				Ok(entry) => entry,
+				Err(TerminalOutcome::End) => {
+					*sticky.lock().expect("sticky_terminal lock") = Some(Ok(()));
+					let batch = StreamBatch {
+						steps: vec![StreamStep::End],
+					};
+					return call.encode(|out| stream_batch::serialize_bytes(&batch, out));
+				}
+				Err(TerminalOutcome::Lagged) => {
+					let err = HandlerError::Rpc(RpcError::Lagged);
+					*sticky.lock().expect("sticky_terminal lock") =
+						Some(Err(err.to_wire_error()));
+					return Err(err);
+				}
+				Err(TerminalOutcome::Err(e)) => {
+					let err = (encode_err)(e);
+					*sticky.lock().expect("sticky_terminal lock") =
+						Some(Err(err.to_wire_error()));
+					return Err(err);
+				}
+				Err(TerminalOutcome::Wire(w)) => {
+					*sticky.lock().expect("sticky_terminal lock") = Some(Err(w.clone()));
+					return Err(wire_error_to_handler_error(w));
+				}
+			};
+
+			let mut encode_err_slot: Option<HandlerError> = None;
+			let encoded = call.encode(|out| {
+				let mut steps = Vec::new();
+				let mut item_count: u32 = 0;
+				let mut total_bytes: usize = 0;
+
+				let push_entry = |entry: BufferEntry<T>,
+				                  out: &mut EncodeOutput,
+				                  steps: &mut Vec<StreamStep>,
+				                  item_count: &mut u32,
+				                  total_bytes: &mut usize,
+				                  err_slot: &mut Option<HandlerError>|
+				 -> pds::Result<()> {
+					match entry {
+						BufferEntry::Item(item) => {
+							let bytes = out.sink_mut().sub_encode(|o| encode_item(&item, o))?;
+							*total_bytes += bytes.len();
+							*item_count += 1;
+							steps.push(StreamStep::Item(bytes));
+						}
+						BufferEntry::Checkpoint(cp) => match encode_checkpoint(&buf, cp) {
+							Ok(bytes) => {
+								*total_bytes += bytes.len();
+								steps.push(StreamStep::Checkpoint(bytes));
+							}
+							Err(e) => {
+								*err_slot = Some(e);
+								return Err(pds::Error::InvalidValue);
+							}
+						},
+					}
+					Ok(())
+				};
+
+				push_entry(
+					first,
+					out,
+					&mut steps,
+					&mut item_count,
+					&mut total_bytes,
+					&mut encode_err_slot,
+				)?;
+
+				while item_count < max && total_bytes < STREAM_BATCH_MAX_BYTES {
+					match buf.try_next_for_batch() {
+						BatchPoll::Entry(entry) => {
+							push_entry(
+								entry,
+								out,
+								&mut steps,
+								&mut item_count,
+								&mut total_bytes,
+								&mut encode_err_slot,
+							)?;
+						}
+						BatchPoll::End => {
+							*sticky.lock().expect("sticky_terminal lock") = Some(Ok(()));
+							steps.push(StreamStep::End);
+							break;
+						}
+						BatchPoll::None => break,
+					}
+				}
+
+				let batch = StreamBatch { steps };
+				stream_batch::serialize_bytes(&batch, out)
+			});
+
+			if let Some(e) = encode_err_slot {
+				return Err(e);
+			}
+			encoded
+		})
+	}
+
+	fn dispatch_notification(&self, _method: u32, _call: DynCall) -> BoxFuture<'static, ()> {
+		Box::pin(async {})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Unified Stream<T, E>
+// ---------------------------------------------------------------------------
+
+pub(crate) enum StreamPoll<T, E> {
+	Item(T),
+	Checkpoint(Bytes),
+	End,
+	Disconnected,
+	Lagged,
+	Err(E),
+}
+
+enum DecodedStep<T> {
+	Item(T),
+	Checkpoint(Bytes),
+	End,
+}
+
+enum StreamPullErr<E> {
+	Disconnected,
+	Lagged,
+	Typed(E),
+}
+
+impl<E: From<RpcError>> From<RpcError> for StreamPullErr<E> {
+	fn from(e: RpcError) -> Self {
+		match e {
+			RpcError::Disconnected => Self::Disconnected,
+			RpcError::Lagged => Self::Lagged,
+			other => Self::Typed(other.into()),
+		}
+	}
+}
+
+struct ActiveCapStream<T: Send + 'static, E: From<RpcError> + Send + 'static> {
+	handle: CapHandle,
+	window: u32,
+	decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync>,
+	decode_err: Arc<dyn Fn(u32, String, String, Bytes) -> E + Send + Sync>,
+	buffered: VecDeque<DecodedStep<T>>,
+	in_flight: VecDeque<(u32, Promised<Vec<DecodedStep<T>>, StreamPullErr<E>>)>,
+	in_flight_max: u32,
+	ended: bool,
+}
+
+impl<T, E> ActiveCapStream<T, E>
+where
+	T: Send + 'static,
+	E: From<RpcError> + Send + 'static,
+{
+	fn new(
+		handle: CapHandle,
+		window: u32,
+		decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync>,
+		decode_err: Arc<dyn Fn(u32, String, String, Bytes) -> E + Send + Sync>,
+		eager_start: bool,
+	) -> Self {
+		let mut me = Self {
+			handle,
+			window: window.max(1),
+			decode_item,
+			decode_err,
+			buffered: VecDeque::new(),
+			in_flight: VecDeque::new(),
+			in_flight_max: 0,
+			ended: false,
+		};
+		if eager_start {
+			if me.window == 1 {
+				me.issue_pull(1);
+			} else {
+				me.maybe_refill();
+			}
+		}
+		me
+	}
+
+	fn issue_pull(&mut self, max: u32) {
+		if self.ended {
+			return;
+		}
+		let max = max.max(1);
+		let req = wire_pull::Request { max };
+		let decode_item = self.decode_item.clone();
+		let decode_err = self.decode_err.clone();
+		let fut = self.handle.__request_bulk_dyn(
+			wire_stream::method::PULL,
+			move |out| wire_pull::request::serialize_bytes(&req, out),
+			move |input| {
+				let batch = stream_batch::deserialize_bytes(input)?;
+				let ctx = input.backing().decode_context().clone();
+				let mut steps = Vec::with_capacity(batch.steps.len());
+				for step in batch.steps {
+					match step {
+						StreamStep::Item(bytes) => {
+							let item = ctx
+								.clone()
+								.decode(&Bytes::from(bytes), |sub| decode_item(sub))?;
+							steps.push(DecodedStep::Item(item));
+						}
+						StreamStep::Checkpoint(bytes) => {
+							steps.push(DecodedStep::Checkpoint(Bytes::from(bytes)));
+						}
+						StreamStep::End => {
+							steps.push(DecodedStep::End);
+						}
+					}
+				}
+				Ok(steps)
+			},
+			move |id, name, message, body| StreamPullErr::Typed(decode_err(id, name, message, body)),
 		);
-		assert_eq!(err.to_string(), "io failed: disk full");
+		self.in_flight_max = self.in_flight_max.saturating_add(max);
+		self.in_flight.push_back((max, fut));
+	}
 
-		// Panic on server yields RpcError::Internal instead of hanging
-		let err = client.ok_or_service_err(9).await.unwrap_err();
-		assert!(
-			matches!(&err, errors::Error::Rpc(RpcError::Internal(m)) if m.contains("panicked")),
-			"{err:?}"
-		);
+	fn maybe_refill(&mut self) {
+		if self.ended {
+			return;
+		}
+		if self.window == 1 {
+			if self.buffered.is_empty() && self.in_flight.is_empty() {
+				self.issue_pull(1);
+			}
+			return;
+		}
+		let batch_max = (self.window / 2).max(1);
+		while self.in_flight.len() < 2
+			&& (self.buffered.len() as u32).saturating_add(self.in_flight_max) <= self.window / 2
+		{
+			self.issue_pull(batch_max);
+		}
+		if self.buffered.is_empty() && self.in_flight.is_empty() {
+			self.issue_pull(batch_max);
+		}
+	}
 
-		// Method-level throws(NotFound) plus inherited protocol & service errors
-		let err = client.lookup(0).await.unwrap_err();
-		assert!(
-			matches!(&err, errors::lookup::Error::NotFound(NotFound { key: 0 })),
-			"{err:?}"
-		);
-		assert_eq!(err.to_string(), "not found: 0");
+	fn poll_step(&mut self, cx: &mut Context<'_>) -> Poll<StreamPoll<T, E>> {
+		loop {
+			if let Some(step) = self.buffered.pop_front() {
+				return match step {
+					DecodedStep::Item(v) => {
+						if self.window > 1 {
+							self.maybe_refill();
+						}
+						Poll::Ready(StreamPoll::Item(v))
+					}
+					DecodedStep::Checkpoint(cursor) => {
+						if self.window > 1 {
+							self.maybe_refill();
+						}
+						Poll::Ready(StreamPoll::Checkpoint(cursor))
+					}
+					DecodedStep::End => {
+						self.ended = true;
+						self.in_flight.clear();
+						self.in_flight_max = 0;
+						Poll::Ready(StreamPoll::End)
+					}
+				};
+			}
 
-		let err = client.lookup(1).await.unwrap_err();
-		assert!(matches!(err, errors::lookup::Error::Denied(_)), "{err:?}");
+			if self.ended {
+				return Poll::Ready(StreamPoll::End);
+			}
 
-		let err = client.lookup(2).await.unwrap_err();
-		assert!(matches!(err, errors::lookup::Error::IoFailed(_)), "{err:?}");
+			self.maybe_refill();
 
-		assert_eq!(client.lookup(5).await.unwrap(), 50);
+			let Some((_, front)) = self.in_flight.front_mut() else {
+				return Poll::Ready(StreamPoll::End);
+			};
+			match Pin::new(front).poll(cx) {
+				Poll::Pending => return Poll::Pending,
+				Poll::Ready(Ok(steps)) => {
+					let (max, _) = self.in_flight.pop_front().expect("front exists");
+					self.in_flight_max = self.in_flight_max.saturating_sub(max);
+					if steps.is_empty() {
+						continue;
+					}
+					self.buffered.extend(steps);
+				}
+				Poll::Ready(Err(err)) => {
+					self.ended = true;
+					self.in_flight.clear();
+					self.in_flight_max = 0;
+					return match err {
+						StreamPullErr::Disconnected => Poll::Ready(StreamPoll::Disconnected),
+						StreamPullErr::Lagged => Poll::Ready(StreamPoll::Lagged),
+						StreamPullErr::Typed(e) => Poll::Ready(StreamPoll::Err(e)),
+					};
+				}
+			}
+		}
+	}
 
-		// UnknownError forward-compatibility: call `unknown_err` using a decoder that doesn't know FutureError
-		let unknown_res: Result<u64, test::Error> = a
-			.remote(2)
-			.__request(
-				errors::SERVICE_ID,
-				errors::method::UNKNOWN_ERR,
-				|_| Ok(()),
-				|_| Ok(0),
-				test::Error::__from_thrown,
-			)
-			.await;
-		match unknown_res.unwrap_err() {
-			test::Error::Rpc(RpcError::UnknownError {
+	fn cancel(&mut self) {
+		self.ended = true;
+		self.buffered.clear();
+		self.in_flight.clear();
+		self.in_flight_max = 0;
+	}
+}
+
+enum StreamInner<T: Send + 'static, E: From<RpcError> + Send + 'static> {
+	Active(Box<ActiveCapStream<T, E>>),
+	LazyCap {
+		handle: CapHandle,
+		window: u32,
+		decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync>,
+		decode_err: Arc<dyn Fn(u32, String, String, Bytes) -> E + Send + Sync>,
+	},
+	Local {
+		buf: Arc<StreamBuffer<T, E>>,
+		exported: AtomicBool,
+		notified: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+		handle: OnceLock<CapHandle>,
+	},
+	Failed(Option<E>),
+	Done,
+}
+
+/// Unified first-class BifrostLink stream capability (iterator => T).
+pub struct Stream<T: Send + 'static, E: From<RpcError> + Send + 'static = RpcError>
+{
+	inner: StreamInner<T, E>,
+	peeked: Option<T>,
+	is_ready: bool,
+	last_checkpoint: Option<Bytes>,
+}
+
+impl<T: Send + 'static, E: From<RpcError> + Send + 'static> fmt::Debug for Stream<T, E> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("Stream").finish_non_exhaustive()
+	}
+}
+
+impl<T: Send + 'static, E: From<RpcError> + Send + 'static> Drop for Stream<T, E> {
+	fn drop(&mut self) {
+		self.cancel_inner();
+	}
+}
+
+impl<T: Send + 'static, E: From<RpcError> + Send + 'static> Stream<T, E> {
+	fn cancel_inner(&mut self) {
+		match &mut self.inner {
+			StreamInner::Active(active) => {
+				active.cancel();
+			}
+			StreamInner::Local { buf, exported, .. } => {
+				if !exported.load(Ordering::Acquire) {
+					buf.close_consumer();
+				}
+			}
+			StreamInner::LazyCap { .. } | StreamInner::Failed(_) | StreamInner::Done => {}
+		}
+		self.inner = StreamInner::Done;
+	}
+
+	/// Explicitly cancel the stream and release its underlying capability.
+	pub fn cancel(&mut self) {
+		self.cancel_inner();
+	}
+}
+
+impl<T, E> Stream<T, E>
+where
+	T: Send + 'static,
+	E: From<RpcError> + Send + 'static,
+{
+	pub fn channel() -> (Self, StreamSink<T, E>) {
+		let buf = StreamBuffer::new(Overflow::Block, false);
+		let sink = StreamSink { buf: buf.clone() };
+		let stream = Self {
+			inner: StreamInner::Local {
+				buf,
+				exported: AtomicBool::new(false),
+				notified: None,
+				handle: OnceLock::new(),
+			},
+			peeked: None,
+			is_ready: false,
+			last_checkpoint: None,
+		};
+		(stream, sink)
+	}
+
+	pub fn channel_with_overflow(policy: Overflow) -> (Self, StreamSink<T, E>) {
+		let buf = StreamBuffer::new(policy, true);
+		let sink = StreamSink { buf: buf.clone() };
+		let stream = Self {
+			inner: StreamInner::Local {
+				buf,
+				exported: AtomicBool::new(false),
+				notified: None,
+				handle: OnceLock::new(),
+			},
+			peeked: None,
+			is_ready: false,
+			last_checkpoint: None,
+		};
+		(stream, sink)
+	}
+
+	pub fn keyed_channel<K: Eq + Hash + Send + Sync + 'static>(
+		max_keys: usize,
+	) -> (Self, KeyedStreamSink<K, T, E>) {
+		let buf = StreamBuffer::new(Overflow::Compact(max_keys), true);
+		let sink = KeyedStreamSink {
+			sink: StreamSink { buf: buf.clone() },
+			_key: PhantomData,
+		};
+		let stream = Self {
+			inner: StreamInner::Local {
+				buf,
+				exported: AtomicBool::new(false),
+				notified: None,
+				handle: OnceLock::new(),
+			},
+			peeked: None,
+			is_ready: false,
+			last_checkpoint: None,
+		};
+		(stream, sink)
+	}
+
+	pub fn from_stream<S>(source: S) -> Self
+	where
+		S: FuturesStream<Item = Result<T, E>> + Send + 'static,
+	{
+		let (stream, sink) = Self::channel();
+		let buf = match &stream.inner {
+			StreamInner::Local { buf, .. } => buf.clone(),
+			_ => unreachable!(),
+		};
+		if let Ok(rt) = tokio::runtime::Handle::try_current() {
+			let task = rt.spawn(async move {
+				let mut source = Box::pin(source);
+				while let Some(item) = source.next().await {
+					match item {
+						Ok(v) => {
+							if sink.send(v).await.is_err() {
+								return;
+							}
+						}
+						Err(e) => {
+							sink.fail(e);
+							return;
+						}
+					}
+				}
+				sink.end();
+			});
+			buf.set_drain_abort(task.abort_handle());
+		}
+		stream
+	}
+
+	pub fn from_values<S>(source: S) -> Self
+	where
+		S: FuturesStream<Item = T> + Send + 'static,
+	{
+		Self::from_stream(source.map(Ok))
+	}
+
+	pub fn from_iter<I>(iter: I) -> Self
+	where
+		I: IntoIterator<Item = T>,
+		I::IntoIter: Send + 'static,
+	{
+		Self::from_values(futures::stream::iter(iter))
+	}
+
+	pub fn empty() -> Self {
+		let (stream, sink) = Self::channel();
+		sink.end();
+		stream
+	}
+
+	pub fn failed(error: E) -> Self {
+		Self {
+			inner: StreamInner::Failed(Some(error)),
+			peeked: None,
+			is_ready: false,
+			last_checkpoint: None,
+		}
+	}
+
+	pub fn from_watch(mut rx: tokio::sync::watch::Receiver<T>) -> Self
+	where
+		T: Clone + Send + Sync + 'static,
+	{
+		let (stream, sink) = Self::channel_with_overflow(Overflow::Conflate);
+		let initial = rx.borrow_and_update().clone();
+		let _ = sink.push(initial);
+		let buf = match &stream.inner {
+			StreamInner::Local { buf, .. } => buf.clone(),
+			_ => unreachable!(),
+		};
+		if let Ok(rt) = tokio::runtime::Handle::try_current() {
+			let task = rt.spawn(async move {
+				loop {
+					tokio::select! {
+						biased;
+						_ = sink.closed() => return,
+						changed = rx.changed() => {
+							if changed.is_err() {
+								sink.end();
+								return;
+							}
+							let val = rx.borrow_and_update().clone();
+							if sink.push(val) == PushResult::Closed {
+								return;
+							}
+						}
+					}
+				}
+			});
+			buf.set_drain_abort(task.abort_handle());
+		}
+		stream
+	}
+
+	pub(crate) fn from_active_cap(
+		handle: CapHandle,
+		window: u32,
+		decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync>,
+		decode_err: Arc<dyn Fn(u32, String, String, Bytes) -> E + Send + Sync>,
+	) -> Self {
+		Self {
+			inner: StreamInner::Active(Box::new(ActiveCapStream::new(
+				handle,
+				window,
+				decode_item,
+				decode_err,
+				true,
+			))),
+			peeked: None,
+			is_ready: false,
+			last_checkpoint: None,
+		}
+	}
+
+	pub(crate) fn from_lazy_cap(
+		handle: CapHandle,
+		window: u32,
+		decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync>,
+		decode_err: Arc<dyn Fn(u32, String, String, Bytes) -> E + Send + Sync>,
+	) -> Self {
+		Self {
+			inner: StreamInner::LazyCap {
+				handle,
+				window: window.max(1),
+				decode_item,
+				decode_err,
+			},
+			peeked: None,
+			is_ready: false,
+			last_checkpoint: None,
+		}
+	}
+
+	#[doc(hidden)]
+	pub fn __from_handle(
+		handle: CapHandle,
+		decode: impl Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync + 'static,
+	) -> Self
+	where
+		E: From<RpcError>,
+	{
+		Self::from_lazy_cap(
+			handle,
+			DEFAULT_STREAM_WINDOW,
+			Arc::new(decode),
+			Arc::new(|id, name, message, body| {
+				RpcError::UnknownError {
+					id,
+					name,
+					message,
+					body,
+				}
+				.into()
+			}),
+		)
+	}
+
+	#[doc(hidden)]
+	pub fn __from_promised_handle(
+		handle: CapHandle,
+		decode: impl Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync + 'static,
+	) -> Self
+	where
+		E: From<RpcError>,
+	{
+		Self::__from_handle(handle, decode)
+	}
+
+	#[doc(hidden)]
+	pub fn __with_default_overflow(self, policy: Overflow) -> Self {
+		if let StreamInner::Local { buf, .. } = &self.inner {
+			let mut st = buf.state.lock().expect("stream buffer lock");
+			st.apply_default_overflow(policy);
+		}
+		self
+	}
+
+	#[doc(hidden)]
+	pub fn __with_coalesce(self, max_bytes: usize) -> Self
+	where
+		T: CoalesceItem,
+	{
+		if let StreamInner::Local { buf, .. } = &self.inner {
+			let mut st = buf.state.lock().expect("stream buffer lock");
+			st.coalesce_len = Some(T::byte_len);
+			st.coalesce_merge = Some(T::coalesce_into);
+			st.apply_default_overflow(Overflow::Coalesce(max_bytes));
+		}
+		self
+	}
+
+	#[doc(hidden)]
+	pub fn __with_cursor_encoder<C: Send + Sync + 'static>(
+		self,
+		encode: fn(&C, &mut pds::Output) -> pds::Result<()>,
+	) -> Self {
+		if let StreamInner::Local { buf, .. } = &self.inner {
+			let mut st = buf.state.lock().expect("stream buffer lock");
+			st.cursor_encoder = Some(Arc::new(move |val: &(dyn Any + 'static), out: &mut pds::Output| {
+				let cursor = val.downcast_ref::<C>().ok_or(pds::Error::InvalidValue)?;
+				encode(cursor, out)
+			}));
+		}
+		self
+	}
+
+	pub(crate) fn set_key_extractor(
+		self,
+		extractor: Arc<dyn Fn(&T) -> CompactAction + Send + Sync>,
+		max_keys: usize,
+	) -> Self {
+		if let StreamInner::Local { buf, .. } = &self.inner {
+			let mut st = buf.state.lock().expect("stream buffer lock");
+			if !st.explicit_policy {
+				st.policy = Overflow::Compact(max_keys);
+			}
+			st.key_extractor = Some(extractor);
+		}
+		self
+	}
+
+	#[doc(hidden)]
+	pub fn __into_server_handle(
+		mut self,
+		encode_item: impl Fn(&T, &mut EncodeOutput) -> pds::Result<()> + Send + Sync + 'static,
+		encode_err: fn(E) -> HandlerError,
+	) -> CapHandle {
+		match std::mem::replace(&mut self.inner, StreamInner::Done) {
+			StreamInner::Local {
+				buf,
+				exported,
+				handle,
+				..
+			} => {
+				exported.store(true, Ordering::Release);
+				handle
+					.get_or_init(|| {
+						let server: Arc<dyn DynCapServer> =
+							Arc::new(StreamCapServer::new(buf, Arc::new(encode_item), encode_err));
+						CapHandle::__local(server, Arc::new(()) as Arc<dyn Any + Send + Sync>)
+					})
+					.clone()
+			}
+			StreamInner::LazyCap { handle, .. } => handle,
+			StreamInner::Active(active) => active.handle,
+			StreamInner::Failed(err) => {
+				let (s, sink) = Stream::<T, E>::channel();
+				if let Some(e) = err {
+					sink.fail(e);
+				} else {
+					sink.end();
+				}
+				s.__into_server_handle(encode_item, encode_err)
+			}
+			StreamInner::Done => {
+				let (s, sink) = Stream::<T, E>::channel();
+				sink.end();
+				s.__into_server_handle(encode_item, encode_err)
+			}
+		}
+	}
+
+	#[doc(hidden)]
+	pub fn __handle(&self) -> &CapHandle {
+		match &self.inner {
+			StreamInner::LazyCap { handle, .. } => handle,
+			StreamInner::Active(active) => &active.handle,
+			StreamInner::Local { handle, .. } => handle
+				.get()
+				.expect("Stream::__handle() called before serialization"),
+			_ => panic!("Stream::__handle() called on a non-capability stream"),
+		}
+	}
+
+	fn activate_if_lazy(&mut self) {
+		if matches!(self.inner, StreamInner::LazyCap { .. }) {
+			let StreamInner::LazyCap {
+				handle,
+				window,
+				decode_item,
+				decode_err,
+			} = std::mem::replace(&mut self.inner, StreamInner::Done)
+			else {
+				unreachable!();
+			};
+			self.inner = StreamInner::Active(Box::new(ActiveCapStream::new(
+				handle,
+				window,
+				decode_item,
+				decode_err,
+				false,
+			)));
+		}
+	}
+
+	pub(crate) async fn next_or_checkpoint(&mut self) -> StreamPoll<T, E> {
+		self.next_poll().await
+	}
+
+	pub(crate) async fn next_poll(&mut self) -> StreamPoll<T, E> {
+		if let Some(item) = self.peeked.take() {
+			return StreamPoll::Item(item);
+		}
+		self.activate_if_lazy();
+		match &mut self.inner {
+			StreamInner::Active(active) => {
+				let poll = std::future::poll_fn(|cx| active.poll_step(cx)).await;
+				match poll {
+					StreamPoll::Item(v) => {
+						self.is_ready = true;
+						StreamPoll::Item(v)
+					}
+					StreamPoll::Checkpoint(b) => {
+						self.is_ready = true;
+						self.last_checkpoint = Some(b.clone());
+						StreamPoll::Checkpoint(b)
+					}
+					StreamPoll::End => {
+						self.is_ready = true;
+						self.inner = StreamInner::Done;
+						StreamPoll::End
+					}
+					StreamPoll::Disconnected => {
+						self.is_ready = true;
+						self.inner = StreamInner::Done;
+						StreamPoll::Disconnected
+					}
+					StreamPoll::Lagged => {
+						self.is_ready = true;
+						self.inner = StreamInner::Done;
+						StreamPoll::Lagged
+					}
+					StreamPoll::Err(e) => {
+						self.is_ready = true;
+						self.inner = StreamInner::Done;
+						StreamPoll::Err(e)
+					}
+				}
+			}
+			StreamInner::Local { buf, .. } => match buf.next_entry().await {
+				Ok(BufferEntry::Item(v)) => {
+					self.is_ready = true;
+					StreamPoll::Item(v)
+				}
+				Ok(BufferEntry::Checkpoint(cp)) => {
+					self.is_ready = true;
+					match encode_checkpoint(buf, cp) {
+						Ok(bytes) => {
+							let b = Bytes::from(bytes);
+							self.last_checkpoint = Some(b.clone());
+							StreamPoll::Checkpoint(b)
+						}
+						Err(_) => StreamPoll::Checkpoint(Bytes::new()),
+					}
+				}
+				Err(TerminalOutcome::End) => {
+					self.is_ready = true;
+					self.inner = StreamInner::Done;
+					StreamPoll::End
+				}
+				Err(TerminalOutcome::Lagged) => {
+					self.is_ready = true;
+					self.inner = StreamInner::Done;
+					StreamPoll::Lagged
+				}
+				Err(TerminalOutcome::Err(e)) => {
+					self.is_ready = true;
+					self.inner = StreamInner::Done;
+					StreamPoll::Err(e)
+				}
+				Err(TerminalOutcome::Wire(w)) => {
+					self.is_ready = true;
+					self.inner = StreamInner::Done;
+					StreamPoll::Err(crate::error::wire_error_to_rpc_error(&w).into())
+				}
+			},
+			StreamInner::Failed(slot) => {
+				let err = slot.take();
+				self.is_ready = true;
+				self.inner = StreamInner::Done;
+				match err {
+					Some(e) => StreamPoll::Err(e),
+					None => StreamPoll::End,
+				}
+			}
+			StreamInner::Done => StreamPoll::End,
+			StreamInner::LazyCap { .. } => unreachable!(),
+		}
+	}
+
+	pub async fn ready(&mut self) -> Result<(), E> {
+		if self.is_ready {
+			return Ok(());
+		}
+		match self.next_poll().await {
+			StreamPoll::Item(v) => {
+				self.peeked = Some(v);
+				Ok(())
+			}
+			StreamPoll::Checkpoint(_) | StreamPoll::End => Ok(()),
+			StreamPoll::Disconnected => Err(RpcError::Disconnected.into()),
+			StreamPoll::Lagged => Err(RpcError::Lagged.into()),
+			StreamPoll::Err(e) => Err(e),
+		}
+	}
+
+	pub async fn next(&mut self) -> Option<Result<T, E>> {
+		loop {
+			match self.next_poll().await {
+				StreamPoll::Item(v) => return Some(Ok(v)),
+				StreamPoll::Checkpoint(_) => continue,
+				StreamPoll::End => return None,
+				StreamPoll::Disconnected => return Some(Err(RpcError::Disconnected.into())),
+				StreamPoll::Lagged => return Some(Err(RpcError::Lagged.into())),
+				StreamPoll::Err(e) => return Some(Err(e)),
+			}
+		}
+	}
+}
+
+impl<T: Send + 'static, E: From<RpcError> + Send + 'static> Unpin for Stream<T, E> {}
+
+impl<T, E> FuturesStream for Stream<T, E>
+where
+	T: Send + 'static,
+	E: From<RpcError> + Send + 'static,
+{
+	type Item = Result<T, E>;
+
+	fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+		let me = self.get_mut();
+		if let Some(item) = me.peeked.take() {
+			return Poll::Ready(Some(Ok(item)));
+		}
+		me.activate_if_lazy();
+		loop {
+			match &mut me.inner {
+				StreamInner::Active(active) => match active.poll_step(cx) {
+					Poll::Pending => return Poll::Pending,
+					Poll::Ready(StreamPoll::Item(v)) => {
+						me.is_ready = true;
+						return Poll::Ready(Some(Ok(v)));
+					}
+					Poll::Ready(StreamPoll::Checkpoint(b)) => {
+						me.is_ready = true;
+						me.last_checkpoint = Some(b);
+						continue;
+					}
+					Poll::Ready(StreamPoll::End) => {
+						me.is_ready = true;
+						me.inner = StreamInner::Done;
+						return Poll::Ready(None);
+					}
+					Poll::Ready(StreamPoll::Disconnected) => {
+						me.is_ready = true;
+						me.inner = StreamInner::Done;
+						return Poll::Ready(Some(Err(RpcError::Disconnected.into())));
+					}
+					Poll::Ready(StreamPoll::Lagged) => {
+						me.is_ready = true;
+						me.inner = StreamInner::Done;
+						return Poll::Ready(Some(Err(RpcError::Lagged.into())));
+					}
+					Poll::Ready(StreamPoll::Err(e)) => {
+						me.is_ready = true;
+						me.inner = StreamInner::Done;
+						return Poll::Ready(Some(Err(e)));
+					}
+				},
+				StreamInner::Local { buf, notified, .. } => loop {
+					{
+						let mut st = buf.state.lock().expect("stream buffer lock");
+						if let Some(entry) = st.pop_next() {
+							drop(st);
+							*notified = None;
+							buf.space_notify.notify_one();
+							match entry {
+								BufferEntry::Item(item) => {
+									me.is_ready = true;
+									return Poll::Ready(Some(Ok(item)));
+								}
+								BufferEntry::Checkpoint(cp) => {
+									me.is_ready = true;
+									if let Ok(b) = encode_checkpoint(buf, cp) {
+										me.last_checkpoint = Some(Bytes::from(b));
+									}
+									continue;
+								}
+							}
+						}
+						if let Some(term) = st.terminal.take() {
+							drop(st);
+							*notified = None;
+							me.is_ready = true;
+							me.inner = StreamInner::Done;
+							return match term {
+								TerminalOutcome::End => Poll::Ready(None),
+								TerminalOutcome::Lagged => {
+									Poll::Ready(Some(Err(RpcError::Lagged.into())))
+								}
+								TerminalOutcome::Err(e) => Poll::Ready(Some(Err(e))),
+								TerminalOutcome::Wire(w) => Poll::Ready(Some(Err(crate::error::wire_error_to_rpc_error(&w).into()))),
+							};
+						}
+						if st.consumer_closed {
+							drop(st);
+							*notified = None;
+							me.inner = StreamInner::Done;
+							return Poll::Ready(None);
+						}
+					}
+					let fut = notified
+						.get_or_insert_with(|| Box::pin(buf.item_notify.clone().notified_owned()));
+					match fut.as_mut().poll(cx) {
+						Poll::Ready(()) => {
+							*notified = None;
+						}
+						Poll::Pending => return Poll::Pending,
+					}
+				},
+				StreamInner::Failed(slot) => {
+					let err = slot.take();
+					me.is_ready = true;
+					me.inner = StreamInner::Done;
+					return Poll::Ready(err.map(Err));
+				}
+				StreamInner::Done => return Poll::Ready(None),
+				StreamInner::LazyCap { .. } => unreachable!(),
+			}
+		}
+	}
+}
+
+pub mod wire {
+	use std::any::Any;
+	use std::sync::Arc;
+	use std::sync::atomic::Ordering;
+
+	use super::{DEFAULT_STREAM_WINDOW, Stream, StreamCapServer, StreamInner};
+	use crate::cap::{self, CapHandle, DynCapServer};
+	use crate::context::{DecodeBacking, DecodeInput, EncodeOutput, EncodeSink};
+	use crate::error::{HandlerError, RpcError};
+	use crate::pds::{Backing, Error, Input, Output, Result};
+
+	pub fn serialize<T, S>(
+		stream: &Stream<T, RpcError>,
+		output: &mut Output<S>,
+		encode_item: impl Fn(&T, &mut EncodeOutput) -> Result<()> + Send + Sync + 'static,
+	) -> Result<()>
+	where
+		T: Send + 'static,
+		S: EncodeSink,
+	{
+		let handle = match &stream.inner {
+			StreamInner::Local {
+				buf,
+				exported,
+				handle,
+				..
+			} => {
+				exported.store(true, Ordering::Release);
+				handle
+					.get_or_init(|| {
+						let server: Arc<dyn DynCapServer> = Arc::new(StreamCapServer::new(
+							buf.clone(),
+							Arc::new(encode_item),
+							HandlerError::Rpc,
+						));
+						CapHandle::__local(server, Arc::new(()) as Arc<dyn Any + Send + Sync>)
+					})
+					.clone()
+			}
+			StreamInner::LazyCap { handle, .. } => handle.clone(),
+			StreamInner::Done | StreamInner::Failed(_) | StreamInner::Active(_) => {
+				return Err(Error::InvalidValue);
+			}
+		};
+		cap::wire::serialize(&handle, output)
+	}
+
+	pub fn deserialize<T, B>(
+		input: &mut Input<'static, B>,
+		decode_item: impl Fn(&mut DecodeInput) -> Result<T> + Send + Sync + 'static,
+	) -> Result<Stream<T, RpcError>>
+	where
+		T: Send + 'static,
+		B: Backing<'static> + DecodeBacking,
+	{
+		let handle = cap::wire::deserialize(input)?;
+		Ok(Stream::from_lazy_cap(
+			handle,
+			DEFAULT_STREAM_WINDOW,
+			Arc::new(decode_item),
+			Arc::new(|id, name, message, body| RpcError::UnknownError {
 				id,
 				name,
 				message,
 				body,
-			}) => {
-				assert_eq!(id, FutureError::ERROR_ID);
-				assert_eq!(name, FutureError::ERROR_NAME);
-				assert!(message.contains("v2 detail"), "{message}");
-				assert!(!body.is_empty());
-			}
-			other => panic!("expected UnknownError, got {other:?}"),
-		}
-
-		// UnknownMethod on a known service
-		let unknown_method: Result<u64, test::Error> = a
-			.remote(2)
-			.__request(
-				errors::SERVICE_ID,
-				999,
-				|_| Ok(()),
-				|_| Ok(0),
-				test::Error::__from_thrown,
-			)
-			.await;
-		assert!(matches!(
-			unknown_method.unwrap_err(),
-			test::Error::Rpc(RpcError::UnknownMethod)
-		));
-
-		// NotStreaming when calling unary endpoint as stream
-		let mut bad_stream = a.remote(2).__request_stream(
-			errors::SERVICE_ID,
-			errors::method::LOOKUP,
-			|_| Ok(()),
-			|_| Ok(0u64),
-			test::Error::__from_thrown,
-		);
-		let first = bad_stream.next().await.unwrap();
-		assert!(matches!(
-			first.unwrap_err(),
-			test::Error::Rpc(RpcError::NotStreaming)
-		));
+			}),
+		))
 	}
 
-	#[cfg(madsim)]
-	#[tokio::test]
-	async fn output_stream_multi_item_and_credit_backpressure() {
-		let (a, b) = linked();
-		let server = StreamerServer::default();
-		let sent_count = server.sent_count.clone();
-		streamer::Server::register_endpoints(server, &b);
-
-		// 1. Larger than default window (32) -> exercises credit replenishment
-		let client = streamer::Client::new(a.remote(2));
-		let mut stream = client.range(120, None);
-		let mut got = Vec::new();
-		while let Some(item) = timeout(WAIT, stream.next()).await.unwrap() {
-			got.push(item.expect("item"));
-		}
-		assert_eq!(got, (0..120u64).collect::<Vec<_>>());
-
-		// 2. Small window (4): server pauses once window is exhausted until client reads
-		sent_count.store(0, Ordering::SeqCst);
-		let small = client.clone().with_stream_window(4);
-		let mut stream = small.range(20, None);
-		sleep(Duration::from_millis(50)).await;
-		assert_eq!(
-			sent_count.load(Ordering::SeqCst),
-			4,
-			"server should pause after exhausting 4 credits"
-		);
-		let mut got = Vec::new();
-		while let Some(item) = timeout(WAIT, stream.next()).await.unwrap() {
-			got.push(item.expect("item"));
-		}
-		assert_eq!(got, (0..20u64).collect::<Vec<_>>());
-	}
-
-	#[cfg(madsim)]
-	#[tokio::test]
-	async fn output_stream_throws_mid_stream_and_on_cancel_and_disconnect() {
-		let (a, b) = linked();
-		let (cancel_tx, cancel_rx) = oneshot::channel();
-		let server = StreamerServer {
-			sent_count: Arc::new(AtomicUsize::new(0)),
-			cancelled: Arc::new(std::sync::Mutex::new(Some(cancel_tx))),
-		};
-		streamer::Server::register_endpoints(server, &b);
-		let client = streamer::Client::new(a.remote(2));
-
-		// Mid-stream typed error after 3 items
-		let mut stream = client.range(10, Some(3));
-		assert_eq!(
-			timeout(WAIT, stream.next())
-				.await
-				.unwrap()
-				.unwrap()
-				.unwrap(),
-			0
-		);
-		assert_eq!(
-			timeout(WAIT, stream.next())
-				.await
-				.unwrap()
-				.unwrap()
-				.unwrap(),
-			1
-		);
-		assert_eq!(
-			timeout(WAIT, stream.next())
-				.await
-				.unwrap()
-				.unwrap()
-				.unwrap(),
-			2
-		);
-		let err = timeout(WAIT, stream.next())
-			.await
-			.unwrap()
-			.unwrap()
-			.unwrap_err();
-		assert!(
-			matches!(err, streamer::range::Error::NotFound(NotFound { key: 3 })),
-			"{err:?}"
-		);
-		assert!(timeout(WAIT, stream.next()).await.unwrap().is_none());
-
-		// Early drop cancels remote server
-		let small = client.clone().with_stream_window(2);
-		let mut stream = small.range(10_000, None);
-		assert_eq!(
-			timeout(WAIT, stream.next())
-				.await
-				.unwrap()
-				.unwrap()
-				.unwrap(),
-			0
-		);
-		drop(stream);
-		// Server either saw sink.send Err(StreamClosed) or task was aborted; let's verify another call still works
-		let _ = timeout(Duration::from_millis(200), cancel_rx).await;
-
-		// Disconnect mid-stream yields RpcError::Disconnected
-		let mut stream = small.range(10_000, None);
-		assert_eq!(
-			timeout(WAIT, stream.next())
-				.await
-				.unwrap()
-				.unwrap()
-				.unwrap(),
-			0
-		);
-		a.remove_direct(2);
-		let mut saw_disconnected = false;
-		while let Some(item) = timeout(WAIT, stream.next()).await.unwrap() {
-			if let Err(streamer::range::Error::Rpc(RpcError::Disconnected)) = item {
-				saw_disconnected = true;
-				break;
-			}
-		}
-		assert!(saw_disconnected, "expected Disconnected error after unlink");
-	}
-
-	#[cfg(madsim)]
-	#[tokio::test]
-	async fn input_stream_and_bidirectional_streaming() {
-		let (a, b) = linked();
-		streamer::Server::register_endpoints(StreamerServer::default(), &b);
-		let client = streamer::Client::new(a.remote(2));
-
-		// 1. Finite iterator input stream
-		let total = timeout(WAIT, client.sum(InputStream::from_iter(1..=100u64)))
-			.await
-			.unwrap()
-			.unwrap();
-		assert_eq!(total, 5050);
-
-		// 2. Empty input stream
-		let total = timeout(WAIT, client.sum(InputStream::empty()))
-			.await
-			.unwrap()
-			.unwrap();
-		assert_eq!(total, 0);
-
-		// 3. Interactive channel + abort
-		let (tx, rx) = InputStream::channel(4);
-		let call = tokio::spawn({
-			let client = client.clone();
-			async move { client.sum(rx).await }
-		});
-		tx.send(10).await.unwrap();
-		tx.send(20).await.unwrap();
-		tx.abort("client gave up").await;
-		let err = timeout(WAIT, call).await.unwrap().unwrap().unwrap_err();
-		assert!(
-			matches!(&err, streamer::Error::IoFailed(IoFailed { message }) if message.contains("client gave up")),
-			"{err:?}"
-		);
-
-		// 4. Early server rejection without reading InputStream
-		let (_tx, rx) = InputStream::channel(4);
-		let err = timeout(WAIT, client.reject_early(rx))
-			.await
-			.unwrap()
-			.unwrap_err();
-		assert!(
-			matches!(
-				err,
-				streamer::reject_early::Error::NotFound(NotFound { key: 404 })
-			),
-			"{err:?}"
-		);
-
-		// 5. Bidirectional streaming (lockstep send -> receive)
-		let (tx, rx) = InputStream::channel(4);
-		let mut out = client.echo_stream(rx);
-		for i in 1..=10u64 {
-			tx.send(i).await.unwrap();
-			let echoed = timeout(WAIT, out.next()).await.unwrap().unwrap().unwrap();
-			assert_eq!(echoed, i * 2);
-		}
-		drop(tx);
-		assert!(timeout(WAIT, out.next()).await.unwrap().is_none());
-	}
-
-	#[cfg(madsim)]
-	#[tokio::test]
-	async fn output_stream_crosses_two_hops() {
-		let a = Rpc::<TestConfig>::new(1);
-		let hub = Rpc::<TestConfig>::new(2);
-		let b = Rpc::<TestConfig>::new(3);
-		streamer::Server::register_endpoints(StreamerServer::default(), &b);
-		link(&a, &hub);
-		link(&hub, &b);
-		timeout(WAIT, a.wait_for_connection_to(3))
-			.await
-			.unwrap()
-			.ok()
-			.unwrap();
-
-		let client = streamer::Client::new(a.remote(3)).with_stream_window(4);
-		let mut stream = client.range(50, None);
-		let mut got = Vec::new();
-		while let Some(item) = timeout(WAIT, stream.next()).await.unwrap() {
-			got.push(item.expect("item"));
-		}
-		assert_eq!(got, (0..50u64).collect::<Vec<_>>());
-	}
-
-	#[tokio::test]
-	async fn local_input_stream_abort_error_type() {
-		let (tx, mut rx) = InputStream::<u64>::channel(2);
-		tx.send(7).await.unwrap();
-		tx.abort("stopped").await;
-		assert_eq!(rx.next().await.unwrap().unwrap(), 7);
-		assert!(matches!(
-			rx.next().await.unwrap().unwrap_err(),
-			StreamError::Aborted(ref s) if s == "stopped"
-		));
-	}
-
-	#[cfg(madsim)]
-	#[tokio::test]
-	async fn nested_response_iterators_work_in_unary_and_streaming_responses() {
-		let (a, b) = linked();
-		streamer::Server::register_endpoints(StreamerServer::default(), &b);
-		let client = streamer::Client::new(a.remote(2));
-
-		// 1. Nested iterator inside a unary response struct
-		let mut labeled = timeout(WAIT, client.labeled_stream("hello".into(), 10))
-			.await
-			.unwrap()
-			.unwrap();
-		assert_eq!(labeled.label, "hello");
-		let mut got = Vec::new();
-		while let Some(v) = timeout(WAIT, labeled.values.next()).await.unwrap() {
-			got.push(v.unwrap());
-		}
-		assert_eq!(got, (0..10u64).collect::<Vec<_>>());
-
-		// 2. Nested iterator inside items of a top-level streaming response
-		let mut outer = client.stream_of_streams(3, 4);
-		let mut groups = Vec::new();
-		while let Some(item) = timeout(WAIT, outer.next()).await.unwrap() {
-			let mut item = item.unwrap();
-			let mut vals = Vec::new();
-			while let Some(v) = timeout(WAIT, item.values.next()).await.unwrap() {
-				vals.push(v.unwrap());
-			}
-			groups.push((item.label, vals));
-		}
-		assert_eq!(
-			groups,
-			vec![
-				("group-0".to_owned(), vec![0, 1, 2, 3]),
-				("group-1".to_owned(), vec![4, 5, 6, 7]),
-				("group-2".to_owned(), vec![8, 9, 10, 11]),
-			]
-		);
+	pub fn size_of<T: Send + 'static>(_stream: &Stream<T, RpcError>) -> usize {
+		5
 	}
 }

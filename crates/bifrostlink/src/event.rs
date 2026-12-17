@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use crate::{
+	cap::CapId,
 	connection::{ConnectionEnding, ConnectionMessage},
+	generated::WireError,
 	outbox::{Lane, Outbox},
 	packet::{OutgoingMessage, RequestId},
 	pipe::rendezvous::{Message, Token},
@@ -21,6 +23,7 @@ pub enum RootEvent<Address> {
 
 	Send {
 		out: OutgoingMessage<Address>,
+		lane: Lane,
 		rid: Option<RequestId>,
 		resources: Vec<ResourceId>,
 	},
@@ -28,12 +31,6 @@ pub enum RootEvent<Address> {
 	CancelRequest {
 		to: Address,
 		rid: RequestId,
-	},
-
-	GrantStreamCredit {
-		to: Address,
-		rid: RequestId,
-		credits: u32,
 	},
 
 	Forget(Address),
@@ -65,6 +62,16 @@ pub enum RootEvent<Address> {
 	PipeSettled {
 		peer: Address,
 		id: ResourceId,
+	},
+	CapRevokeExported {
+		holder: Address,
+		id: Option<CapId>,
+		resume_id: Option<Vec<u8>>,
+		reason: WireError,
+	},
+	GraceExpire {
+		holder: Address,
+		resume_id: Vec<u8>,
 	},
 }
 macro_rules! fr {

@@ -6,7 +6,7 @@ import {
 	assertStringIncludes,
 } from '@std/assert';
 import { RpcError } from './error.ts';
-import { Channel } from './iterator.ts';
+import { Stream } from './stream_cap.ts';
 import { link, node, sleep, test, unlink, within } from './testing/mod.ts';
 
 function closeAll(...rpcs: { close(): void }[]) {
@@ -107,16 +107,6 @@ Deno.test('typed errors across protocol, service, method, and unknown errors', a
 	);
 	assertEquals(um.code, 'unknown_method');
 
-	// NotStreaming on unary endpoint
-	const badStream = a.remote(2).requestStream(
-		test.Errors.SERVICE_ID,
-		test.Errors.method.lookup,
-		() => {},
-		() => 0n,
-	);
-	const ns = await assertRejects(() => within(badStream.next()), RpcError);
-	assertEquals(ns.code, 'not_streaming');
-
 	closeAll(a, b);
 });
 
@@ -162,9 +152,9 @@ Deno.test('output streams, credit backpressure, mid-stream errors, and cancellat
 		labeled_stream(_from, { label, count }) {
 			return {
 				label,
-				values: (async function* () {
+				values: Stream.from((async function* () {
 					for (let i = 0n; i < count; i++) yield i;
-				})(),
+				})()),
 			};
 		},
 		async *stream_of_streams(_from, { groups, per_group }) {
@@ -172,9 +162,9 @@ Deno.test('output streams, credit backpressure, mid-stream errors, and cancellat
 				const start = g * per_group;
 				yield {
 					label: `group-${g}`,
-					values: (async function* () {
+					values: Stream.from((async function* () {
 						for (let i = 0n; i < per_group; i++) yield start + i;
-					})(),
+					})()),
 				};
 			}
 		},
@@ -281,9 +271,9 @@ Deno.test('input streams and bidirectional streaming in TypeScript', async () =>
 		labeled_stream(_from, { label, count }) {
 			return {
 				label,
-				values: (async function* () {
+				values: Stream.from((async function* () {
 					for (let i = 0n; i < count; i++) yield i;
-				})(),
+				})()),
 			};
 		},
 		async *stream_of_streams(_from, { groups, per_group }) {
@@ -291,9 +281,9 @@ Deno.test('input streams and bidirectional streaming in TypeScript', async () =>
 				const start = g * per_group;
 				yield {
 					label: `group-${g}`,
-					values: (async function* () {
+					values: Stream.from((async function* () {
 						for (let i = 0n; i < per_group; i++) yield start + i;
-					})(),
+					})()),
 				};
 			}
 		},
@@ -308,14 +298,17 @@ Deno.test('input streams and bidirectional streaming in TypeScript', async () =>
 			yield i;
 		}
 	}
-	assertEquals(await within(client.sum({ values: nums(50n) })), 1275n);
+	assertEquals(
+		await within(client.sum({ values: Stream.from(nums(50n)) })),
+		1275n,
+	);
 
-	// 2. Interactive Channel with abort
-	const ch = new Channel<bigint>();
+	// 2. Interactive StreamSink with fail
+	const [ch, chSink] = Stream.channel<bigint>();
 	const sumPromise = client.sum({ values: ch });
-	ch.push(10n);
-	ch.push(20n);
-	ch.abort('user aborted');
+	await chSink.send(10n);
+	await chSink.send(20n);
+	chSink.fail(new Error('user aborted'));
 	const abortedErr = await assertRejects(
 		() => within(sumPromise),
 		test.IoFailed.Error,
@@ -323,15 +316,15 @@ Deno.test('input streams and bidirectional streaming in TypeScript', async () =>
 	assertStringIncludes(abortedErr.data.message, 'user aborted');
 
 	// 3. Bidirectional streaming in lockstep
-	const bidiIn = new Channel<bigint>();
+	const [bidiIn, bidiSink] = Stream.channel<bigint>();
 	const bidiOut = client.echo_stream({ values: bidiIn });
 	for (let i = 1n; i <= 10n; i++) {
-		bidiIn.push(i);
+		await bidiSink.send(i);
 		const step = await within(bidiOut.next());
 		assertEquals(step.done, false);
 		assertEquals(step.value, i * 2n);
 	}
-	bidiIn.close();
+	bidiSink.end();
 	const end = await within(bidiOut.next());
 	assertEquals(end.done, true);
 

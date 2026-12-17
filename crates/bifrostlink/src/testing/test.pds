@@ -1,6 +1,6 @@
 import("specializer:bytes", u8, bool, varu32, varu64);
-import("specializer:protodef", container, union, array, option, pstring);
-import("specializer:bifrostlink", resource, pipe, iterator);
+import("specializer:protodef", container, union, array, option, pstring, buffer);
+import("specializer:bifrostlink", resource, pipe, iterator, watch, collection);
 
 namespace(test) {
 	@display("access denied")
@@ -14,6 +14,11 @@ namespace(test) {
 	@display("not found: {key}")
 	error(NotFound) {
 		field(key) => varu64;
+	};
+
+	@display("no grant: {grant}")
+	error(NoGrant) {
+		field(grant) => pstring(Count: varu32);
 	};
 
 	error(FutureError) {
@@ -209,5 +214,38 @@ namespace(test) {
 		request(stream_counters, id: 6) {
 			field(count) => varu64;
 		} => iterator => Counter;
+
+		request(create_session, id: 7) {
+			field(name) => pstring(Count: varu32);
+		} => Session;
+	};
+
+	interface(Session, resume) {
+		throws(NoGrant);
+		throws(IoFailed);
+
+		request(ping, id: 1, cancel: true) {
+			field(n) => varu64;
+		} => varu64;
+
+		request(config, id: 2) {} => watch(resume) => pstring(Count: varu32);
+
+		request(items, id: 3) {} => collection(Key: pstring(Count: varu32), resume) => varu64;
+
+		request(events, id: 4) {} => iterator(window: 4, overflow: lag(4), resume: varu64) => pstring(Count: varu32);
+
+		request(output, id: 5) {} => iterator(window: 4, overflow: coalesce(16), resume: varu64) => buffer(Count: varu32);
+
+		request(log, id: 6) {} => iterator(resume: varu64) => pstring(Count: varu32);
+
+		request(attach_pipe, id: 7) {
+			field(detached) => bool;
+		} => pipe;
+
+		request(slow_op, id: 8, cancel: true) {
+			field(id) => varu64;
+		} => varu64;
+
+		request(compacted, id: 9) {} => iterator(window: 2, overflow: compact(4)) => pstring(Count: varu32);
 	};
 };

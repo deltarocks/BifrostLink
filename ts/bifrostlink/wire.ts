@@ -1,7 +1,7 @@
 import * as caps from './cap.ts';
-import * as iterators from './iterator.ts';
 import * as pipes from './pipe/mod.ts';
 import * as resources from './resource.ts';
+import * as streams from './stream_cap.ts';
 
 export const cap = {
 	serialize: caps.serialize,
@@ -22,8 +22,20 @@ export const pipe = {
 	size_of: pipes.size_of,
 };
 
-export const iterator = {
-	serialize: iterators.serialize,
-	deserialize: iterators.deserialize,
-	size_of: iterators.size_of,
+export const pipeReader = {
+	serialize: pipes.serializeReader,
+	deserialize: pipes.deserializeReader,
+	size_of: pipes.sizeOfReader,
+};
+
+export const pipeWriter = {
+	serialize: pipes.serializeWriter,
+	deserialize: pipes.deserializeWriter,
+	size_of: pipes.sizeOfWriter,
+};
+
+export const stream = {
+	serialize: streams.serialize,
+	deserialize: streams.deserialize,
+	size_of: streams.size_of,
 };

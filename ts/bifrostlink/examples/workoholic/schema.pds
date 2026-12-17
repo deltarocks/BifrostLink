@@ -1,0 +1,147 @@
+import("specializer:bytes", u8, u16be, bool, varu32, varu64);
+import("specializer:protodef", container, union, array, pstring, buffer);
+import("specializer:bifrostlink", pipe, iterator, watch, collection);
+
+namespace(workoholic) {
+	@display("missing grants: {grants:?}")
+	error(NoGrant) {
+		field(grants) => array(Count: varu32) => pstring(Count: varu32);
+	};
+
+	@display("not found: {name}")
+	error(NotFound) {
+		field(name) => pstring(Count: varu32);
+	};
+
+	def(Sidebar) {
+		export;
+	} => container {
+		field(workspaces) => array(Count: varu32) => pstring(Count: varu32);
+		field(active) => pstring(Count: varu32);
+	};
+
+	def(EnvInfo) {
+		export;
+	} => container {
+		field(branch) => pstring(Count: varu32);
+		field(dirty) => bool;
+	};
+
+	def(AgentInfo) {
+		export;
+	} => container {
+		field(name) => pstring(Count: varu32);
+		field(status) => pstring(Count: varu32);
+	};
+
+	def(DirEntry) {
+		export;
+	} => container {
+		field(is_dir) => bool;
+		field(size) => varu64;
+	};
+
+	def(AgentEvent) {
+		export;
+	} => container {
+		field(kind) => pstring(Count: varu32);
+		field(text) => pstring(Count: varu32);
+	};
+
+	def(TermSize) {
+		export;
+	} => container {
+		field(cols) => u16be;
+		field(rows) => u16be;
+	};
+
+	def(DocState) {
+		export;
+	} => container {
+		field(dirty) => bool;
+		field(read_only) => bool;
+		field(revision) => varu64;
+	};
+
+	def(SyncFrame) {
+		export;
+	} => union(Tag: u8) {
+		variant(full_state, match: 0) => pstring(Count: varu32);
+		variant(patch, match: 1) => pstring(Count: varu32);
+	};
+
+	service(Office) {
+		throws(NoGrant);
+
+		request(sidebar, id: 1) {} => watch(resume) => Sidebar;
+
+		request(attach, id: 2) {
+			field(workspace_id) => pstring(Count: varu32);
+			throws(NotFound);
+		} => Workspace;
+
+		request(synced_store, id: 3) {
+			field(store_id) => pstring(Count: varu32);
+		} => iterator(overflow: lag(16), resume: varu64) => SyncFrame;
+	};
+
+	interface(Workspace, resume) {
+		throws(NoGrant);
+
+		request(environment, id: 1) {} => watch(resume) => EnvInfo;
+
+		request(agents, id: 2) {} => collection(Key: pstring(Count: varu32), resume) => AgentInfo;
+
+		request(tree, id: 3) {
+			field(dir) => pstring(Count: varu32);
+		} => collection(Key: pstring(Count: varu32), resume) => DirEntry;
+
+		request(build_log, id: 4) {} => iterator(resume: varu32) => pstring(Count: varu32);
+
+		request(agent_events, id: 5) {
+			field(agent_id) => pstring(Count: varu32);
+		} => iterator(overflow: lag(8), resume: varu32) => AgentEvent;
+
+		request(open_document, id: 6) {
+			field(path) => pstring(Count: varu32);
+		} => Document;
+
+		request(open_terminal, id: 7) {
+			field(id) => pstring(Count: varu32);
+		} => Terminal;
+
+		request(open_display, id: 8) {
+			field(id) => pstring(Count: varu32);
+		} => Display;
+	};
+
+	interface(Terminal, resume) {
+		throws(NoGrant);
+
+		request(output, id: 1) {} => iterator(overflow: coalesce(65536), resume: varu64) => buffer(Count: varu32);
+
+		request(size, id: 2) {} => watch(resume) => TermSize;
+
+		request(input, id: 3) {
+			field(data) => buffer(Count: varu32);
+		};
+	};
+
+	interface(Display) {
+		throws(NoGrant);
+
+		request(attach, id: 1) {} => pipe;
+	};
+
+	interface(Document, resume) {
+		throws(NoGrant);
+
+		request(state, id: 1) {} => watch(resume) => DocState;
+
+		request(events, id: 2) {} => iterator(overflow: lag(16), resume: varu64) => buffer(Count: varu32);
+
+		request(packet, id: 3) {
+			field(data) => buffer(Count: varu32);
+		};
+	};
+};

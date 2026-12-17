@@ -1,10 +1,10 @@
 use crate::cap::CapId;
 use crate::generated::bifrostlink::internal::{
-	SERVICE_ID, add_forwarded, cancel_request, cap_release, finish_promise, method, pipe_connected,
-	pipe_failed, pipe_join, pipe_join_failed, pipe_joined, pipe_leave, pipe_offer, pipe_release,
-	remove_forwarded, resource_dropped, stream_credit, update_forwarded,
+	SERVICE_ID, add_forwarded, cancel_request, cap_release, cap_revoke, cap_sync, finish_promise,
+	method, pipe_connected, pipe_failed, pipe_join, pipe_join_failed, pipe_joined, pipe_leave,
+	pipe_offer, pipe_release, remove_forwarded, resource_dropped, update_forwarded,
 };
-use crate::generated::{PipeFrame, TrackPromise};
+use crate::generated::{CapSyncEntry, CapSyncStatus, PipeFrame, TrackPromise, WireError};
 use crate::peer::CallTarget;
 use crate::pipe::rendezvous::{self, Message};
 use std::hash::Hash;
@@ -34,7 +34,7 @@ fn message<A: AddressT, T>(
 		&CallTarget::Service(SERVICE_ID),
 		method,
 		None,
-		None,
+		false,
 		TrackPromise::No,
 		&output.into_inner(),
 	)
@@ -94,7 +94,7 @@ pub(crate) fn remove_forwarded<A: AddressT>(
 		&CallTarget::Service(SERVICE_ID),
 		method::REMOVE_FORWARDED,
 		Some(rid),
-		None,
+		false,
 		TrackPromise::No,
 		&output.into_inner(),
 	)
@@ -110,23 +110,6 @@ pub(crate) fn cancel_request<A: AddressT>(to: &A, rid: &RequestId) -> OutgoingMe
 	)
 }
 
-pub(crate) fn stream_credit<A: AddressT>(
-	to: &A,
-	rid: &RequestId,
-	credits: u32,
-) -> OutgoingMessage<A> {
-	let value = stream_credit::Request {
-		rid: rid.clone(),
-		credits,
-	};
-	message(
-		to,
-		method::STREAM_CREDIT,
-		&value,
-		stream_credit::request::serialize,
-	)
-}
-
 pub(crate) fn cap_release<A: AddressT>(to: &A, id: CapId, count: u32) -> OutgoingMessage<A> {
 	let value = cap_release::Request { id, count };
 	message(
@@ -135,6 +118,51 @@ pub(crate) fn cap_release<A: AddressT>(to: &A, id: CapId, count: u32) -> Outgoin
 		&value,
 		cap_release::request::serialize,
 	)
+}
+
+pub(crate) fn cap_revoke<A: AddressT>(
+	to: &A,
+	id: CapId,
+	reason: WireError,
+) -> OutgoingMessage<A> {
+	let value = cap_revoke::Request { id, reason };
+	message(
+		to,
+		method::CAP_REVOKE,
+		&value,
+		cap_revoke::request::serialize,
+	)
+}
+
+pub(crate) fn cap_sync<A: AddressT>(
+	to: &A,
+	rid: &RequestId,
+	caps: Vec<CapSyncEntry>,
+) -> OutgoingMessage<A> {
+	let value = cap_sync::Request { caps };
+	let mut output = pds::Output::new();
+	cap_sync::request::serialize(&value, &mut output)
+		.expect("internal message should be encodable");
+	packet::request(
+		to,
+		&CallTarget::Service(SERVICE_ID),
+		method::CAP_SYNC,
+		Some(rid),
+		false,
+		TrackPromise::No,
+		&output.into_inner(),
+	)
+}
+
+pub(crate) fn encode_cap_sync_response(statuses: &[CapSyncStatus]) -> Vec<u8> {
+	let mut output = pds::Output::new();
+	cap_sync::response::serialize(&statuses.to_vec(), &mut output)
+		.expect("cap_sync response should be encodable");
+	output.into_inner()
+}
+
+pub(crate) fn decode_cap_sync_response(body: &Bytes) -> pds::Result<Vec<CapSyncStatus>> {
+	crate::decode_shared(body, cap_sync::response::deserialize)
 }
 
 pub(crate) fn finish_promise<A: AddressT>(to: &A, rid: &RequestId) -> OutgoingMessage<A> {
@@ -345,13 +373,16 @@ pub(crate) enum Incoming<A> {
 	CancelRequest {
 		rid: RequestId,
 	},
-	StreamCredit {
-		rid: RequestId,
-		credits: u32,
-	},
 	CapRelease {
 		id: CapId,
 		count: u32,
+	},
+	CapRevoke {
+		id: CapId,
+		reason: WireError,
+	},
+	CapSync {
+		caps: Vec<CapSyncEntry>,
 	},
 	FinishPromise {
 		rid: RequestId,
@@ -495,19 +526,23 @@ pub(crate) fn decode<A: AddressT>(method: u32, body: &Bytes) -> pds::Result<Inco
 			let r = crate::decode_shared(body, pipe_release::request::deserialize)?;
 			Incoming::Rendezvous(Message::Release { id: r.id })
 		}
-		method::STREAM_CREDIT => {
-			let r = crate::decode_shared(body, stream_credit::request::deserialize)?;
-			Incoming::StreamCredit {
-				rid: r.rid,
-				credits: r.credits,
-			}
-		}
 		method::CAP_RELEASE => {
 			let r = crate::decode_shared(body, cap_release::request::deserialize)?;
 			Incoming::CapRelease {
 				id: r.id,
 				count: r.count,
 			}
+		}
+		method::CAP_REVOKE => {
+			let r = crate::decode_shared(body, cap_revoke::request::deserialize)?;
+			Incoming::CapRevoke {
+				id: r.id,
+				reason: r.reason,
+			}
+		}
+		method::CAP_SYNC => {
+			let r = crate::decode_shared(body, cap_sync::request::deserialize)?;
+			Incoming::CapSync { caps: r.caps }
 		}
 		method::FINISH_PROMISE => {
 			let r = crate::decode_shared(body, finish_promise::request::deserialize)?;

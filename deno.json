@@ -16,13 +16,15 @@
 		"singleQuote": true,
 		"exclude": [
 			"ts/bifrostlink/generated",
-			"ts/bifrostlink/testing/generated"
+			"ts/bifrostlink/testing/generated",
+			"ts/bifrostlink/examples/workoholic/generated"
 		]
 	},
 	"lint": {
 		"exclude": [
 			"ts/bifrostlink/generated",
-			"ts/bifrostlink/testing/generated"
+			"ts/bifrostlink/testing/generated",
+			"ts/bifrostlink/examples/workoholic/generated"
 		]
 	},
 	"test": {
