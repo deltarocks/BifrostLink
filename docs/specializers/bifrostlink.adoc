@@ -19,6 +19,10 @@ namespace(remowt) {
 };
 ----
 
+The messages and errors of a service are roots of `rust::shared` and
+`ts::default` with the codec `bytes`, the forms the bifrostlink runtimes read,
+so a schema of services needs no `output` block.
+
 A `request` answers with the type after `=>` (nothing for none), a
 `notification` never answers. The block of either holds the fields of a
 protodef `container`, so the schema declares or imports `container`. Every method needs an

@@ -28,7 +28,7 @@ def_native(void) {
 };
 @specializer bifrostlink::pipe
 def_native(pipe);
-def(Holder) => container {
+output() { repr(rust::default) { codec(bytes) { def(Holder); }; }; repr(ts::default) { codec(bytes) { def(Holder); }; }; }; def(Holder) => container {
 	field(io) => pipe;
 	field(tag) => u8;
 };

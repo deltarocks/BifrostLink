@@ -27,7 +27,7 @@ def(result) {
 	type(Err);
 	names_target;
 } => raw_result(Ok: Ok, Err: Err, Tag: u8);
-def(Holder) => container {
+output() { repr(rust::default) { codec(bytes) { def(Holder); }; }; repr(ts::default) { codec(bytes) { def(Holder); }; }; }; def(Holder) => container {
 	field(outcome) => result(Ok: u16, Err: u8);
 };
 "#;

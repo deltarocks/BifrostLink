@@ -920,6 +920,12 @@ fn interface(
 		export function size_of(_0: Ty): number {
 			return $cap_rt.size_of(_0.__handle());
 		}
+
+		export {
+			deserialize as deserialize_bytes,
+			serialize as serialize_bytes,
+			size_of as size_of_bytes,
+		};
 	};
 
 	output.insert(

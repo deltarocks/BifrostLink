@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use pds2_core::ast::{Attributes, Block, Ident, Item, ItemArgs, Path, Statement, Value};
 use pds2_core::definition::{LowerCtx, Lowered};
+use pds2_core::specializer::{RustShared, TsDefault, output_root};
+use pds2_specializer_bytes::Bytes;
 
 use super::{Method, MethodKind, ServiceData};
 use crate::error::{ThrowsEntry, parse_throws_args};
@@ -16,11 +18,11 @@ fn item(head: &str, arg: &str, block: Block) -> Item {
 		.build()
 }
 
-fn exported() -> Block {
-	Block {
-		statements: vec![Statement::simple(vec![Value::new_simple_item("export")])],
-		..Default::default()
-	}
+pub(crate) fn message_reprs() -> [(&'static str, &'static str, &'static str); 2] {
+	[
+		output_root::<Bytes, RustShared>(),
+		output_root::<Bytes, TsDefault>(),
+	]
 }
 
 fn check_shadowing(value: &Value) -> Result<()> {
@@ -123,6 +125,7 @@ pub fn lower(
 	let mut service_throws: Vec<ThrowsEntry> = Vec::new();
 	let mut seen = BTreeSet::new();
 	let mut ids: BTreeMap<u32, Ident> = BTreeMap::new();
+	let mut messages: Vec<Path> = Vec::new();
 	for statement in statements {
 		let (attrs, method_item, chain) = statement
 			.pop_item()
@@ -236,12 +239,14 @@ pub fn lower(
 			None
 		} else {
 			defs.push(Statement::simple(
-				std::iter::once(Value::Item(item("def", "Response", exported())))
+				std::iter::once(Value::Item(item("def", "Response", Block::default())))
 					.chain(response_chain)
 					.collect(),
 			));
+			messages.push(path("Response"));
 			Some(path("Response"))
 		};
+		messages.push(path("Request"));
 		methods.push(Method {
 			name: method.clone(),
 			id,
@@ -263,6 +268,7 @@ pub fn lower(
 		});
 	}
 	ensure!(!methods.is_empty(), "{kind_label} {name} has no methods");
+	lowered.push(Statement::implied_output(&message_reprs(), &messages));
 
 	let full_name = logical_ns
 		.iter()

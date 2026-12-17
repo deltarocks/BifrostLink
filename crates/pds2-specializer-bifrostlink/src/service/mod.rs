@@ -13,7 +13,7 @@ use sha3::{Digest, Sha3_256};
 
 use crate::error::{ErrorCatalog, ResolvedError, ThrowsData, ThrowsEntry, merge_errors};
 
-mod lower;
+pub(crate) mod lower;
 mod rust;
 mod typescript;
 

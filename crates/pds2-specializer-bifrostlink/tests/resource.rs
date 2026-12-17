@@ -18,7 +18,7 @@ def_native(container) {
 def_native(resource) {
 	type(Value);
 };
-def(Holder) => container {
+output() { repr(rust::default) { codec(bytes) { def(Holder); }; }; repr(ts::default) { codec(bytes) { def(Holder); }; }; }; def(Holder) => container {
 	field(handle) => resource => u8;
 	field(tag) => u8;
 };
@@ -71,7 +71,7 @@ fn typescript_resources_go_through_the_runtime() {
 		"import { type Input, type Output, type Resource, resource } from \"../pds.ts\";",
 		"resource.serialize(_0, output);",
 		"return resource.adopt(id, payload);",
-		"return resource.id_size(_0) + pds$u8.size_of(_0.value);",
+		"return resource.id_size(_0) + pds$u8.size_of_bytes(_0.value);",
 	] {
 		assert!(
 			resource.contains(expected),

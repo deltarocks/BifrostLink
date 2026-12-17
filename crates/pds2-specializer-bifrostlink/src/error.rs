@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use genco::prelude::*;
-use pds2_core::ast::{Attributes, Block, Ident, Item, ItemArgs, Path, Statement, Value};
+use pds2_core::ast::{Attributes, Ident, Item, ItemArgs, Path, Statement, Value};
 use pds2_core::definition::{Definition, DefinitionUse, ExtraModule, LowerCtx, Lowered};
 use pds2_core::generator::GeneratorOutput;
 use pds2_core::generator::naming::{self, Case};
@@ -232,13 +232,6 @@ pub fn merge_errors(
 	Ok((out, changed))
 }
 
-fn exported() -> Block {
-	Block {
-		statements: vec![Statement::simple(vec![Value::new_simple_item("export")])],
-		..Default::default()
-	}
-}
-
 fn parse_display_template(template: &str, fields: &[String]) -> Result<Vec<DisplayPart>> {
 	let mut parts = Vec::new();
 	let mut lit = String::new();
@@ -443,15 +436,18 @@ impl Definition for ErrorDef {
 		};
 		let def_item = Item::simple_builder("def")
 			.argsb(ItemArgs::builder().arg(Value::new_simple_item(name.as_str())))
-			.block(exported())
 			.build();
 		let container_item = Item::simple_builder("container").block(block).build();
 		let stmt = Statement {
 			attributes,
 			items: vec![Value::Item(def_item), Value::Item(container_item)],
 		};
+		let output = Statement::implied_output(
+			&crate::service::lower::message_reprs(),
+			std::slice::from_ref(&path),
+		);
 		Ok(Lowered {
-			statements: vec![stmt],
+			statements: vec![stmt, output],
 			data: Box::new(ErrorData {
 				name,
 				namespace: ctx.namespace.to_vec(),

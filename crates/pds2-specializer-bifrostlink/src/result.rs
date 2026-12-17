@@ -8,8 +8,9 @@ use pds2_core::lang::{JavaScript, js};
 use pds2_core::mir::{self, Construction};
 use pds2_core::specializer::eval::{Target, Val};
 use pds2_core::specializer::{
-	BoxCost, Embed, Names, NativeCodegen, NativeCodegenCtx, NativeLayout, SlotVisitor, pds_io,
-	specialization_use, visit_specialization,
+	BoxCost, CodecCx, Embed, FunctionCodegen, Names, StructCodegen, TsCx, NativeLayout, SlotVisitor,
+	specialization_use, visit_specialization, RustRepr, RustCx, RustCodecCx, RustWireCodec,
+	TsCodecCx, TsDefault, TsWireCodec,
 };
 use pds2_specializer_bytes::{Encoder, Encoding, Input};
 
@@ -25,7 +26,7 @@ impl NativeLayout for ResultNative {
 	}
 }
 
-impl NativeCodegen<Rust> for ResultNative {
+impl<R: RustRepr> StructCodegen<Rust, R> for ResultNative {
 	fn inline_ty(
 		&self,
 		id: TypeId,
@@ -38,17 +39,41 @@ impl NativeCodegen<Rust> for ResultNative {
 		let err = names.slot_ty(id, &Ident::new(ERR), err);
 		Some(quote!(::core::result::Result<$ok, $err>))
 	}
-	fn generate(&self, ctx: &NativeCodegenCtx<Rust>) -> Result<rust::Tokens> {
-		let ok_use = ctx.specialization_use(OK).context("result ok type")?;
-		let err_use = ctx.specialization_use(ERR).context("result err type")?;
+	fn declare(&self, ctx: &RustCx) -> Result<rust::Tokens> {
+		self.declaration(ctx)
+	}
+}
+
+impl<R: RustRepr, C: RustWireCodec<R>> FunctionCodegen<Rust, C, R> for ResultNative {
+	fn functions(&self, ctx: &RustCx) -> Result<rust::Tokens> {
+		self.codec_functions(&ctx.of_codec::<C, R>())
+	}
+}
+
+impl ResultNative {
+	fn declaration(&self, ctx: &RustCx) -> Result<rust::Tokens> {
+		let ok_use = ctx.core.specialization_use(OK).context("result ok type")?;
+		let err_use = ctx.core.specialization_use(ERR).context("result err type")?;
 		let (ok, err) = (ok_use.target, err_use.target);
 		let (ok_slot, err_slot) = (Ident::new(OK), Ident::new(ERR));
-		let tag = ctx.specialization("Tag")?;
-		let read_ok = ctx.slot_new(&ok_slot, quote!($(ctx.deserialize_call(ok_use))?));
-		let read_err = ctx.slot_new(&err_slot, quote!($(ctx.deserialize_call(err_use))?));
-		let (pinput, poutput, presult) = pds_io();
+		ctx.core.specialization("Tag")?;
+		Ok(quote! {
+			$((ctx.code.args_struct)())
+
+			pub type Ty = ::core::result::Result<$(ctx.core.slot_ty(&ok_slot, ok)), $(ctx.core.slot_ty(&err_slot, err))>;
+		})
+	}
+	fn codec_functions(&self, ctx: &RustCodecCx) -> Result<rust::Tokens> {
+		let ok_use = ctx.core.specialization_use(OK).context("result ok type")?;
+		let err_use = ctx.core.specialization_use(ERR).context("result err type")?;
+		let (ok, err) = (ok_use.target, err_use.target);
+		let (ok_slot, err_slot) = (Ident::new(OK), Ident::new(ERR));
+		let tag = ctx.core.specialization("Tag")?;
+		let read_ok = ctx.core.slot_new(&ok_slot, quote!($(ctx.deserialize_call(ok_use))?));
+		let read_err = ctx.core.slot_new(&err_slot, quote!($(ctx.deserialize_call(err_use))?));
+		let (pinput, poutput, presult) = ctx.io();
 		let (pinput, poutput, presult) = (&pinput, &poutput, &presult);
-		let names = ctx.names;
+		let names = ctx.core.names;
 		let wrap = |variant: &str, value: rust::Tokens| {
 			let inner = layout::call(quote!(::core::result::Result::$variant), vec![value]);
 			layout::call(quote!(::core::result::Result::Ok), vec![inner])
@@ -67,7 +92,7 @@ impl NativeCodegen<Rust> for ResultNative {
 			layout::arm(
 				quote!(_),
 				vec![],
-				quote!(::core::result::Result::Err($(ctx.runtime("Error"))::InvalidValue)),
+				quote!(::core::result::Result::Err($(ctx.core.runtime("Error"))::InvalidValue)),
 				2,
 			),
 		];
@@ -84,29 +109,25 @@ impl NativeCodegen<Rust> for ResultNative {
 			quote!(),
 		);
 		Ok(quote! {
-			$((ctx.args_struct)())
-
-			pub type Ty = ::core::result::Result<$(ctx.slot_ty(&ok_slot, ok)), $(ctx.slot_ty(&err_slot, err))>;
-
-			pub fn serialize(_0: &Ty, output: &mut $poutput) -> $presult<()> {
+			pub fn $(ctx.func("serialize"))(_0: &Ty, output: &mut $poutput) -> $presult<()> {
 				match _0 {
 					$(serialize(quote!(::core::result::Result::Ok(v)), "0", ok, "v"))
 					$(serialize(quote!(::core::result::Result::Err(e)), "1", err, "e"))
 				}
 			}
 
-			pub fn deserialize$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty> {
+			pub fn $(ctx.func("deserialize"))$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty> {
 				match $(names.deserialize(tag))(input)? $(layout::block(deserialize.into_iter().collect()))
 			}
 
-			pub fn size_of(_0: &Ty) -> usize {
+			pub fn $(ctx.func("size_of"))(_0: &Ty) -> usize {
 				$size
 			}
 		})
 	}
 }
 
-impl NativeCodegen<JavaScript> for ResultNative {
+impl StructCodegen<JavaScript, TsDefault> for ResultNative {
 	fn inline_ty(
 		&self,
 		_id: TypeId,
@@ -119,14 +140,24 @@ impl NativeCodegen<JavaScript> for ResultNative {
 			quote!({ kind: "ok"; value: $(names.ty(ok)) } | { kind: "err"; value: $(names.ty(err)) }),
 		)
 	}
-	fn generate(&self, ctx: &NativeCodegenCtx<JavaScript>) -> Result<js::Tokens> {
-		let ok_use = ctx.specialization_use(OK).context("result ok type")?;
-		let err_use = ctx.specialization_use(ERR).context("result err type")?;
+	fn declare(&self, ctx: &TsCx) -> Result<js::Tokens> {
+		self.ts_declaration(ctx)
+	}
+}
+
+impl<C: TsWireCodec> FunctionCodegen<JavaScript, C, TsDefault> for ResultNative {
+	fn functions(&self, ctx: &TsCx) -> Result<js::Tokens> {
+		self.ts_codec_functions(&ctx.of_codec::<C>())
+	}
+}
+
+impl ResultNative {
+	fn ts_declaration(&self, ctx: &TsCx) -> Result<js::Tokens> {
+		let ok_use = ctx.core.specialization_use(OK).context("result ok type")?;
+		let err_use = ctx.core.specialization_use(ERR).context("result err type")?;
 		let (ok, err) = (ok_use.target, err_use.target);
-		let tag = ctx.specialization("Tag")?;
-		let (pinput, poutput) = (&ctx.runtime_type("Input"), &ctx.runtime_type("Output"));
-		let perror = &ctx.runtime("PdsError");
-		let names = ctx.names;
+		ctx.core.specialization("Tag")?;
+		let names = ctx.core.names;
 		let arms = [
 			quote!({ kind: "ok"; value: $(names.ty(ok)) }),
 			quote!({ kind: "err"; value: $(names.ty(err)) }),
@@ -147,6 +178,20 @@ impl NativeCodegen<JavaScript> for ResultNative {
 			ty.unindent();
 			ty
 		};
+		Ok(quote! {
+			$((ctx.code.args_struct)())
+
+			export type Ty = $ty
+		})
+	}
+	fn ts_codec_functions(&self, ctx: &TsCodecCx) -> Result<js::Tokens> {
+		let ok_use = ctx.core.specialization_use(OK).context("result ok type")?;
+		let err_use = ctx.core.specialization_use(ERR).context("result err type")?;
+		let (ok, err) = (ok_use.target, err_use.target);
+		let tag = ctx.core.specialization("Tag")?;
+		let (pinput, poutput) = (&ctx.input(), &ctx.output());
+		let perror = &ctx.core.runtime("PdsError");
+		let names = ctx.core.names;
 		let value = |kind: &str, read: js::Tokens| {
 			layout::record_within(
 				quote!(),
@@ -165,11 +210,7 @@ impl NativeCodegen<JavaScript> for ResultNative {
 			quote!(;),
 		);
 		Ok(quote! {
-			$((ctx.args_struct)())
-
-			export type Ty = $ty
-
-			export function serialize(_0: Ty, output: $poutput): void {
+			export function $(ctx.func("serialize"))(_0: Ty, output: $poutput): void {
 				if (_0.kind === "ok") {
 					$(names.serialize(tag))(0, output);
 					$(names.serialize(ok))(_0.value, output);
@@ -179,7 +220,7 @@ impl NativeCodegen<JavaScript> for ResultNative {
 				}
 			}
 
-			export function deserialize$(ctx.de_params(quote!(input: $pinput))): Ty {
+			export function $(ctx.func("deserialize"))$(ctx.de_params(quote!(input: $pinput))): Ty {
 				switch ($(names.deserialize(tag))(input)) {
 					case 0:
 						return $(value("ok", ctx.deserialize_call(ok_use)));
@@ -190,7 +231,7 @@ impl NativeCodegen<JavaScript> for ResultNative {
 				}
 			}
 
-			export function size_of(_0: Ty): number {
+			export function $(ctx.func("size_of"))(_0: Ty): number {
 				return $size
 			}
 		})

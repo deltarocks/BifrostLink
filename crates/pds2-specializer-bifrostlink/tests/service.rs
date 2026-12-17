@@ -189,7 +189,7 @@ fn client_decodes_a_generic_native_response_through_a_closure() {
 	let module = &out[&PathBuf::from("s/mod.rs")];
 	assert!(
 		squash(module).contains(&squash(
-			"|__input| self::a::response::deserialize(__input),"
+			"|__input| self::a::response::deserialize_bytes(__input),"
 		)),
 		"{module}"
 	);
@@ -406,7 +406,7 @@ fn three_level_errors_and_throws_in_rust_and_ts() {
 		r#"{ERR_NATIVES}
 		namespace(app) {{
 			@display("auth denied")
-			error(AuthDenied);
+			error(AuthDenied) {{ }};
 			error(RateLimited) {{
 				field(retry_ms) => u8;
 			}};
@@ -527,7 +527,7 @@ fn rejects_invalid_throws_and_iterators() {
 	let e = format!(
 		"{:#}",
 		compile(&format!(
-			"{ERR_NATIVES} error(Boom); service(S) {{ notification(a, id: 1) {{ throws(Boom); }}; }};"
+			"{ERR_NATIVES} error(Boom) {{ }}; service(S) {{ notification(a, id: 1) {{ throws(Boom); }}; }};"
 		))
 		.unwrap_err()
 	);
@@ -569,7 +569,7 @@ fn rejects_invalid_throws_and_iterators() {
 	let e = format!(
 		"{:#}",
 		compile(&format!(
-			"{ERR_NATIVES} namespace(a) {{ error(Fail); }}; namespace(b) {{ error(Fail); }}; service(S) {{ throws(a::Fail, b::Fail); request(x, id: 1) {{}}; }};"
+			"{ERR_NATIVES} namespace(a) {{ error(Fail) {{ }}; }}; namespace(b) {{ error(Fail) {{ }}; }}; service(S) {{ throws(a::Fail, b::Fail); request(x, id: 1) {{}}; }};"
 		))
 		.unwrap_err()
 	);
@@ -577,7 +577,7 @@ fn rejects_invalid_throws_and_iterators() {
 
 	// Disambiguated with `as` works!
 	compile(&format!(
-		"{ERR_NATIVES} namespace(a) {{ error(Fail); }}; namespace(b) {{ error(Fail); }}; service(S) {{ throws(a::Fail as AFail, b::Fail as BFail); request(x, id: 1) {{}}; }};"
+		"{ERR_NATIVES} namespace(a) {{ error(Fail) {{ }}; }}; namespace(b) {{ error(Fail) {{ }}; }}; service(S) {{ throws(a::Fail as AFail, b::Fail as BFail); request(x, id: 1) {{}}; }};"
 	))
 	.unwrap();
 }
@@ -587,7 +587,7 @@ fn interfaces_and_pipelining_in_rust_and_ts() {
 	let src = format!(
 		r#"{ERR_NATIVES}
 		namespace(demo) {{
-			error(Overflow);
+			error(Overflow) {{ }};
 			throws(Overflow);
 
 			interface(Counter) {{

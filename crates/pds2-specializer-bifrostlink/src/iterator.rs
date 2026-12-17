@@ -6,8 +6,9 @@ use pds2_core::lang::{JavaScript, js};
 use pds2_core::mir::{self, Construction};
 use pds2_core::specializer::eval::{Target, Val};
 use pds2_core::specializer::{
-	Embed, Names, NativeCodegen, NativeCodegenCtx, NativeLayout, SlotVisitor, VALUE, pds_io,
-	specialization_use, visit_specialization,
+	CodecCx, Embed, FunctionCodegen, Names, StructCodegen, TsCx, NativeLayout, SlotVisitor, VALUE,
+	specialization_use, visit_specialization, RustRepr, RustCx, RustCodecCx, RustWireCodec,
+	TsCodecCx, TsDefault, TsWireCodec,
 };
 use pds2_specializer_bytes::{Encoder, Encoding, Input};
 
@@ -19,7 +20,7 @@ impl NativeLayout for IteratorNative {
 	}
 }
 
-impl NativeCodegen<Rust> for IteratorNative {
+impl<R: RustRepr> StructCodegen<Rust, R> for IteratorNative {
 	fn inline_ty(
 		&self,
 		_id: TypeId,
@@ -32,37 +33,58 @@ impl NativeCodegen<Rust> for IteratorNative {
 	fn value_traits(&self, _native: &mir::NativeType) -> bool {
 		false
 	}
-	fn generate(&self, ctx: &NativeCodegenCtx<Rust>) -> Result<rust::Tokens> {
+	fn declare(&self, ctx: &RustCx) -> Result<rust::Tokens> {
+		self.declaration(ctx)
+	}
+}
+
+impl<R: RustRepr, C: RustWireCodec<R>> FunctionCodegen<Rust, C, R> for IteratorNative {
+	fn functions(&self, ctx: &RustCx) -> Result<rust::Tokens> {
+		self.codec_functions(&ctx.of_codec::<C, R>())
+	}
+}
+
+impl IteratorNative {
+	fn declaration(&self, ctx: &RustCx) -> Result<rust::Tokens> {
 		let value_use = ctx
+			.core
 			.specialization_use(VALUE)
 			.context("iterator item type")?;
 		let value = value_use.target;
-		let item_ty = ctx.names.ty(value);
-		let item_ser = ctx.names.serialize(value);
-		let item_de = ctx.deserialize_call(value_use);
-		let (pinput, poutput, presult) = pds_io();
-		let (pinput, poutput, presult) = (&pinput, &poutput, &presult);
+		let item_ty = ctx.core.names.ty(value);
 		Ok(quote! {
-			$((ctx.args_struct)())
+			$((ctx.code.args_struct)())
 
 			pub type Ty = ::bifrostlink::InputStream<$item_ty>;
-
-			pub fn serialize(_0: &Ty, output: &mut $poutput) -> $presult<()> {
+		})
+	}
+	fn codec_functions(&self, ctx: &RustCodecCx) -> Result<rust::Tokens> {
+		let value_use = ctx
+			.core
+			.specialization_use(VALUE)
+			.context("iterator item type")?;
+		let value = value_use.target;
+		let item_ser = ctx.core.names.serialize(value);
+		let item_de = ctx.deserialize_call(value_use);
+		let (pinput, poutput, presult) = ctx.io();
+		let (pinput, poutput, presult) = (&pinput, &poutput, &presult);
+		Ok(quote! {
+			pub fn $(ctx.func("serialize"))(_0: &Ty, output: &mut $poutput) -> $presult<()> {
 				::bifrostlink::__private::iterator::serialize(_0, output, |v, output| $item_ser(v, output))
 			}
 
-			pub fn deserialize$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty> {
+			pub fn $(ctx.func("deserialize"))$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty> {
 				::bifrostlink::__private::iterator::deserialize(input, |input| $item_de)
 			}
 
-			pub fn size_of(_0: &Ty) -> usize {
+			pub fn $(ctx.func("size_of"))(_0: &Ty) -> usize {
 				::bifrostlink::__private::iterator::size_of(_0)
 			}
 		})
 	}
 }
 
-impl NativeCodegen<JavaScript> for IteratorNative {
+impl StructCodegen<JavaScript, TsDefault> for IteratorNative {
 	fn inline_ty(
 		&self,
 		_id: TypeId,
@@ -72,28 +94,50 @@ impl NativeCodegen<JavaScript> for IteratorNative {
 		let value = specialization_use(native, VALUE)?.target;
 		Some(quote!($(names.runtime_type("InputStream"))<$(names.ty(value))>))
 	}
-	fn generate(&self, ctx: &NativeCodegenCtx<JavaScript>) -> Result<js::Tokens> {
+	fn declare(&self, ctx: &TsCx) -> Result<js::Tokens> {
+		self.ts_declaration(ctx)
+	}
+}
+
+impl<C: TsWireCodec> FunctionCodegen<JavaScript, C, TsDefault> for IteratorNative {
+	fn functions(&self, ctx: &TsCx) -> Result<js::Tokens> {
+		self.ts_codec_functions(&ctx.of_codec::<C>())
+	}
+}
+
+impl IteratorNative {
+	fn ts_declaration(&self, ctx: &TsCx) -> Result<js::Tokens> {
 		let value_use = ctx
+			.core
 			.specialization_use(VALUE)
 			.context("iterator item type")?;
 		let value = value_use.target;
-		let iterator = &ctx.runtime("iterator");
-		let (pinput, poutput) = (&ctx.runtime_type("Input"), &ctx.runtime_type("Output"));
-		let names = ctx.names;
+		let names = ctx.core.names;
 		Ok(quote! {
-			$((ctx.args_struct)())
+			$((ctx.code.args_struct)())
 
-			export type Ty = $(ctx.runtime_type("InputStream"))<$(names.ty(value))>;
-
-			export function serialize(_0: Ty, output: $poutput): void {
+			export type Ty = $(ctx.core.runtime_type("InputStream"))<$(names.ty(value))>;
+		})
+	}
+	fn ts_codec_functions(&self, ctx: &TsCodecCx) -> Result<js::Tokens> {
+		let value_use = ctx
+			.core
+			.specialization_use(VALUE)
+			.context("iterator item type")?;
+		let value = value_use.target;
+		let iterator = &ctx.core.runtime("iterator");
+		let (pinput, poutput) = (&ctx.input(), &ctx.output());
+		let names = ctx.core.names;
+		Ok(quote! {
+			export function $(ctx.func("serialize"))(_0: Ty, output: $poutput): void {
 				$iterator.serialize(_0, output, $(names.serialize(value)));
 			}
 
-			export function deserialize$(ctx.de_params(quote!(input: $pinput))): Ty {
+			export function $(ctx.func("deserialize"))$(ctx.de_params(quote!(input: $pinput))): Ty {
 				return $iterator.deserialize(input, (input) => $(ctx.deserialize_call(value_use)));
 			}
 
-			export function size_of(_0: Ty): number {
+			export function $(ctx.func("size_of"))(_0: Ty): number {
 				return $iterator.size_of(_0);
 			}
 		})
