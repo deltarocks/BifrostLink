@@ -1,29 +1,108 @@
-import("specializer:bytes", u8, u16, u32, bool, void, varu32, varu64);
+import("specializer:bytes", u8, u16be, u32be, bool, void, varu32, varu64, serialized, deserialized);
 import("specializer:protodef", container, union, array, option, pstring, buffer);
 import("specializer:csn1", container as bits_container, uint8, flag, choice, spare, bits_to);
+
+output() {
+	repr(rust::shared) {
+		codec(bytes) {
+			def(Address);
+			def(ThrownError);
+			def(RpcFailure);
+			def(PromiseRef);
+			def(CapRef);
+			def(ResponseStatus);
+			def(TrackPromise);
+			def(Header);
+			def(PipeCandidate);
+			def(PipeHandle);
+			def(PipeData);
+			def(PipeAck);
+			def(PipeFrame);
+			def(PipeCarrierHello);
+			def(CarrierFrame);
+			def(IteratorFrame);
+		};
+	};
+	repr(ts::default) {
+		codec(bytes) {
+			def(Address);
+			def(ThrownError);
+			def(RpcFailure);
+			def(PromiseRef);
+			def(CapRef);
+			def(ResponseStatus);
+			def(TrackPromise);
+			def(Header);
+			def(PipeCandidate);
+			def(PipeHandle);
+			def(PipeData);
+			def(PipeAck);
+			def(PipeFrame);
+			def(PipeCarrierHello);
+			def(CarrierFrame);
+			def(IteratorFrame);
+		};
+	};
+};
+
+output(model) {
+	repr(lean::model) {
+		codec(selection) {
+			def(Header);
+		};
+		codec(totality) {
+			def(Header);
+		};
+	};
+};
+
+output(view) {
+	repr(rust::view) {
+		codec(bytes) {
+			def(Address);
+			def(ThrownError);
+			def(RpcFailure);
+			def(PromiseRef);
+			def(CapRef);
+			def(ResponseStatus);
+			def(TrackPromise);
+			def(Header);
+			def(PipeCandidate);
+			def(PipeHandle);
+			def(PipeData);
+			def(PipeAck);
+			def(PipeCarrierHello);
+			def(CarrierFrame);
+			def(IteratorFrame);
+			namespace(bifrostlink);
+		};
+	};
+};
 
 @view borrow
 def_native(addressIndex);
 
 @scalar bytes @encoding bytes::raw
-def_native(restBuffer);
+def_native(restBuffer) {
+	repr(rust::shared) {
+		codec(bytes) {
+			input("crate::pds_native::SharedBacking");
+		};
+	};
+};
 
-def(Address) {
-	export;
-} => buffer(Count: varu32);
+def_native(varu53);
 
-def(ThrownError) {
-	export;
-} => container {
-	field(id) => u32;
+def(Address) => buffer(Count: varu32);
+
+def(ThrownError) => container {
+	field(id) => u32be;
 	field(name) => pstring(Count: varu32);
 	field(message) => pstring(Count: varu32);
 	field(body) => restBuffer;
 };
 
-def(RpcFailure) {
-	export;
-} => union(Tag: u8) {
+def(RpcFailure) => union(Tag: u8) {
 	variant(unknown_service, match: 0);
 
 	variant(unknown_method, match: 1);
@@ -43,19 +122,32 @@ def(RpcFailure) {
 	variant(broken_promise, match: 8) => pstring(Count: varu32);
 };
 
-def(PromiseRef) {
-	export;
-} => container {
-	field(rid) => varu64;
+def(PromiseRef) => container {
+	field(rid) => RequestId;
 	field(path) => array(Count: varu32) => varu32;
 };
 
-def(CapRef) {
-	export;
-} => union(Tag: u8) {
-	variant(sender_hosted, match: 0) => varu32;
+def(RequestId) {
+	derive(Eq, Hash);
+	nominal;
+} => varu53;
 
-	variant(receiver_hosted, match: 1) => varu32;
+@doc "Per-peer resource identifier"
+def(ResourceId) {
+	derive(Copy, Eq, Hash);
+	nominal;
+} => varu64;
+
+@doc "Per-peer capability identifier"
+def(CapId) {
+	derive(Copy, Eq, Hash);
+	nominal;
+} => varu32;
+
+def(CapRef) => union(Tag: u8) {
+	variant(sender_hosted, match: 0) => CapId;
+
+	variant(receiver_hosted, match: 1) => CapId;
 
 	variant(promise, match: 2) => PromiseRef;
 };
@@ -74,7 +166,11 @@ def(HeaderFlags) {
 	mangle;
 } => bits_to(octets: 1) => choice {
 	variant(request, bits: 'b0) => bits_container {
-		field(target) => uint8(size: 2);
+		field(target) => choice {
+			variant(service, bits: 'b00);
+			variant(cap, bits: 'b01);
+			variant(promise, bits: 'b10);
+		};
 		field(has_rid) => flag(size: 1);
 		field(has_credits) => flag(size: 1);
 		field(track_promise) => flag(size: 1);
@@ -88,7 +184,6 @@ def(HeaderFlags) {
 };
 
 def(ResponseStatus) {
-	export;
 	argument(tag);
 } => union(tag: ./$tag) {
 	variant(ok, match: ok) => restBuffer;
@@ -106,9 +201,17 @@ def(ResponseStatus) {
 	variant(stream_failed, match: stream_failed) => RpcFailure;
 };
 
-def(Header) {
-	export;
-} => container {
+def(TrackPromise) {
+	argument(tag);
+	derive(Copy, Eq);
+	ts_bool(yes);
+} => union(tag: ./$tag) {
+	variant(no, match: false);
+
+	variant(yes, match: true);
+};
+
+def(Header) => container {
 	virtual_field(
 		flags,
 		value: match(./body) {
@@ -131,28 +234,25 @@ def(Header) {
 			field(sender) => addressIndex;
 			field(receiver) => addressIndex;
 			field(target) => union(tag: ../../$f/target) {
-				variant(service, match: 0) => u32;
-				variant(cap, match: 1) => varu32;
-				variant(promise, match: 2) => PromiseRef;
+				variant(service, match: service) => u32be;
+				variant(cap, match: cap) => CapId;
+				variant(promise, match: promise) => PromiseRef;
 			};
 			field(method) => varu32;
 			field(rid) => union(tag: ../../$f/has_rid) {
 				variant(none, match: false);
-				variant(some, match: true) => varu64;
+				variant(some, match: true) => RequestId;
 			};
 			field(stream_credits) => union(tag: ../../$f/has_credits) {
 				variant(none, match: false);
 				variant(some, match: true) => varu32;
 			};
-			field(track_promise) => union(tag: ../../$f/track_promise) {
-				variant(no, match: false);
-				variant(yes, match: true);
-			};
+			field(track_promise) => TrackPromise(tag: ../../$f/track_promise);
 			field(body) => restBuffer;
 		};
 
 		variant(response, match: (response: $f)) => container {
-			field(rid) => varu64;
+			field(rid) => RequestId;
 			field(from) => addressIndex;
 			field(to) => addressIndex;
 			field(status) => ResponseStatus(tag: ../../$f/status);
@@ -160,45 +260,47 @@ def(Header) {
 	};
 };
 
-def(PipeCandidate) {
-	export;
-} => container {
+def(PipeCandidate) => container {
 	field(provider) => pstring(Count: varu32);
 	field(ticket) => buffer(Count: varu32);
 };
 
-def(PipeHandle) {
-	export;
-} => container {
-	field(id) => varu64;
+test(pipe_candidate) {
+	val(candidate) => PipeCandidate(provider: "a", ticket: 'x0203);
+	equals(encodes, serialized(candidate), 'x0161020203);
+	equals(decodes, PipeCandidate(deserialized('x0161020203)), candidate);
+};
+
+def(PipeHandle) => container {
+	field(id) => ResourceId;
 	field(hint) => pstring(Count: varu32);
 	field(candidates) => array(Count: varu32) => PipeCandidate;
 };
 
 def(PipeData) {
-	export;
+	derive(Eq);
 } => container {
-	field(offset) => varu64;
+	field(offset) => varu53;
 	field(fin) => bool;
 	field(data) => restBuffer;
 };
 
 def(PipeAck) {
-	export;
+	derive(Eq);
 } => container {
-	field(offset) => varu64;
-	field(limit) => varu64;
+	field(offset) => varu53;
+	field(limit) => varu53;
 	field(fin) => bool;
-	field(probe) => option => varu64;
+	field(probe) => option => varu53;
 	field(delay) => varu32;
 };
 
 def(PipeFrame) {
-	export;
+	derive(Eq);
 } => union(Tag: u8) {
 	variant(data, match: 0) => PipeData;
 
-	variant(probe, match: 1) => varu64;
+	variant(probe, match: 1) => varu53;
 
 	variant(ack, match: 2) => PipeAck;
 
@@ -206,23 +308,17 @@ def(PipeFrame) {
 
 	variant(reset, match: 4) => pstring(Count: varu32);
 
-	variant(blocked, match: 5) => varu64;
+	variant(blocked, match: 5) => varu53;
 };
 
-def(PipeCarrierHello) {
-	export;
-} => container {
-	field(id) => varu64;
+def(PipeCarrierHello) => container {
+	field(id) => ResourceId;
 	field(from_offerer) => bool;
 };
 
-def(CarrierFrame) {
-	export;
-} => buffer(Count: varu32);
+def(CarrierFrame) => buffer(Count: varu32);
 
-def(IteratorFrame) {
-	export;
-} => union(Tag: u8) {
+def(IteratorFrame) => union(Tag: u8) {
 	variant(item, match: 0) => buffer(Count: varu32);
 
 	variant(end, match: 1);
@@ -233,42 +329,42 @@ def(IteratorFrame) {
 namespace(bifrostlink) {
 	service(Internal) {
 		notification(add_forwarded, id: 0) {
-			field(index) => u16;
+			field(index) => u16be;
 			field(to) => Address;
 			field(rtt) => varu32;
 			field(path) => array(Count: varu32) => Address;
 		};
 
 		notification(update_forwarded, id: 1) {
-			field(index) => u16;
+			field(index) => u16be;
 			field(rtt) => varu32;
 			field(path) => array(Count: varu32) => Address;
 		};
 
 		request(remove_forwarded, id: 2) {
-			field(index) => u16;
+			field(index) => u16be;
 		} => void;
 
 		notification(cancel_request, id: 3) {
-			field(rid) => varu64;
+			field(rid) => RequestId;
 		};
 
 		notification(resource_dropped, id: 4) {
-			field(id) => varu64;
+			field(id) => ResourceId;
 		};
 
 		notification(pipe_connected, id: 5) {
-			field(id) => varu64;
+			field(id) => ResourceId;
 			field(provider) => pstring(Count: varu32);
 		};
 
 		notification(pipe_failed, id: 6) {
-			field(id) => varu64;
+			field(id) => ResourceId;
 			field(error) => pstring(Count: varu32);
 		};
 
 		notification(pipe_frame, id: 7) {
-			field(id) => varu64;
+			field(id) => ResourceId;
 			field(from_offerer) => bool;
 			field(frame) => PipeFrame;
 		};
@@ -307,21 +403,21 @@ namespace(bifrostlink) {
 		};
 
 		notification(pipe_release, id: 14) {
-			field(id) => varu64;
+			field(id) => ResourceId;
 		};
 
 		notification(stream_credit, id: 15) {
-			field(rid) => varu64;
+			field(rid) => RequestId;
 			field(credits) => varu32;
 		};
 
 		notification(cap_release, id: 16) {
-			field(id) => varu32;
+			field(id) => CapId;
 			field(count) => varu32;
 		};
 
 		notification(finish_promise, id: 17) {
-			field(rid) => varu64;
+			field(rid) => RequestId;
 		};
 	};
 };

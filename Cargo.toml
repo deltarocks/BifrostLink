@@ -7,20 +7,19 @@ edition = "2024"
 license = "MIT"
 authors = ["Lach <iam@lach.pw>"]
 repository = "https://github.com/CertainLach/BifrostLink"
-homepage = "https://github.com/CertainLach/BifrostLink"
 documentation = "https://docs.rs/bifrostlink"
 keywords = ["rpc", "async", "topology", "tokio", "networking"]
 categories = ["network-programming", "asynchronous"]
 
 [workspace.dependencies]
-bifrostlink = { version = "0.6.6", path = "crates/bifrostlink" }
-bifrostlink-ports = { version = "0.4.6", path = "crates/bifrostlink-ports" }
+bifrostlink = { version = "0.6.7", path = "crates/bifrostlink" }
+bifrostlink-ports = { version = "0.4.7", path = "crates/bifrostlink-ports" }
 
 bytes = "1.7.1"
 futures = "0.3.28"
 rand = "0.10.4"
-pds-bits-runtime = "0.2.0"
-pds-bytes-runtime = "0.2.0"
+pds-bits-runtime = "0.2.5"
+pds-bytes-runtime = { version = "0.3.1", features = ["bytes"] }
 serde_json = "1.0.140"
 thiserror = "2"
 tokio = "1.39.2"
@@ -28,3 +27,28 @@ tracing = "0.1.40"
 
 [workspace.metadata.cargo-shear]
 ignored = ["bifrostlink-ports"]
+
+[workspace.metadata.korsai]
+profile = "all"
+ignore = [
+	# Madsim false-positives
+	# "time-in-test",
+	# TODO: No way to ignore PoisonError
+	# "panic-reachable-from-pub",
+	# API prettyness
+	"field-leak",
+	# I don't care about it that much
+	"long-file",
+	"wide-directory",
+]
+exclude_paths = ["crates/bifrostlink-ports/examples/**"]
+# generated = ["src/proto/**"]
+[workspace.metadata.korsai.rules.panic-reachable-from-pub]
+allow = [
+	# Sanity checking
+	"assert",
+	# Checked invariants
+	"expect",
+	"unreachable",
+]
+ignore_error_types = ["std::sync::PoisonError"]

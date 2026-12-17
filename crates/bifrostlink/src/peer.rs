@@ -10,9 +10,10 @@ use tokio::task::AbortHandle;
 
 use crate::cap::{CapHandle, CapId, DynCapServer};
 use crate::error::RpcError;
+use crate::generated::TrackPromise;
 use crate::packet::RequestId;
 use crate::pipe::{Pipe, PipeStream};
-use crate::resource::{Cleanup, ResourceId};
+use crate::resource::{Cleanup, ResourceId, ResourceIds};
 use crate::rpc::Encoded;
 use crate::stream::StreamEvent;
 
@@ -43,6 +44,8 @@ pub(crate) trait DynPeer: Send + Sync + 'static {
 
 	/// Encoded address bytes of the remote peer.
 	fn peer_bytes(&self) -> &[u8];
+
+	fn resource_ids(&self) -> &Arc<ResourceIds>;
 
 	/// Build a drop cleanup closure that notifies the remote peer that `id` was dropped.
 	fn resource_drop(&self, id: ResourceId) -> Cleanup;
@@ -88,7 +91,7 @@ pub(crate) trait DynPeer: Send + Sync + 'static {
 		&self,
 		target: CallTarget,
 		method: u32,
-		track_promise: bool,
+		track_promise: TrackPromise,
 		encoded: Encoded,
 	) -> Result<(RequestId, oneshot::Receiver<UnaryOutcome>, Vec<AbortHandle>), RpcError>;
 

@@ -1,9 +1,6 @@
-use std::time::Duration;
-
 use bifrostlink::{AddressT, Config, Port, Rpc, Rtt};
 use bytes::Bytes;
 use tokio::sync::mpsc::unbounded_channel;
-use tokio::time::timeout;
 
 mod pds {
 	pub use bifrostlink::pds::*;
@@ -97,9 +94,6 @@ async fn generated_services_work_outside_bifrostlink() {
 		.expect("first connection");
 
 	let client = pinger::Client::new(user.remote(Address::Agent));
-	let answer = timeout(Duration::from_secs(5), client.ping(21))
-		.await
-		.expect("answered")
-		.expect("response");
+	let answer = client.ping(21).await.expect("response");
 	assert_eq!(answer, 42);
 }

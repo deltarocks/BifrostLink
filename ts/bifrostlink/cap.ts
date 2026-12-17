@@ -1,10 +1,12 @@
-import { type Input, Output, PdsError } from '@deltarocks/pds-bytes-runtime';
+import { Output, PdsError } from '@deltarocks/pds-bytes-runtime';
 import {
 	BifrostError,
 	type ErrorDecoder,
 	type ErrorEncoder,
 	RpcError,
 } from './error.ts';
+import type { Ty as CapId } from './generated/CapId.ts';
+import type { Ty as RequestId } from './generated/RequestId.ts';
 import * as CapRef from './generated/CapRef.ts';
 import * as internal from './internal.ts';
 import type { CallTarget } from './internal.ts';
@@ -21,14 +23,10 @@ import {
 	type CapDecodeHost,
 	type CapEncodeHost,
 	type Cleanup,
-	decodeCapHost,
-	encodeCapHost,
+	DecodeInput,
+	EncodeOutput,
 	type Parked,
 	type Pump,
-	pushAfterSend,
-	pushEncodeRollback,
-	withDecode,
-	withEncode,
 } from './resource.ts';
 import { AsyncQueue } from './stream.ts';
 
@@ -49,10 +47,10 @@ export type CapMethodFlags =
 
 export interface DynCall {
 	readonly body: Uint8Array;
-	decode<T>(deserialize: (input: Input) => T): T;
-	encode(serialize: (output: Output) => void): Encoded;
+	decode<T>(deserialize: (input: DecodeInput) => T): T;
+	encode(serialize: (output: EncodeOutput) => void): Encoded;
 	encodePromise(
-		serialize: (output: Output) => void,
+		serialize: (output: EncodeOutput) => void,
 		collect: (resolve: (path: number[], handle: CapHandle) => void) => void,
 	): Encoded;
 }
@@ -73,7 +71,7 @@ export interface DynCapServer {
 		signal: AbortSignal,
 	): {
 		items: AsyncIterable<unknown>;
-		encodeItem: (item: unknown, output: Output) => void;
+		encodeItem: (item: unknown, output: EncodeOutput) => void;
 		errorEncoders: ReadonlyMap<number, ErrorEncoder>;
 	};
 	dispatchNotification(id: number, call: DynCall): Promise<void>;
@@ -97,13 +95,13 @@ export interface CapPeer {
 	readonly rpcId: number;
 	readonly peerKey: Key;
 	readonly peerBytes: Uint8Array;
-	releaseCap(id: number, count: number): void;
+	releaseCap(id: CapId, count: number): void;
 	finishPromise(rid: number): void;
 	requestOnTarget<T>(
 		target: CallTarget,
 		method: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
 		signal?: AbortSignal,
 		afterDeliver?: () => void,
@@ -111,8 +109,8 @@ export interface CapPeer {
 	requestPipelinedOnTarget<T>(
 		target: CallTarget,
 		method: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
 		extractCaps: (
 			value: T,
@@ -125,8 +123,8 @@ export interface CapPeer {
 		target: CallTarget,
 		method: number,
 		window: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
 		options?: StreamOptions,
 		afterDeliver?: () => void,
@@ -134,7 +132,7 @@ export interface CapPeer {
 	notifyOnTarget(
 		target: CallTarget,
 		method: number,
-		serialize: (output: Output) => void,
+		serialize: (output: EncodeOutput) => void,
 		afterDeliver?: () => void,
 	): void;
 	proxyRequestRaw(
@@ -450,7 +448,7 @@ export class IncomingPromiseState {
 
 type RemoteCapRef = {
 	readonly peer: CapPeer;
-	readonly id: number;
+	readonly id: CapId;
 	refCount: number;
 };
 
@@ -476,8 +474,6 @@ function releaseRemoteRef(ref: RemoteCapRef): void {
 	}
 }
 
-const EMPTY = new Uint8Array(0);
-
 const LOCAL_PIPE_HOST: PipeHost = {
 	connect: () => null,
 	report: () => {},
@@ -488,7 +484,7 @@ const LOCAL_PIPE_HOST: PipeHost = {
 };
 
 function localEncode(
-	serialize: (output: Output) => void,
+	serialize: (output: EncodeOutput) => void,
 ): { body: Uint8Array; localCaps: CapHandle[] } {
 	const localCaps: CapHandle[] = [];
 	const capHost: CapEncodeHost = {
@@ -499,23 +495,14 @@ function localEncode(
 		},
 		localCaps,
 	};
-	const { result } = withEncode(
-		EMPTY,
-		() => {
-			const output = new Output();
-			serialize(output);
-			return output.into_inner();
-		},
-		null,
-		capHost,
-	);
-	return { body: result, localCaps };
+	const body = EncodeOutput.local(capHost).encode(serialize);
+	return { body, localCaps };
 }
 
 function localDecode<T>(
 	body: Uint8Array,
 	localCaps: CapHandle[],
-	deserialize: (input: Input) => T,
+	deserialize: (input: DecodeInput) => T,
 ): T {
 	const capHost: CapDecodeHost = {
 		adoptSenderHosted: () => CapHandle.__broken('unexpected sender_hosted'),
@@ -525,12 +512,8 @@ function localDecode<T>(
 			CapHandle.__broken('unexpected incoming_promise'),
 		localCaps,
 	};
-	return withDecode(
-		() => () => {},
-		LOCAL_PIPE_HOST,
-		() => internal.decodeBody(body, deserialize),
-		capHost,
-	);
+	return new DecodeInput(body, () => () => {}, LOCAL_PIPE_HOST, capHost)
+		.decode(deserialize);
 }
 
 function makeLocalDynCall(
@@ -539,10 +522,10 @@ function makeLocalDynCall(
 ): DynCall {
 	return {
 		body,
-		decode<T>(deserialize: (input: Input) => T): T {
+		decode<T>(deserialize: (input: DecodeInput) => T): T {
 			return localDecode(body, localCaps, deserialize);
 		},
-		encode(serialize: (output: Output) => void): Encoded {
+		encode(serialize: (output: EncodeOutput) => void): Encoded {
 			const res = localEncode(serialize);
 			return {
 				body: res.body,
@@ -552,7 +535,7 @@ function makeLocalDynCall(
 			};
 		},
 		encodePromise(
-			serialize: (output: Output) => void,
+			serialize: (output: EncodeOutput) => void,
 			collect: (resolve: (path: number[], handle: CapHandle) => void) => void,
 		): Encoded {
 			const promiseCaps: Array<[number[], CapHandle]> = [];
@@ -657,7 +640,7 @@ export class CapHandle {
 		return new CapHandle({ kind: 'local', server, raw });
 	}
 
-	static __remote(peer: CapPeer, id: number): CapHandle {
+	static __remote(peer: CapPeer, id: CapId): CapHandle {
 		const ref: RemoteCapRef = { peer, id, refCount: 1 };
 		return new CapHandle({ kind: 'remote', held: { ref, disposed: false } });
 	}
@@ -724,8 +707,8 @@ export class CapHandle {
 
 	request<T>(
 		method: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
 		signal?: AbortSignal,
 	): Promise<T> {
@@ -775,7 +758,7 @@ export class CapHandle {
 						{
 							kind: 'promise',
 							value: {
-								rid: BigInt(anchor.rid),
+								rid: anchor.rid as RequestId,
 								path: new Uint32Array(path),
 							},
 						},
@@ -804,8 +787,8 @@ export class CapHandle {
 
 	requestPipelined<T>(
 		method: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
 		extractCaps: (
 			value: T,
@@ -881,7 +864,7 @@ export class CapHandle {
 						{
 							kind: 'promise',
 							value: {
-								rid: BigInt(anchor.rid),
+								rid: anchor.rid as RequestId,
 								path: new Uint32Array(path),
 							},
 						},
@@ -952,8 +935,8 @@ export class CapHandle {
 	requestStream<T>(
 		method: number,
 		window: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
 		options?: StreamOptions,
 	): OutputStream<T> {
@@ -1013,7 +996,7 @@ export class CapHandle {
 						{
 							kind: 'promise',
 							value: {
-								rid: BigInt(anchor.rid),
+								rid: anchor.rid as RequestId,
 								path: new Uint32Array(path),
 							},
 						},
@@ -1055,7 +1038,7 @@ export class CapHandle {
 		}
 	}
 
-	notify(method: number, serialize: (output: Output) => void): void {
+	notify(method: number, serialize: (output: EncodeOutput) => void): void {
 		switch (this.#state.kind) {
 			case 'local': {
 				const server = this.#state.server;
@@ -1101,7 +1084,7 @@ export class CapHandle {
 						{
 							kind: 'promise',
 							value: {
-								rid: BigInt(anchor.rid),
+								rid: anchor.rid as RequestId,
 								path: new Uint32Array(path),
 							},
 						},
@@ -1127,8 +1110,8 @@ export class CapHandle {
 	async #localRequest<T>(
 		server: DynCapServer,
 		method: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
 		signal?: AbortSignal,
 	): Promise<T> {
@@ -1191,8 +1174,8 @@ export class CapHandle {
 		server: DynCapServer,
 		method: number,
 		window: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
 		signal?: AbortSignal,
 	): OutputStream<T> {
@@ -1281,8 +1264,8 @@ export class CapHandle {
 		waitHandle: () => Promise<CapHandle>,
 		method: number,
 		window: number,
-		serialize: (output: Output) => void,
-		deserialize: (input: Input) => T,
+		serialize: (output: EncodeOutput) => void,
+		deserialize: (input: DecodeInput) => T,
 		errorDecoders: ReadonlyMap<number, ErrorDecoder>,
 		options?: StreamOptions,
 	): OutputStream<T> {
@@ -1397,9 +1380,7 @@ export class CapHandle {
 				signal ?? new AbortController().signal,
 			);
 			for await (const item of items) {
-				const out = new Output();
-				encodeItem(item, out);
-				yield out.into_inner();
+				yield EncodeOutput.detached().encode((out) => encodeItem(item, out));
 			}
 			return;
 		}
@@ -1496,7 +1477,7 @@ export class ProxyCapServer implements DynCapServer {
 		signal: AbortSignal,
 	): {
 		items: AsyncIterable<unknown>;
-		encodeItem: (item: unknown, output: Output) => void;
+		encodeItem: (item: unknown, output: EncodeOutput) => void;
 		errorEncoders: ReadonlyMap<number, ErrorEncoder>;
 	} {
 		return {
@@ -1523,8 +1504,8 @@ export class ProxyCapServer implements DynCapServer {
 	}
 }
 
-export function serialize(handle: CapHandle, output: Output): void {
-	const host = encodeCapHost();
+export function serialize(handle: CapHandle, output: EncodeOutput): void {
+	const host = output.capHost;
 	if (host === null) {
 		throw new PdsError(
 			'InvalidValue',
@@ -1534,14 +1515,14 @@ export function serialize(handle: CapHandle, output: Output): void {
 	if (host.localCaps !== undefined) {
 		const idx = host.localCaps.length;
 		host.localCaps.push(handle.retain());
-		CapRef.serialize({ kind: 'sender_hosted', value: idx }, output);
+		CapRef.serialize({ kind: 'sender_hosted', value: idx as CapId }, output);
 		return;
 	}
 	const state = handle.__inspect();
 	switch (state.kind) {
 		case 'local': {
 			const { id, rollback } = host.exportCap(state.server, state.raw);
-			pushEncodeRollback(rollback);
+			output.rollbacks.push(rollback);
 			CapRef.serialize({ kind: 'sender_hosted', value: id }, output);
 			return;
 		}
@@ -1559,7 +1540,7 @@ export function serialize(handle: CapHandle, output: Output): void {
 			}
 			const proxy = new ProxyCapServer(handle.retain());
 			const { id, rollback } = host.exportCap(proxy, proxy);
-			pushEncodeRollback(() => {
+			output.rollbacks.push(() => {
 				rollback();
 				proxy.onRelease();
 			});
@@ -1582,11 +1563,11 @@ export function serialize(handle: CapHandle, output: Output): void {
 			) {
 				state.anchor.markPipelined();
 				const release = state.anchor.acquireSendToken();
-				pushAfterSend(release);
+				output.afterSend.push(release);
 				CapRef.serialize({
 					kind: 'promise',
 					value: {
-						rid: BigInt(state.anchor.rid),
+						rid: state.anchor.rid as RequestId,
 						path: new Uint32Array(state.path),
 					},
 				}, output);
@@ -1594,7 +1575,7 @@ export function serialize(handle: CapHandle, output: Output): void {
 			}
 			const proxy = new ProxyCapServer(handle.retain());
 			const { id, rollback } = host.exportCap(proxy, proxy);
-			pushEncodeRollback(() => {
+			output.rollbacks.push(() => {
 				rollback();
 				proxy.onRelease();
 			});
@@ -1609,7 +1590,7 @@ export function serialize(handle: CapHandle, output: Output): void {
 			}
 			const proxy = new ProxyCapServer(handle.retain());
 			const { id, rollback } = host.exportCap(proxy, proxy);
-			pushEncodeRollback(() => {
+			output.rollbacks.push(() => {
 				rollback();
 				proxy.onRelease();
 			});
@@ -1621,14 +1602,8 @@ export function serialize(handle: CapHandle, output: Output): void {
 	}
 }
 
-export function deserialize(input: Input): CapHandle {
-	const host = decodeCapHost();
-	if (host === null) {
-		throw new PdsError(
-			'InvalidValue',
-			'a capability can only be deserialized inside a bifrostlink message',
-		);
-	}
+export function deserialize(input: DecodeInput): CapHandle {
+	const host = input.capHost;
 	const ref = CapRef.deserialize(input);
 	if (host.localCaps !== undefined) {
 		if (ref.kind === 'sender_hosted') {
@@ -1644,7 +1619,7 @@ export function deserialize(input: Input): CapHandle {
 			return host.resolveReceiverHosted(ref.value);
 		case 'promise':
 			return host.resolveIncomingPromise(
-				Number(ref.value.rid),
+				ref.value.rid,
 				Array.from(ref.value.path),
 			);
 	}

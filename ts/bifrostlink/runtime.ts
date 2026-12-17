@@ -23,6 +23,6 @@ export {
 	type StreamOptions,
 } from './output_stream.ts';
 export { Pipe } from './pipe/mod.ts';
-export { Resource } from './resource.ts';
+export { type DecodeInput, type EncodeOutput, Resource } from './resource.ts';
 export { Call, Remote, Rpc } from './rpc.ts';
 export { cap, iterator, pipe, resource } from './wire.ts';

@@ -4,19 +4,19 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::io;
 use std::sync::{Arc, RwLock, Weak};
-use std::time::Instant;
 
 use crate::cap::{
 	AnchorSendToken, CapHandle, CapId, CapMethodFlags, DynCall, DynCapServer, IncomingPromiseState,
 	PromiseCtx, PromiseResolver, Promised, ProxyCapServer, send_remote_promised,
 };
 use crate::connection::{Connection, ConnectionMessage};
+use crate::context::{DecodeContext, DecodeInput, EncodeContext, EncodeOutput};
 use crate::error::{HandlerError, RpcError, StreamClosed};
 use crate::event::RootEvent;
 use crate::generated::view::{HeaderBody, ResponseStatus, RpcFailure};
 use crate::generated::{
-	HeaderBodyRequestRid, HeaderBodyRequestStreamCredits, HeaderBodyRequestTarget,
-	HeaderBodyRequestTrackPromise,
+	HeaderBodyRequestRid, HeaderBodyRequestStreamCredits, HeaderBodyRequestTarget, PipeFrame,
+	TrackPromise,
 };
 use crate::internal::{self, Incoming};
 use crate::link::{CAPACITY, PEER};
@@ -25,11 +25,11 @@ use crate::packet::{self, OutgoingMessage, RequestId};
 use crate::peer::{CallTarget, DynPeer, UnaryOutcome};
 use crate::pipe::driver::{self, INBAND, INBAND_RANK, Link, Role, SessionKey, Shared};
 use crate::pipe::rendezvous::{Broker, Message, Ticket, Token};
-use crate::pipe::session::{Frame, SessionConfig};
+use crate::pipe::session::SessionConfig;
 use crate::pipe::{
 	Forget, Outcome, Pipe, PipeAccept, PipeCarrier, PipeProvider, PipeStream, SESSION,
 };
-use crate::resource::{self, Cleanup, Pump, RegisterResources, ResourceId};
+use crate::resource::{Cleanup, Pump, RegisterResources, ResourceId, ResourceIds};
 // use crate::polling::notification::OpaquePollingNotification;
 // use crate::polling::request::OpaquePollingRequest;
 use crate::route::{ExportPolicy, RouteEvent, RouteSet, Rtt};
@@ -38,7 +38,7 @@ use crate::stream::{
 	StreamEvent, TryAcquireError,
 };
 use crate::util::AbortOnDrop;
-use crate::{AddressT, Config, Port, Transit, decode_body, encode_address, pds};
+use crate::{AddressT, Clock, Config, Port, Transit, encode_address, pds};
 use bytes::Bytes;
 use futures::Future;
 use futures::future::BoxFuture;
@@ -119,7 +119,7 @@ struct QueuedCall<C: Config> {
 	method: u32,
 	rid: Option<RequestId>,
 	stream_credits: Option<u32>,
-	track_promise: bool,
+	track_promise: TrackPromise,
 	body: Bytes,
 }
 
@@ -155,6 +155,7 @@ pub(crate) struct RpcInner<C: Config> {
 	last_request_id: u64,
 	next_cap_id: u32,
 
+	resource_ids: Arc<ResourceIds>,
 	/// C::Address is kept so we can drop resources on peer disconnection.
 	resources: HashMap<ResourceId, (C::Address, Cleanup)>,
 
@@ -180,8 +181,9 @@ pub(crate) struct RpcInner<C: Config> {
 	pipe_carriers: Vec<(&'static str, u8, Arc<dyn PipeCarrier<C>>)>,
 	carrier_available: HashMap<(&'static str, C::Address), bool>,
 	session_config: SessionConfig,
+	clock: Arc<dyn Clock>,
 	index_capacity: u16,
-	reachability: Vec<Sender<(C::Address, bool)>>,
+	reachability: Vec<Sender<(C::Address, Reachability)>>,
 }
 
 fn export_policy<C: Config>(
@@ -219,12 +221,8 @@ struct JoinWait<Address> {
 	tx: oneshot::Sender<Result<Joined<Address>, String>>,
 }
 
-fn offer_refusal<A: AddressT>(peer: &A, id: u64) -> OutgoingMessage<A> {
-	internal::pipe_failed(
-		peer,
-		ResourceId(id),
-		"the other end of the pipe stopped connecting",
-	)
+fn offer_refusal<A: AddressT>(peer: &A, id: ResourceId) -> OutgoingMessage<A> {
+	internal::pipe_failed(peer, id, "the other end of the pipe stopped connecting")
 }
 
 struct JoinGuard<Address: AddressT> {
@@ -277,6 +275,7 @@ struct PeerHost<C: Config> {
 	peer: C::Address,
 	peer_bytes: Vec<u8>,
 	tx: Sender<RootEvent<C::Address>>,
+	resource_ids: Arc<ResourceIds>,
 }
 
 impl<C: Config> DynPeer for PeerHost<C> {
@@ -286,6 +285,10 @@ impl<C: Config> DynPeer for PeerHost<C> {
 
 	fn peer_bytes(&self) -> &[u8] {
 		&self.peer_bytes
+	}
+
+	fn resource_ids(&self) -> &Arc<ResourceIds> {
+		&self.resource_ids
 	}
 
 	fn resource_drop(&self, id: ResourceId) -> Cleanup {
@@ -398,7 +401,12 @@ impl<C: Config> DynPeer for PeerHost<C> {
 					handle: Some(handle),
 				} => {
 					guard.armed = false;
-					let host = peer_host::<C>(self.rpc.clone(), peer, self.tx.clone());
+					let host = peer_host::<C>(
+						self.rpc.clone(),
+						peer,
+						self.tx.clone(),
+						self.resource_ids.clone(),
+					);
 					Pipe::received(handle, host).connect().await
 				}
 				Joined::Peer { peer, handle: None } => {
@@ -407,7 +415,7 @@ impl<C: Config> DynPeer for PeerHost<C> {
 					};
 					let (pipe, accept) = rpc.remote(peer.clone()).pipe(hint).await?;
 					let handle = pipe.take_offer().expect("a fresh pipe is unsent");
-					let id = ResourceId(handle.id);
+					let id = handle.id;
 					let _settle = SettleGuard {
 						tx: self.tx.clone(),
 						peer: peer.clone(),
@@ -510,7 +518,7 @@ impl<C: Config> DynPeer for PeerHost<C> {
 		&self,
 		target: CallTarget,
 		method: u32,
-		track_promise: bool,
+		track_promise: TrackPromise,
 		encoded: Encoded,
 	) -> Result<(RequestId, oneshot::Receiver<UnaryOutcome>, Vec<AbortHandle>), RpcError> {
 		let rpc = self.rpc.upgrade().ok_or(RpcError::Disconnected)?;
@@ -576,6 +584,7 @@ fn peer_host<C: Config>(
 	rpc: Weak<RwLock<RpcInner<C>>>,
 	peer: C::Address,
 	tx: Sender<RootEvent<C::Address>>,
+	resource_ids: Arc<ResourceIds>,
 ) -> Arc<dyn DynPeer> {
 	let peer_bytes = encode_address(&peer);
 	Arc::new(PeerHost {
@@ -583,6 +592,7 @@ fn peer_host<C: Config>(
 		peer,
 		peer_bytes,
 		tx,
+		resource_ids,
 	})
 }
 
@@ -633,27 +643,23 @@ impl Encoded {
 
 fn encode_with_peer(
 	peer: &Arc<dyn DynPeer>,
-	serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+	serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
 ) -> Result<Encoded, RpcError> {
-	let (body, parked, pumps, local_caps, send_tokens) =
-		resource::with_encode(peer.clone(), || {
-			let mut output = pds::Output::new();
-			serialize(&mut output).map(|()| output.into_inner())
-		});
+	let (body, collected) = EncodeContext::peer(peer.clone()).encode(serialize);
 	match body {
 		Ok(body) => Ok(Encoded {
 			body,
-			parked,
-			pumps,
+			parked: collected.parked,
+			pumps: collected.pumps,
 			promise_caps: Vec::new(),
-			local_caps,
-			send_tokens,
+			local_caps: collected.local_caps,
+			send_tokens: collected.send_tokens,
 		}),
 		Err(e) => {
-			for (_, cleanup) in parked {
+			for (_, cleanup) in collected.parked {
 				cleanup();
 			}
-			drop(pumps);
+			drop(collected.pumps);
 			Err(RpcError::Encode(e))
 		}
 	}
@@ -679,7 +685,7 @@ struct RawSinkImpl<C: Config> {
 impl<C: Config> RawSinkImpl<C> {
 	fn send_encoded_after_credit(
 		&self,
-		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
 	) -> Result<(), StreamClosed> {
 		let encoded = match encode_with_peer(&self.peer_dyn, serialize) {
 			Ok(encoded) => encoded,
@@ -727,7 +733,7 @@ impl<C: Config> RawSinkImpl<C> {
 impl<C: Config> RawSinkErased for RawSinkImpl<C> {
 	fn try_send_item(
 		&self,
-		serialize: &mut dyn FnMut(&mut pds::Output) -> pds::Result<()>,
+		serialize: &mut dyn FnMut(&mut EncodeOutput) -> pds::Result<()>,
 	) -> Result<(), TryAcquireError> {
 		self.credits.try_acquire()?;
 		self.send_encoded_after_credit(serialize)
@@ -736,7 +742,7 @@ impl<C: Config> RawSinkErased for RawSinkImpl<C> {
 
 	fn send_item(
 		self: Arc<Self>,
-		serialize: Box<dyn FnOnce(&mut pds::Output) -> pds::Result<()> + Send>,
+		serialize: Box<dyn FnOnce(&mut EncodeOutput) -> pds::Result<()> + Send>,
 	) -> BoxFuture<'static, Result<(), StreamClosed>> {
 		Box::pin(async move {
 			self.credits.acquire().await?;
@@ -769,33 +775,33 @@ pub struct Call<C: Config> {
 	peer: Arc<dyn DynPeer>,
 	from: C::Address,
 	body: Bytes,
-	track_promise: bool,
+	track_promise: TrackPromise,
 }
 impl<C: Config> Call<C> {
 	pub fn decode<T>(
 		&self,
-		deserialize: impl FnOnce(&mut pds::Input<'_>) -> pds::Result<T>,
+		deserialize: impl FnOnce(&mut DecodeInput) -> pds::Result<T>,
 	) -> Result<T, HandlerError> {
-		resource::with_decode(self.peer.clone(), || decode_body(&self.body, deserialize)).map_err(
-			|e| {
+		DecodeContext::peer(self.peer.clone())
+			.decode(&self.body, deserialize)
+			.map_err(|e| {
 				warn!("malformed message from {:?}: {e}", self.from);
 				HandlerError::BadRequest(e.to_string())
-			},
-		)
+			})
 	}
 	pub fn encode(
 		&self,
-		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
 	) -> Result<Encoded, HandlerError> {
 		encode_with_peer(&self.peer, serialize).map_err(HandlerError::Rpc)
 	}
 	pub fn encode_promise(
 		&self,
-		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
 		collect: impl FnOnce(&mut Vec<(Vec<u32>, CapHandle)>),
 	) -> Result<Encoded, HandlerError> {
 		let mut encoded = self.encode(serialize)?;
-		if self.track_promise {
+		if self.track_promise == TrackPromise::Yes {
 			collect(&mut encoded.promise_caps);
 		}
 		Ok(encoded)
@@ -845,6 +851,8 @@ impl<C: Config> RpcInner<C> {
 		match self.services.entry(id) {
 			Entry::Occupied(e) if *e.get() == name => {}
 			Entry::Occupied(e) => {
+				// korsai-ignore[panic-reachable-from-pub]: No prettier api exists yet, but endpoint registration
+				// code should never be called dynamically
 				panic!(
 					"services {} and {name} have the same id {id:#010x}",
 					e.get()
@@ -858,6 +866,8 @@ impl<C: Config> RpcInner<C> {
 	fn register_endpoint(&mut self, service: u32, method: u32, endpoint: Endpoint<C>) {
 		match self.endpoints.entry((service, method)) {
 			Entry::Occupied(_) => {
+				// korsai-ignore[panic-reachable-from-pub]: No prettier api exists yet, but endpoint registration
+				// code should never be called dynamically
 				panic!("endpoint {service:#010x}/{method} is already registered")
 			}
 			Entry::Vacant(e) => {
@@ -1082,7 +1092,15 @@ impl<C: Config> RpcInner<C> {
 	}
 
 	fn notify(&mut self, to: C::Address, target: CallTarget, method: u32, encoded: Encoded) {
-		let message = packet::request(&to, &target, method, None, None, false, &encoded.body);
+		let message = packet::request(
+			&to,
+			&target,
+			method,
+			None,
+			None,
+			TrackPromise::No,
+			&encoded.body,
+		);
 		let resources = encoded.parked.iter().map(|(id, _)| *id).collect();
 		self.handle_register_resources(RegisterResources {
 			holder: to,
@@ -1216,7 +1234,7 @@ impl<C: Config> RpcInner<C> {
 		to: C::Address,
 		target: CallTarget,
 		method: u32,
-		track_promise: bool,
+		track_promise: TrackPromise,
 		encoded: Encoded,
 	) -> (RequestId, oneshot::Receiver<UnaryOutcome>, Vec<AbortHandle>) {
 		let id = self.next_request_id();
@@ -1269,7 +1287,7 @@ impl<C: Config> RpcInner<C> {
 			to.clone(),
 			CallTarget::Service(service),
 			method,
-			false,
+			TrackPromise::No,
 			encoded,
 		);
 		(
@@ -1314,7 +1332,7 @@ impl<C: Config> RpcInner<C> {
 			method,
 			Some(&id),
 			Some(window),
-			false,
+			TrackPromise::No,
 			&encoded.body,
 		);
 		let resources = encoded.parked.iter().map(|(id, _)| *id).collect();
@@ -1338,10 +1356,10 @@ impl<C: Config> RpcInner<C> {
 		&mut self,
 		rid: RequestId,
 		to: C::Address,
-		streaming: bool,
+		ctx: ErrorContext,
 		failure: RpcFailure<'_>,
 	) {
-		if streaming {
+		if ctx == ErrorContext::Streaming {
 			let lane = packet::stream_lane(&self.me, &to, &rid);
 			let out = packet::response_stream_failed(&rid, &to, &failure);
 			self.tx
@@ -1375,16 +1393,16 @@ impl<C: Config> RpcInner<C> {
 		for event in events {
 			match event {
 				RouteEvent::Reachable(to) => {
-					self.broker.reachable(&to, Instant::now());
-					self.inband_carrier(&to, true);
-					self.notify_reachability(&to, true);
+					self.broker.reachable(&to, self.clock.now());
+					self.inband_carrier_up(&to);
+					self.notify_reachability(&to, Reachability::Reachable);
 					self.tx
 						.send(RootEvent::NotifyConnectionWaiters(to))
 						.expect("not closed");
 				}
 				RouteEvent::Unreachable(to) => {
 					self.on_unreachable(to.clone());
-					self.notify_reachability(&to, false);
+					self.notify_reachability(&to, Reachability::Unreachable);
 				}
 				RouteEvent::Advertise {
 					neighbor,
@@ -1410,7 +1428,7 @@ impl<C: Config> RpcInner<C> {
 			}
 		}
 	}
-	fn notify_reachability(&mut self, to: &C::Address, reachable: bool) {
+	fn notify_reachability(&mut self, to: &C::Address, reachable: Reachability) {
 		self.reachability
 			.retain(|listener| listener.send((to.clone(), reachable)).is_ok());
 	}
@@ -1618,7 +1636,7 @@ impl<C: Config> RpcInner<C> {
 			}
 		}
 	}
-	fn refuse_offer(&self, peer: &C::Address, id: u64) {
+	fn refuse_offer(&self, peer: &C::Address, id: ResourceId) {
 		let _ = self.tx.send(offer_refusal(peer, id).into());
 	}
 	fn pipe_settled(&mut self, peer: C::Address, id: ResourceId) {
@@ -1631,7 +1649,7 @@ impl<C: Config> RpcInner<C> {
 			return;
 		}
 		if let Some(rendezvous) = self.brokered_sessions.remove(&key) {
-			self.rendezvous_send(rendezvous, Message::Release { id: id.0 });
+			self.rendezvous_send(rendezvous, Message::Release { id });
 		}
 	}
 	fn pipe_transit_granted(
@@ -1650,12 +1668,12 @@ impl<C: Config> RpcInner<C> {
 				id,
 				from_offerer: true,
 				..
-			}) => self.broker.allows(sender, receiver, id.0),
+			}) => self.broker.allows(sender, receiver, id),
 			Ok(
 				Incoming::PipeFrame { id, .. }
 				| Incoming::PipeConnected { id, .. }
 				| Incoming::PipeFailed { id, .. },
-			) => self.broker.allows(receiver, sender, id.0),
+			) => self.broker.allows(receiver, sender, id),
 			_ => false,
 		}
 	}
@@ -1678,15 +1696,13 @@ impl<C: Config> RpcInner<C> {
 		else {
 			return;
 		};
-		if matches!(frame, Frame::Reset { .. }) {
+		if matches!(frame, PipeFrame::Reset(_)) {
 			return;
 		}
 		let Some(outbox) = self.outbox_for(sender) else {
 			return;
 		};
-		let reset = Frame::Reset {
-			error: "the pipe is not brokered here anymore".to_owned(),
-		};
+		let reset = PipeFrame::Reset("the pipe is not brokered here anymore".to_owned());
 		let reply = internal::pipe_frame(sender, id, !from_offerer, &reset).message;
 		let addressing = Addressing::Transit {
 			sender: receiver,
@@ -1695,7 +1711,7 @@ impl<C: Config> RpcInner<C> {
 		let _ = outbox.route(reply, addressing, Lane::Control);
 	}
 	fn on_unreachable(&mut self, to: C::Address) {
-		let out = self.broker.unreachable(&to, Instant::now());
+		let out = self.broker.unreachable(&to, self.clock.now());
 		self.rendezvous_all(out);
 		let orphaned: Vec<(Token, bool)> = self
 			.joins
@@ -1712,7 +1728,7 @@ impl<C: Config> RpcInner<C> {
 		}
 		self.brokered_sessions
 			.retain(|_, rendezvous| *rendezvous != to);
-		self.inband_carrier(&to, false);
+		self.inband_carrier_down(&to);
 		self.responses.retain(|_, pending| match pending {
 			PendingResponse::Unary { target, .. } => *target != to,
 			PendingResponse::Stream { target, events, .. } => {
@@ -1974,15 +1990,15 @@ impl<C: Config> RpcInner<C> {
 			.copied()
 			.unwrap_or(true)
 	}
-	#[cfg(test)]
+	#[cfg(all(test, madsim))]
 	pub(crate) fn sessions_retransmitted(&self) -> u64 {
 		self.sessions.values().map(|s| s.retransmitted()).sum()
 	}
-	#[cfg(test)]
+	#[cfg(all(test, madsim))]
 	pub(crate) fn revoke_pipe_grants(&mut self) {
 		self.broker.revoke();
 	}
-	#[cfg(test)]
+	#[cfg(all(test, madsim))]
 	pub(crate) fn rendezvous_empty(&self) -> bool {
 		self.broker.is_empty()
 			&& self.joins.is_empty()
@@ -1996,17 +2012,17 @@ impl<C: Config> RpcInner<C> {
 	pub(crate) fn remove_session(&mut self, key: &SessionKey<C::Address>) {
 		self.sessions.remove(key);
 		if let Some(rendezvous) = self.brokered_sessions.remove(key) {
-			self.rendezvous_send(rendezvous, Message::Release { id: key.id.0 });
+			self.rendezvous_send(rendezvous, Message::Release { id: key.id });
 		}
 	}
 	fn start_session(
 		&mut self,
 		key: SessionKey<C::Address>,
 		hint: &str,
-		first: Option<Frame>,
+		first: Option<PipeFrame>,
 	) -> Arc<Shared> {
-		let now = Instant::now();
-		let shared = Shared::new(self.session_config.clone(), now);
+		let now = self.clock.now();
+		let shared = Shared::new(self.session_config.clone(), now, self.clock.clone());
 		let routable = self.outbox_for(&key.peer).is_some();
 		shared.update(|state| {
 			if routable {
@@ -2028,19 +2044,19 @@ impl<C: Config> RpcInner<C> {
 		);
 		shared
 	}
-	fn inband_carrier(&self, peer: &C::Address, up: bool) {
-		let now = Instant::now();
+	fn inband_carrier_up(&self, peer: &C::Address) {
 		for (key, shared) in &self.sessions {
-			if key.peer != *peer {
-				continue;
+			if key.peer == *peer {
+				shared.update(|state| state.session.carrier_up(INBAND, INBAND_RANK, true));
 			}
-			shared.update(|state| {
-				if up {
-					state.session.carrier_up(INBAND, INBAND_RANK, true);
-				} else {
-					state.session.carrier_down(INBAND, now);
-				}
-			});
+		}
+	}
+	fn inband_carrier_down(&self, peer: &C::Address) {
+		let now = self.clock.now();
+		for (key, shared) in &self.sessions {
+			if key.peer == *peer {
+				shared.update(|state| state.session.carrier_down(INBAND, now));
+			}
 		}
 	}
 	fn received_pipe_frame(
@@ -2048,7 +2064,7 @@ impl<C: Config> RpcInner<C> {
 		source: C::Address,
 		id: ResourceId,
 		from_offerer: bool,
-		frame: Frame,
+		frame: PipeFrame,
 	) {
 		let role = if from_offerer {
 			Role::Connector
@@ -2061,7 +2077,7 @@ impl<C: Config> RpcInner<C> {
 			role,
 		};
 		if let Some(shared) = self.sessions.get(&key) {
-			let now = Instant::now();
+			let now = self.clock.now();
 			shared.update(|state| state.session.handle(frame, now));
 			return;
 		}
@@ -2084,16 +2100,14 @@ impl<C: Config> RpcInner<C> {
 				None => {}
 			}
 		}
-		if matches!(frame, Frame::Reset { .. }) {
+		if matches!(frame, PipeFrame::Reset(_)) {
 			return;
 		}
 		let reply = internal::pipe_frame(
 			&source,
 			id,
 			!from_offerer,
-			&Frame::Reset {
-				error: "no such pipe".to_owned(),
-			},
+			&PipeFrame::Reset("no such pipe".to_owned()),
 		);
 		let _ = self.tx.send(reply.into());
 	}
@@ -2139,10 +2153,30 @@ impl<C: Config> RpcInner<C> {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reachability {
+	Reachable,
+	Unreachable,
+}
+
+#[derive(PartialEq, Eq)]
+enum ErrorContext {
+	Request,
+	Streaming,
+}
+impl ErrorContext {
+	fn of_credits(stream_credits: Option<u32>) -> Self {
+		match stream_credits {
+			Some(_) => Self::Streaming,
+			None => Self::Request,
+		}
+	}
+}
+
 fn handler_error_packet<A: AddressT>(
 	rid: &RequestId,
 	to: &A,
-	streaming: bool,
+	ctx: ErrorContext,
 	err: HandlerError,
 ) -> OutgoingMessage<A> {
 	match err {
@@ -2152,7 +2186,7 @@ fn handler_error_packet<A: AddressT>(
 			message,
 			body,
 		} => {
-			if streaming {
+			if ctx == ErrorContext::Streaming {
 				packet::response_stream_thrown(rid, to, id, &name, &message, &body)
 			} else {
 				packet::response_thrown(rid, to, id, &name, &message, &body)
@@ -2160,7 +2194,7 @@ fn handler_error_packet<A: AddressT>(
 		}
 		HandlerError::BadRequest(msg) => {
 			let f = RpcFailure::BadRequest(&msg);
-			if streaming {
+			if ctx == ErrorContext::Streaming {
 				packet::response_stream_failed(rid, to, &f)
 			} else {
 				packet::response_failed(rid, to, &f)
@@ -2182,7 +2216,7 @@ fn handler_error_packet<A: AddressT>(
 					RpcFailure::Internal(&msg)
 				}
 			};
-			if streaming {
+			if ctx == ErrorContext::Streaming {
 				packet::response_stream_failed(rid, to, &f)
 			} else {
 				packet::response_failed(rid, to, &f)
@@ -2256,10 +2290,10 @@ fn resolve_promise_slot<C: Config>(
 							inner.write().expect("write").respond_failure(
 								q_rid.clone(),
 								q.sender.clone(),
-								q.stream_credits.is_some(),
+								ErrorContext::of_credits(q.stream_credits),
 								RpcFailure::BrokenPromise(&reason),
 							);
-							if q.track_promise {
+							if q.track_promise == TrackPromise::Yes {
 								fail_promise_slots(inner, q.sender, q_rid, reason);
 							}
 						}
@@ -2307,10 +2341,10 @@ fn fail_promise_slots<C: Config>(
 				inner.write().expect("write").respond_failure(
 					q_rid.clone(),
 					q.sender.clone(),
-					q.stream_credits.is_some(),
+					ErrorContext::of_credits(q.stream_credits),
 					RpcFailure::BrokenPromise(&reason),
 				);
-				if q.track_promise {
+				if q.track_promise == TrackPromise::Yes {
 					worklist.push_back((q.sender, q_rid, reason.clone()));
 				}
 			}
@@ -2328,7 +2362,7 @@ fn dispatch_cap_handle<C: Config>(
 	method: u32,
 	rid: Option<RequestId>,
 	stream_credits: Option<u32>,
-	track_promise: bool,
+	track_promise: TrackPromise,
 	body: Bytes,
 ) {
 	let server: Arc<dyn DynCapServer> = match cap.as_local_server() {
@@ -2359,11 +2393,17 @@ fn dispatch_cap_server<C: Config>(
 	method: u32,
 	rid: Option<RequestId>,
 	stream_credits: Option<u32>,
-	track_promise: bool,
+	track_promise: TrackPromise,
 	body: Bytes,
 ) {
 	let flags = server.method_flags(method);
-	let peer_dyn = peer_host::<C>(Arc::downgrade(&inner), sender.clone(), tx.clone());
+	let resource_ids = inner.read().expect("read").resource_ids.clone();
+	let peer_dyn = peer_host::<C>(
+		Arc::downgrade(&inner),
+		sender.clone(),
+		tx.clone(),
+		resource_ids,
+	);
 	let call = DynCall::remote(peer_dyn.clone(), body, track_promise);
 	match (flags, rid, stream_credits) {
 		(Some(CapMethodFlags::Request { .. } | CapMethodFlags::Proxy), Some(rid), None) => {
@@ -2399,7 +2439,12 @@ fn dispatch_cap_server<C: Config>(
 					Ok(Err(e)) => {
 						let reason = handler_error_reason(&e);
 						(
-							Some(handler_error_packet(&rid, &sender, false, e)),
+							Some(handler_error_packet(
+								&rid,
+								&sender,
+								ErrorContext::Request,
+								e,
+							)),
 							vec![],
 							vec![],
 							vec![],
@@ -2448,7 +2493,7 @@ fn dispatch_cap_server<C: Config>(
 				} else {
 					drop(send_tokens);
 				}
-				if track_promise {
+				if track_promise == TrackPromise::Yes {
 					resolve_promise_slot(&inner, &me, &tx, sender, rid, promise_outcome);
 				}
 			});
@@ -2457,7 +2502,7 @@ fn dispatch_cap_server<C: Config>(
 			inner.write().expect("write").respond_failure(
 				rid,
 				sender,
-				true,
+				ErrorContext::Streaming,
 				RpcFailure::NotStreaming,
 			);
 		}
@@ -2465,7 +2510,7 @@ fn dispatch_cap_server<C: Config>(
 			inner.write().expect("write").respond_failure(
 				rid,
 				sender,
-				true,
+				ErrorContext::Streaming,
 				RpcFailure::Protocol("initial stream_credits must be > 0"),
 			);
 		}
@@ -2505,7 +2550,12 @@ fn dispatch_cap_server<C: Config>(
 				let lane = packet::stream_lane(&me, &sender, &rid);
 				let terminal = match result {
 					Ok(Ok(())) => Some(packet::response_stream_end(&rid, &sender)),
-					Ok(Err(e)) => Some(handler_error_packet(&rid, &sender, true, e)),
+					Ok(Err(e)) => Some(handler_error_packet(
+						&rid,
+						&sender,
+						ErrorContext::Streaming,
+						e,
+					)),
 					Err(join_err) if join_err.is_cancelled() => None,
 					Err(join_err) => {
 						warn!("capability stream handler panicked: {join_err}");
@@ -2528,10 +2578,10 @@ fn dispatch_cap_server<C: Config>(
 			inner.write().expect("write").respond_failure(
 				rid.clone(),
 				sender.clone(),
-				false,
+				ErrorContext::Request,
 				RpcFailure::Protocol(&msg),
 			);
-			if track_promise {
+			if track_promise == TrackPromise::Yes {
 				fail_promise_slots(&inner, sender, rid, msg);
 			}
 		}
@@ -2542,10 +2592,10 @@ fn dispatch_cap_server<C: Config>(
 			inner.write().expect("write").respond_failure(
 				rid.clone(),
 				sender.clone(),
-				stream_credits.is_some(),
+				ErrorContext::of_credits(stream_credits),
 				RpcFailure::UnknownMethod,
 			);
-			if track_promise {
+			if track_promise == TrackPromise::Yes {
 				fail_promise_slots(&inner, sender, rid, "unknown method".to_owned());
 			}
 		}
@@ -2566,10 +2616,10 @@ fn dispatch_cap_server<C: Config>(
 			inner.write().expect("write").respond_failure(
 				rid.clone(),
 				sender.clone(),
-				stream_credits.is_some(),
+				ErrorContext::of_credits(stream_credits),
 				RpcFailure::Protocol(&msg),
 			);
-			if track_promise {
+			if track_promise == TrackPromise::Yes {
 				fail_promise_slots(&inner, sender, rid, msg);
 			}
 		}
@@ -2636,7 +2686,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 			}
 			if origin == me {
 				let mut inner = inner.write().expect("write");
-				let rid = RequestId(response.rid);
+				let rid = response.rid.clone();
 				if sender_index == PEER && inner.acked(&packet_source, &rid) {
 					return;
 				}
@@ -2647,7 +2697,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 				warn!("refused to forward a response from {from:?} to {origin:?}");
 				return;
 			}
-			let lane = packet::response_lane(&from, &origin, response.rid, &response.status);
+			let lane = packet::response_lane(&from, &origin, response.rid.0, &response.status);
 			let inner = inner.write().expect("write");
 			let Some(forwarder) = inner.forwarder_for(&origin) else {
 				warn!("could not forward a response to {origin:?}");
@@ -2663,14 +2713,14 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 		}
 		HeaderBody::Request(request) => {
 			let rid = match request.rid {
-				HeaderBodyRequestRid::Some(r) => Some(RequestId(r)),
+				HeaderBodyRequestRid::Some(r) => Some(r),
 				HeaderBodyRequestRid::None => None,
 			};
 			let stream_credits = match request.stream_credits {
 				HeaderBodyRequestStreamCredits::Some(c) => Some(c),
 				HeaderBodyRequestStreamCredits::None => None,
 			};
-			let track_promise = matches!(request.track_promise, HeaderBodyRequestTrackPromise::Yes);
+			let track_promise = request.track_promise;
 			let transit_service = match &request.target {
 				HeaderBodyRequestTarget::Service(s) => *s,
 				HeaderBodyRequestTarget::Cap(_) | HeaderBodyRequestTarget::Promise(_) => 0,
@@ -2713,7 +2763,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 						inner.respond_failure(
 							rid,
 							sender,
-							stream_credits.is_some(),
+							ErrorContext::of_credits(stream_credits),
 							RpcFailure::Internal("could not forward message: refused"),
 						);
 					};
@@ -2724,7 +2774,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 						inner.respond_failure(
 							rid,
 							sender,
-							stream_credits.is_some(),
+							ErrorContext::of_credits(stream_credits),
 							RpcFailure::Internal("could not forward message: no connection"),
 						);
 					};
@@ -2753,7 +2803,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 						inner.respond_failure(
 							rid,
 							sender,
-							stream_credits.is_some(),
+							ErrorContext::of_credits(stream_credits),
 							RpcFailure::Internal("could not forward message: no connection"),
 						);
 					}
@@ -2765,7 +2815,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 
 			// If this call is promise-tracked, install a `Pending` slot BEFORE spawning/queuing so
 			// subsequent pipelined calls on `rid` find it immediately.
-			if track_promise
+			if track_promise == TrackPromise::Yes
 				&& let Some(ref r) = rid
 				&& stream_credits.is_none()
 			{
@@ -2784,7 +2834,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 						.read()
 						.expect("read")
 						.exported_caps
-						.get(&(sender.clone(), CapId(cap_id)))
+						.get(&(sender.clone(), cap_id))
 						.map(|e| e.server.clone());
 					match server {
 						Some(server) => {
@@ -2806,10 +2856,10 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 								inner.write().expect("write").respond_failure(
 									rid.clone(),
 									sender.clone(),
-									stream_credits.is_some(),
+									ErrorContext::of_credits(stream_credits),
 									RpcFailure::UnknownCapability,
 								);
-								if track_promise {
+								if track_promise == TrackPromise::Yes {
 									fail_promise_slots(
 										&inner,
 										sender,
@@ -2823,7 +2873,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 					return;
 				}
 				HeaderBodyRequestTarget::Promise(pref) => {
-					let target_rid = RequestId(pref.rid);
+					let target_rid = pref.rid.clone();
 					let path = pref.path;
 					enum Action {
 						Queued,
@@ -2868,10 +2918,10 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 								inner.write().expect("write").respond_failure(
 									rid.clone(),
 									sender.clone(),
-									stream_credits.is_some(),
+									ErrorContext::of_credits(stream_credits),
 									RpcFailure::Protocol(&msg),
 								);
-								if track_promise {
+								if track_promise == TrackPromise::Yes {
 									fail_promise_slots(&inner, sender, rid, msg);
 								}
 							}
@@ -2895,10 +2945,10 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 								inner.write().expect("write").respond_failure(
 									rid.clone(),
 									sender.clone(),
-									stream_credits.is_some(),
+									ErrorContext::of_credits(stream_credits),
 									RpcFailure::BrokenPromise(&reason),
 								);
-								if track_promise {
+								if track_promise == TrackPromise::Yes {
 									fail_promise_slots(&inner, sender, rid, reason);
 								}
 							}
@@ -2956,15 +3006,20 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 						}
 						return;
 					}
-					let (endpoint, service_known) = {
+					let (endpoint, service_known, resource_ids) = {
 						let r = inner.read().expect("read");
 						(
 							r.endpoints.get(&(service, method)).cloned(),
 							r.services.contains_key(&service),
+							r.resource_ids.clone(),
 						)
 					};
-					let peer_dyn =
-						peer_host::<C>(Arc::downgrade(&inner), sender.clone(), tx.clone());
+					let peer_dyn = peer_host::<C>(
+						Arc::downgrade(&inner),
+						sender.clone(),
+						tx.clone(),
+						resource_ids,
+					);
 					let call = Call {
 						peer: peer_dyn.clone(),
 						from: sender.clone(),
@@ -3013,7 +3068,12 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 										Ok(Err(e)) => {
 											let reason = handler_error_reason(&e);
 											(
-												Some(handler_error_packet(&rid, &sender, false, e)),
+												Some(handler_error_packet(
+													&rid,
+													&sender,
+													ErrorContext::Request,
+													e,
+												)),
 												vec![],
 												vec![],
 												vec![],
@@ -3062,7 +3122,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 								} else {
 									drop(send_tokens);
 								}
-								if track_promise {
+								if track_promise == TrackPromise::Yes {
 									resolve_promise_slot(
 										&inner,
 										&me,
@@ -3078,7 +3138,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 							inner.write().expect("write").respond_failure(
 								rid,
 								sender,
-								true,
+								ErrorContext::Streaming,
 								RpcFailure::NotStreaming,
 							);
 						}
@@ -3086,7 +3146,7 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 							inner.write().expect("write").respond_failure(
 								rid,
 								sender,
-								true,
+								ErrorContext::Streaming,
 								RpcFailure::Protocol("initial stream_credits must be > 0"),
 							);
 						}
@@ -3126,9 +3186,12 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 								let lane = packet::stream_lane(&me, &sender, &rid);
 								let terminal = match result {
 									Ok(Ok(())) => Some(packet::response_stream_end(&rid, &sender)),
-									Ok(Err(e)) => {
-										Some(handler_error_packet(&rid, &sender, true, e))
-									}
+									Ok(Err(e)) => Some(handler_error_packet(
+										&rid,
+										&sender,
+										ErrorContext::Streaming,
+										e,
+									)),
 									Err(join_err) if join_err.is_cancelled() => None,
 									Err(join_err) => {
 										warn!("stream handler panicked: {join_err}");
@@ -3151,10 +3214,10 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 							inner.write().expect("write").respond_failure(
 								rid.clone(),
 								sender.clone(),
-								false,
+								ErrorContext::Request,
 								RpcFailure::Protocol(&msg),
 							);
-							if track_promise {
+							if track_promise == TrackPromise::Yes {
 								fail_promise_slots(&inner, sender, rid, msg);
 							}
 						}
@@ -3176,10 +3239,10 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 							inner.write().expect("write").respond_failure(
 								rid.clone(),
 								sender.clone(),
-								stream_credits.is_some(),
+								ErrorContext::of_credits(stream_credits),
 								failure,
 							);
-							if track_promise {
+							if track_promise == TrackPromise::Yes {
 								fail_promise_slots(&inner, sender, rid, reason.to_owned());
 							}
 						}
@@ -3196,10 +3259,10 @@ async fn handle_connection_message<C: Config>(rpc: Rpc<C>, input: ConnectionMess
 							inner.write().expect("write").respond_failure(
 								rid.clone(),
 								sender.clone(),
-								stream_credits.is_some(),
+								ErrorContext::of_credits(stream_credits),
 								RpcFailure::Protocol(&msg),
 							);
-							if track_promise {
+							if track_promise == TrackPromise::Yes {
 								fail_promise_slots(&inner, sender, rid, msg);
 							}
 						}
@@ -3253,8 +3316,16 @@ impl<C: Config> Remote<C> {
 	}
 
 	fn peer_dyn(&self) -> Arc<dyn DynPeer> {
-		let tx = self.rpc.inner.read().expect("read").tx.clone();
-		peer_host(Arc::downgrade(&self.rpc.inner), self.address.clone(), tx)
+		let (tx, resource_ids) = {
+			let inner = self.rpc.inner.read().expect("read");
+			(inner.tx.clone(), inner.resource_ids.clone())
+		};
+		peer_host(
+			Arc::downgrade(&self.rpc.inner),
+			self.address.clone(),
+			tx,
+			resource_ids,
+		)
 	}
 
 	#[doc(hidden)]
@@ -3262,8 +3333,8 @@ impl<C: Config> Remote<C> {
 		&self,
 		service: u32,
 		method: u32,
-		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
-		deserialize: impl FnOnce(&mut pds::Input<'_>) -> pds::Result<T>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		deserialize: impl FnOnce(&mut DecodeInput) -> pds::Result<T>,
 		decode_err: impl FnOnce(u32, String, String, Bytes) -> E,
 	) -> Result<T, E> {
 		let peer = self.peer_dyn();
@@ -3275,10 +3346,9 @@ impl<C: Config> Remote<C> {
 		let res = ch.await;
 		guard.defuse();
 		match res {
-			Ok(UnaryOutcome::Ok(body)) => {
-				resource::with_decode(peer, || decode_body(&body, deserialize))
-					.map_err(|e| RpcError::Decode(e).into())
-			}
+			Ok(UnaryOutcome::Ok(body)) => DecodeContext::peer(peer)
+				.decode(&body, deserialize)
+				.map_err(|e| RpcError::Decode(e).into()),
 			Ok(UnaryOutcome::Thrown {
 				id,
 				name,
@@ -3296,8 +3366,8 @@ impl<C: Config> Remote<C> {
 		&self,
 		service: u32,
 		method: u32,
-		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
-		decode: fn(&mut pds::Input<'_>) -> pds::Result<T>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		decode: fn(&mut DecodeInput) -> pds::Result<T>,
 		decode_err: fn(u32, String, String, Bytes) -> E,
 		build_pipeline: impl FnOnce(PromiseCtx) -> P,
 		resolve: fn(&T, &mut PromiseResolver),
@@ -3325,8 +3395,8 @@ impl<C: Config> Remote<C> {
 		&self,
 		service: u32,
 		method: u32,
-		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
-		deserialize: impl Fn(&mut pds::Input<'_>) -> pds::Result<T> + Send + Sync + 'static,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		deserialize: impl Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync + 'static,
 		decode_err: impl FnOnce(u32, String, String, Bytes) -> E + Send + 'static,
 	) -> OutputStream<T, E>
 	where
@@ -3362,7 +3432,7 @@ impl<C: Config> Remote<C> {
 		&self,
 		service: u32,
 		method: u32,
-		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
 	) -> Result<(), RpcError> {
 		let peer = self.peer_dyn();
 		let encoded = encode_with_peer(&peer, serialize)?;
@@ -3405,7 +3475,7 @@ impl<C: Config> Remote<C> {
 				),
 			}
 		}
-		let id = resource::next_id();
+		let id = self.rpc.inner.read().expect("read").resource_ids.next();
 		let (outcome_tx, outcome) = unbounded_channel();
 		let (session_tx, session_rx) = oneshot::channel();
 		let tx = {
@@ -3609,6 +3679,7 @@ impl<C: Config> Rpc<C> {
 			connect_tx: connection_tx2,
 			last_request_id: Default::default(),
 			next_cap_id: 1,
+			resource_ids: Default::default(),
 			resources: Default::default(),
 			exported_caps: Default::default(),
 			promises: Default::default(),
@@ -3629,6 +3700,7 @@ impl<C: Config> Rpc<C> {
 				max_frame: 16 << 10,
 				..SessionConfig::default()
 			},
+			clock: C::clock(),
 			index_capacity: CAPACITY,
 			reachability: Vec::new(),
 		}));
@@ -3665,7 +3737,7 @@ impl<C: Config> Rpc<C> {
 		let mut inner = self.inner.write().expect("write");
 		inner.reexport(neighbor);
 	}
-	pub fn reachability(&self) -> UnboundedReceiver<(C::Address, bool)> {
+	pub fn reachability(&self) -> UnboundedReceiver<(C::Address, Reachability)> {
 		let (tx, rx) = unbounded_channel();
 		let mut inner = self.inner.write().expect("write");
 		inner.reachability.push(tx);
@@ -3798,7 +3870,7 @@ impl<C: Config> Rpc<C> {
 			};
 			let key = SessionKey {
 				peer,
-				id: ResourceId(hello.id),
+				id: hello.id,
 				role: if hello.from_offerer {
 					Role::Connector
 				} else {
@@ -3868,7 +3940,7 @@ impl<C: Config> Rpc<C> {
 		self.inner.write().expect("write").index_capacity = capacity;
 	}
 
-	#[cfg(test)]
+	#[cfg(all(test, madsim))]
 	pub(crate) fn set_session_config(&self, config: SessionConfig) {
 		self.inner.write().expect("write").session_config = config;
 	}
@@ -3898,12 +3970,17 @@ impl<C: Config> Rpc<C> {
 
 	pub fn pipe_pair(&self, hint: &str) -> (Pipe, Pipe) {
 		let token: Token = rand::random();
-		let (me, tx, this) = {
+		let (me, tx, this, resource_ids) = {
 			let mut inner = self.inner.write().expect("write");
 			inner.broker.create(token);
-			(inner.me.clone(), inner.tx.clone(), inner.this.clone())
+			(
+				inner.me.clone(),
+				inner.tx.clone(),
+				inner.this.clone(),
+				inner.resource_ids.clone(),
+			)
 		};
-		let host = peer_host::<C>(this, me.clone(), tx);
+		let host = peer_host::<C>(this, me.clone(), tx, resource_ids);
 		let end = |offerer| {
 			let ticket = Ticket {
 				rendezvous: me.clone(),
@@ -3939,28 +4016,50 @@ impl std::error::Error for AlreadyConnected {}
 
 #[cfg(test)]
 mod tests {
+	#[cfg(madsim)]
 	use std::time::Duration;
 
 	use bytes::Bytes;
+	#[cfg(madsim)]
 	use pds_bytes_runtime::protobuf::write_varint;
+	#[cfg(madsim)]
 	use tokio::sync::mpsc::{Receiver, UnboundedReceiver, unbounded_channel};
-	use tokio::time::{sleep, timeout};
 
-	use super::{Encoded, JoinGuard, JoinWait, Joined, MAX_REQUEST_ID};
-	use crate::generated::PipeHandle;
+	use super::{Encoded, MAX_REQUEST_ID};
+	#[cfg(madsim)]
+	use super::{JoinGuard, JoinWait, Joined, Reachability};
+	use crate::generated::TrackPromise;
 	use crate::generated::view::{HeaderBody, ResponseStatus, RpcFailure};
+	#[cfg(madsim)]
+	use crate::generated::{PipeHandle, ResourceId};
+	#[cfg(madsim)]
 	use crate::internal::{self, Incoming};
+	#[cfg(madsim)]
 	use crate::link::PEER;
+	#[cfg(madsim)]
 	use crate::outbox::Lane;
 	use crate::packet::{self, RequestId};
 	use crate::peer::CallTarget;
+	#[cfg(madsim)]
 	use crate::pipe::rendezvous::{Message, Ticket};
+	#[cfg(madsim)]
+	use crate::testing::connect_throttled;
 	use crate::testing::generated::test::pinger;
-	use crate::testing::{Pinger, TestConfig, answering, connect, connect_throttled, link, linked};
-	use crate::{Port, Rpc, Rtt, pds};
+	#[cfg(madsim)]
+	use crate::testing::time::{now, sleep, timeout};
+	#[cfg(madsim)]
+	use crate::testing::{Pinger, connect};
+	use crate::testing::{TestConfig, answering};
+	#[cfg(madsim)]
+	use crate::testing::{link, linked};
+	#[cfg(madsim)]
+	use crate::{Port, Rtt};
+	use crate::{Resource, Rpc, pds};
 
+	#[cfg(madsim)]
 	const WAIT: Duration = Duration::from_secs(5);
 
+	#[cfg(madsim)]
 	fn client(rpc: &Rpc<TestConfig>, to: u32) -> pinger::Client<TestConfig> {
 		crate::testing::pinger(rpc, to)
 	}
@@ -3971,6 +4070,7 @@ mod tests {
 		seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 	}
 	impl Counting {
+		#[cfg(madsim)]
 		fn counts(&self) -> (usize, usize) {
 			use std::sync::atomic::Ordering::SeqCst;
 			(self.pings.load(SeqCst), self.seen.load(SeqCst))
@@ -3986,6 +4086,7 @@ mod tests {
 		}
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn a_cancelled_request_that_waits_for_a_route_is_never_sent() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -4012,6 +4113,7 @@ mod tests {
 		assert_eq!(counting.counts(), (1, 0));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn forgetting_an_address_drops_everything_that_waits_for_it() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -4042,6 +4144,7 @@ mod tests {
 		assert_eq!(counting.counts(), (1, 0));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn request_waits_for_route() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -4063,6 +4166,7 @@ mod tests {
 		assert_eq!(answer.expect("response"), 2);
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn an_offer_answering_an_abandoned_join_is_refused() {
 		let b = Rpc::<TestConfig>::new(2);
@@ -4075,7 +4179,7 @@ mod tests {
 				.joins
 				.insert((token, false), JoinWait { rendezvous: 1, tx });
 			let handle = PipeHandle {
-				id: 77,
+				id: ResourceId(77),
 				hint: "late".to_owned(),
 				candidates: Vec::new(),
 			};
@@ -4096,12 +4200,13 @@ mod tests {
 		);
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn an_offer_left_unread_by_a_cancelled_join_is_refused() {
 		let b = Rpc::<TestConfig>::new(2);
 		let (tx, joined) = tokio::sync::oneshot::channel();
 		let handle = PipeHandle {
-			id: 78,
+			id: ResourceId(78),
 			hint: "unread".to_owned(),
 			candidates: Vec::new(),
 		};
@@ -4127,6 +4232,7 @@ mod tests {
 		);
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn the_other_local_end_sees_an_abandoned_end_close() {
 		use tokio::io::AsyncReadExt as _;
@@ -4168,6 +4274,7 @@ mod tests {
 		assert_eq!(read.expect("read"), 0);
 	}
 
+	#[cfg(madsim)]
 	fn refused(rpc: &Rpc<TestConfig>, offerer: u32, pipe: u64) -> bool {
 		let inner = rpc.inner.read().expect("read");
 		inner
@@ -4187,6 +4294,7 @@ mod tests {
 			})
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn stale_connection_is_refused_until_replaced() {
 		let (a, b) = linked();
@@ -4213,6 +4321,7 @@ mod tests {
 		assert_eq!(back.expect("response"), 21);
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn request_waits_for_reconnect() {
 		let (a, b) = linked();
@@ -4236,6 +4345,7 @@ mod tests {
 		assert_eq!(answer.expect("response"), 6);
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn held_messages_keep_order() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -4269,6 +4379,7 @@ mod tests {
 		assert_eq!(got, (0..=10).collect::<Vec<_>>());
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn refused_transit_is_reported_to_the_sender() {
 		use crate::testing::SEALED;
@@ -4308,6 +4419,7 @@ mod tests {
 		assert_eq!(direct.expect("response"), 2);
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn refused_routes_are_not_learned() {
 		use crate::testing::UNROUTED;
@@ -4338,6 +4450,7 @@ mod tests {
 		assert!(a.inner.read().expect("read").set.has(&3));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn forward_failure_completes_the_right_request() {
 		let (x, n) = linked();
@@ -4381,15 +4494,19 @@ mod tests {
 		assert_eq!(answer.expect("response"), 2);
 	}
 
+	#[cfg(madsim)]
 	fn unlink(a: &Rpc<TestConfig>, b: &Rpc<TestConfig>) {
 		a.remove_direct(b.me());
 		b.remove_direct(a.me());
 	}
+	#[cfg(madsim)]
 	fn has(rpc: &Rpc<TestConfig>, address: u32) -> bool {
 		rpc.inner.read().expect("read").set.has(&address)
 	}
+	#[cfg(madsim)]
 	const SETTLE: Duration = Duration::from_millis(100);
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn no_route_to_self() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -4401,6 +4518,7 @@ mod tests {
 		assert!(!has(&a, 1) && !has(&b, 2) && !has(&c, 3));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn dropped_peer_takes_its_subtree() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -4416,6 +4534,7 @@ mod tests {
 		assert!(!has(&a, 3) && !has(&b, 3));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn vanished_node_leaves_cycle() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -4439,6 +4558,7 @@ mod tests {
 		assert!(!has(&a, 4) && !has(&b, 4) && !has(&c, 4));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn isolated_node_forgets_cycle() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -4460,6 +4580,7 @@ mod tests {
 		assert!(!has(&a, 2) && !has(&a, 3));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn reconnect_keeps_subtree_reachable() {
 		let user = Rpc::<TestConfig>::new(1);
@@ -4481,12 +4602,14 @@ mod tests {
 		assert!(has(&user, 3) && has(&plugin, 1));
 	}
 
+	#[cfg(madsim)]
 	fn fake_peer(rpc: &Rpc<TestConfig>, address: u32) -> Port {
 		let (ours, theirs) = connect();
 		rpc.add_direct(address, ours, Rtt(0))
 			.expect("first connection");
 		theirs
 	}
+	#[cfg(madsim)]
 	fn index_of(address: u32) -> u16 {
 		u16::try_from(address).expect("small test address")
 	}
@@ -4494,6 +4617,7 @@ mod tests {
 		let slots = packet::slots(&message).expect("well-formed");
 		packet::stamp(message, slots, sender, receiver)
 	}
+	#[cfg(madsim)]
 	fn learn(rpc: &Rpc<TestConfig>, from: u32, to: u32, rtt: u32) {
 		let mut inner = rpc.inner.write().expect("write");
 		let outbox = &inner.connection(&from).expect("connected").outbox;
@@ -4501,6 +4625,7 @@ mod tests {
 		let events = inner.set.advertised(from, to, Rtt(rtt), vec![to]);
 		inner.apply(events);
 	}
+	#[cfg(madsim)]
 	async fn forwarded_rid(rx: &mut Receiver<Bytes>, to: u32) -> RequestId {
 		loop {
 			let bytes = timeout(WAIT, rx.recv())
@@ -4512,19 +4637,21 @@ mod tests {
 				if let HeaderBody::Request(request) = header {
 					if let crate::generated::HeaderBodyRequestRid::Some(rid) = request.rid {
 						if receiver == index_of(to) {
-							return RequestId(rid);
+							return rid;
 						}
 					}
 				}
 			}
 		}
 	}
+	#[cfg(madsim)]
 	fn varint(value: u64) -> Vec<u8> {
 		let mut output = pds::Output::new();
 		write_varint(&mut output, value);
 		output.into_inner()
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn forward_error_survives_route_withdrawal() {
 		let r = Rpc::<TestConfig>::new(1);
@@ -4559,6 +4686,7 @@ mod tests {
 		assert!(result.is_err());
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn success_only_from_target() {
 		let r = Rpc::<TestConfig>::new(1);
@@ -4590,6 +4718,7 @@ mod tests {
 		assert_eq!(result.expect("response"), 2);
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn stalled_peer_is_dropped() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -4627,6 +4756,7 @@ mod tests {
 		}
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn inbound_is_bounded_while_the_rpc_is_busy() {
 		let b = Rpc::<TestConfig>::new(2);
@@ -4643,7 +4773,7 @@ mod tests {
 						pinger::method::SEEN,
 						None,
 						None,
-						false,
+						TrackPromise::No,
 						&varint(i),
 					)
 					.message;
@@ -4682,6 +4812,7 @@ mod tests {
 		assert_eq!(MAX_REQUEST_ID, 9_007_199_254_740_991);
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn control_overtakes_queued_bulk() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -4705,14 +4836,14 @@ mod tests {
 			0,
 			None,
 			None,
-			false,
+			TrackPromise::No,
 			&[0; 1024],
 		)
 		.message;
 		for _ in 0..200 {
 			outbox.push(filler.clone(), Lane::Bulk(0)).expect("open");
 		}
-		let started = std::time::Instant::now();
+		let started = now();
 		let answer = timeout(WAIT, client(&a, 2).ping(1))
 			.await
 			.expect("answered");
@@ -4729,6 +4860,7 @@ mod tests {
 		);
 	}
 
+	#[cfg(madsim)]
 	fn datagram_sink(rpc: &Rpc<TestConfig>, channel: u64) -> UnboundedReceiver<(u32, Bytes)> {
 		let (tx, rx) = unbounded_channel();
 		rpc.on_datagram(channel, move |from, payload| {
@@ -4737,6 +4869,7 @@ mod tests {
 		rx
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn datagrams_arrive_directly_and_over_hops() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -4761,6 +4894,7 @@ mod tests {
 		assert_eq!(far, (1, Bytes::from_static(b"far")));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn datagrams_are_dropped_not_queued() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -4778,6 +4912,7 @@ mod tests {
 		assert!(sent >= 4);
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn unknown_endpoint_answers_with_an_error() {
 		let (a, _b) = linked();
@@ -4806,6 +4941,7 @@ mod tests {
 		a.__register_service(crate::internal::ID, "other::Service");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn withdrawn_index_is_reused_after_ack() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -4831,6 +4967,7 @@ mod tests {
 		assert_eq!(outbox(&a, 2).learned(1), Some(4));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn requests_cross_an_indexed_hop() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -4873,7 +5010,9 @@ mod tests {
 		assert_eq!(b_to_9.assigned(&1), Some(sender));
 	}
 
+	#[cfg(madsim)]
 	type Hidden = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(u32, u32)>>>;
+	#[cfg(madsim)]
 	fn hiding(rpc: &Rpc<TestConfig>, pairs: &[(u32, u32)]) -> Hidden {
 		let hidden = Hidden::default();
 		hidden.lock().expect("lock").extend(pairs.iter().copied());
@@ -4883,10 +5022,12 @@ mod tests {
 		});
 		hidden
 	}
+	#[cfg(madsim)]
 	fn seen_by(rpc: &Rpc<TestConfig>) -> UnboundedReceiver<u64> {
 		let (tx, rx) = unbounded_channel();
 		pinger::Server::register_endpoints(
 			Pinger {
+				#[cfg(madsim)]
 				delay: None,
 				seen: Some(tx),
 			},
@@ -4894,6 +5035,7 @@ mod tests {
 		);
 		rx
 	}
+	#[cfg(madsim)]
 	fn seen(value: u64) -> Bytes {
 		packet::request(
 			&0u32,
@@ -4901,12 +5043,13 @@ mod tests {
 			pinger::method::SEEN,
 			None,
 			None,
-			false,
+			TrackPromise::No,
 			&varint(value),
 		)
 		.message
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn export_refused_routes_are_not_offered() {
 		use crate::testing::UNEXPORTED;
@@ -4937,6 +5080,7 @@ mod tests {
 		assert!(seen.try_recv().is_err());
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn sender_which_was_not_offered_is_dropped() {
 		let b = Rpc::<TestConfig>::new(3);
@@ -4963,6 +5107,7 @@ mod tests {
 		assert_eq!(got, Some(2));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn reexport_applies_a_changed_filter() {
 		let (a, hub) = linked();
@@ -5000,6 +5145,7 @@ mod tests {
 		assert_eq!(answer.expect("response"), 3);
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn setting_a_filter_withdraws_offered_routes() {
 		let (a, hub) = linked();
@@ -5012,6 +5158,7 @@ mod tests {
 		assert!(!has(&b, 1) && has(&a, 3));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn refused_route_is_not_leaked_by_updates() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -5041,6 +5188,7 @@ mod tests {
 		assert!(has(&b, 4) && !has(&b, 1));
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn refused_route_is_not_leaked_by_index_reuse() {
 		let hub = Rpc::<TestConfig>::new(2);
@@ -5072,6 +5220,7 @@ mod tests {
 		assert!(has(&b, 1), "freed index went to the allowed route");
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn reachability_is_reported() {
 		let a = Rpc::<TestConfig>::new(1);
@@ -5081,18 +5230,18 @@ mod tests {
 		let dropped = a.reachability();
 		let mut next = async || timeout(WAIT, events.recv()).await.expect("reported");
 		link(&a, &b);
-		assert_eq!(next().await, Some((2, true)));
+		assert_eq!(next().await, Some((2, Reachability::Reachable)));
 		link(&b, &c);
-		assert_eq!(next().await, Some((3, true)));
+		assert_eq!(next().await, Some((3, Reachability::Reachable)));
 		unlink(&b, &c);
-		assert_eq!(next().await, Some((3, false)));
+		assert_eq!(next().await, Some((3, Reachability::Unreachable)));
 		link(&b, &c);
-		assert_eq!(next().await, Some((3, true)));
+		assert_eq!(next().await, Some((3, Reachability::Reachable)));
 
 		drop(dropped);
 		unlink(&a, &b);
-		assert_eq!(next().await, Some((3, false)));
-		assert_eq!(next().await, Some((2, false)));
+		assert_eq!(next().await, Some((3, Reachability::Unreachable)));
+		assert_eq!(next().await, Some((2, Reachability::Unreachable)));
 		assert_eq!(a.inner.read().expect("read").reachability.len(), 1);
 	}
 
@@ -5104,7 +5253,7 @@ mod tests {
 			300,
 			Some(&RequestId(7)),
 			None,
-			false,
+			TrackPromise::No,
 			b"body",
 		)
 		.message;
@@ -5119,14 +5268,14 @@ mod tests {
 			(
 				crate::generated::HeaderBodyRequestTarget::Service(0xdeadbeef),
 				300,
-				crate::generated::HeaderBodyRequestRid::Some(7),
+				crate::generated::HeaderBodyRequestRid::Some(RequestId(7)),
 				crate::generated::HeaderBodyRequestStreamCredits::None,
 			)
 		);
 		assert_eq!(view.body, b"body");
-		let owned = crate::decode_body(&message, crate::generated::header::deserialize).unwrap();
+		let owned = crate::decode_shared(&message, crate::generated::header::deserialize).unwrap();
 		assert!(
-			matches!(owned.body, crate::generated::HeaderBody::Request(r) if r.body == b"body")
+			matches!(owned.body, crate::generated::HeaderBody::Request(r) if r.body[..] == b"body"[..])
 		);
 
 		let message =
@@ -5139,7 +5288,61 @@ mod tests {
 		};
 		assert_eq!(
 			(view.rid, view.status),
-			(7, ResponseStatus::Failed(RpcFailure::Internal("boom")))
+			(
+				RequestId(7),
+				ResponseStatus::Failed(RpcFailure::Internal("boom"))
+			)
+		);
+	}
+
+	fn encode_context(rpc: &Rpc<TestConfig>) -> pds::EncodeContext {
+		pds::EncodeContext::peer(rpc.remote(9).peer_dyn())
+	}
+
+	fn serialized_resource_id(rpc: &Rpc<TestConfig>, resource: &Resource<u64>) -> Vec<u8> {
+		let mut output = pds::Output::with_sink(encode_context(rpc));
+		pds::resource::serialize(resource, &mut output).expect("serialized");
+		output.into_inner()
+	}
+
+	#[tokio::test]
+	async fn resource_ids_are_allocated_per_rpc() {
+		let a = Rpc::<TestConfig>::new(1);
+		let b = Rpc::<TestConfig>::new(2);
+		let resource = || Resource::new(0u64, || {});
+		assert_eq!(serialized_resource_id(&a, &resource()), [1]);
+		assert_eq!(serialized_resource_id(&a, &resource()), [2]);
+		assert_eq!(serialized_resource_id(&b, &resource()), [1]);
+		assert_eq!(serialized_resource_id(&a, &resource()), [3]);
+		assert_eq!(serialized_resource_id(&b, &resource()), [2]);
+	}
+
+	#[tokio::test]
+	async fn resource_takes_its_id_from_the_context_it_is_encoded_under() {
+		use crate::testing::generated::varu64_resource;
+
+		let a = Rpc::<TestConfig>::new(1);
+		let b = Rpc::<TestConfig>::new(2);
+		for _ in 0..200 {
+			a.inner.read().expect("read").resource_ids.next();
+		}
+
+		let sized = Resource::new(0u64, || {});
+		let mut abandoned = encode_context(&a);
+		assert_eq!(varu64_resource::size_of(&sized, &mut abandoned), 3);
+		assert_eq!(varu64_resource::size_of(&sized, &mut abandoned), 3);
+		let mut output = pds::Output::with_sink(encode_context(&b));
+		let size = varu64_resource::size_of(&sized, output.sink_mut());
+		assert_eq!(size, 2);
+		varu64_resource::serialize(&sized, &mut output).expect("serialized");
+		assert_eq!(output.into_inner(), [1, 0]);
+
+		let unsized_again = Resource::new(0u64, || {});
+		assert_eq!(pds::resource::id_size(&unsized_again, &mut abandoned), 2);
+		assert_eq!(serialized_resource_id(&b, &unsized_again), [2]);
+		assert_eq!(
+			serialized_resource_id(&a, &Resource::new(0u64, || {})),
+			[203, 1]
 		);
 	}
 }

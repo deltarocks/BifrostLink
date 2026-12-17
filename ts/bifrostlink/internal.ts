@@ -23,6 +23,8 @@ import {
 } from './generated/bifrostlink/Internal/service.ts';
 import * as update_forwarded from './generated/bifrostlink/Internal/update_forwarded/Request.ts';
 import * as Header from './generated/Header.ts';
+import type { Ty as CapId } from './generated/CapId.ts';
+import type { Ty as RequestId } from './generated/RequestId.ts';
 import type * as Header_body_request_target from './generated/Header_body_request_target.ts';
 import type * as ResponseStatus from './generated/ResponseStatus.ts';
 import type * as RpcFailure from './generated/RpcFailure.ts';
@@ -80,11 +82,11 @@ export function request(
 				method,
 				rid: rid === null
 					? { kind: 'none' }
-					: { kind: 'some', value: BigInt(rid) },
+					: { kind: 'some', value: rid as RequestId },
 				stream_credits: streamCredits === null
 					? { kind: 'none' }
 					: { kind: 'some', value: streamCredits },
-				track_promise: trackPromise ? { kind: 'yes' } : { kind: 'no' },
+				track_promise: trackPromise,
 				body,
 			},
 		},
@@ -99,7 +101,7 @@ export function response(
 		body: {
 			kind: 'response',
 			value: {
-				rid: BigInt(rid),
+				rid: rid as RequestId,
 				from: UNSTAMPED,
 				to: UNSTAMPED,
 				status,
@@ -157,14 +159,14 @@ export function responseStreamFailed(
 	return response(rid, { kind: 'stream_failed', value: failure });
 }
 
-export function streamLane(from: Key, to: Key, rid: bigint | number): Lane {
+export function streamLane(from: Key, to: Key, rid: number): Lane {
 	return { kind: 'bulk', flow: `s:${rid}:${from}:${to}` };
 }
 
 export function responseLane(
 	from: Key,
 	to: Key,
-	rid: bigint,
+	rid: number,
 	status: ResponseStatus.Ty,
 ): Lane {
 	switch (status.kind) {
@@ -257,7 +259,7 @@ export function cancelRequest(
 ): Uint8Array {
 	return message(
 		method.cancel_request,
-		{ rid: BigInt(rid) },
+		{ rid: rid as RequestId },
 		cancel_request.serialize,
 	);
 }
@@ -268,13 +270,13 @@ export function streamCredit(
 ): Uint8Array {
 	return message(
 		method.stream_credit,
-		{ rid: BigInt(rid), credits },
+		{ rid: rid as RequestId, credits },
 		stream_credit.serialize,
 	);
 }
 
 export function capRelease(
-	id: number,
+	id: CapId,
 	count: number,
 ): Uint8Array {
 	return message(
@@ -289,7 +291,7 @@ export function finishPromise(
 ): Uint8Array {
 	return message(
 		method.finish_promise,
-		{ rid: BigInt(rid) },
+		{ rid: rid as RequestId },
 		finish_promise.serialize,
 	);
 }
@@ -334,7 +336,7 @@ export function pipeFrame(
 	return message(method.pipe_frame, {
 		id,
 		from_offerer: fromOfferer,
-		frame: frames.toWire(frame),
+		frame,
 	}, pipe_frame.serialize);
 }
 
@@ -443,10 +445,10 @@ export type Incoming =
 		path: Uint8Array[];
 	}
 	| { kind: 'remove_forwarded'; index: number }
-	| { kind: 'cancel_request'; rid: bigint }
-	| { kind: 'stream_credit'; rid: bigint; credits: number }
-	| { kind: 'cap_release'; id: number; count: number }
-	| { kind: 'finish_promise'; rid: bigint }
+	| { kind: 'cancel_request'; rid: number }
+	| { kind: 'stream_credit'; rid: number; credits: number }
+	| { kind: 'cap_release'; id: CapId; count: number }
+	| { kind: 'finish_promise'; rid: number }
 	| { kind: 'resource_dropped'; id: ResourceId }
 	| { kind: 'pipe_connected'; id: ResourceId; provider: string }
 	| { kind: 'pipe_failed'; id: ResourceId; error: string }
@@ -504,7 +506,7 @@ export function decode(m: number, body: Uint8Array): Incoming {
 				kind: 'pipe_frame',
 				id: r.id,
 				fromOfferer: r.from_offerer,
-				frame: frames.fromWire(r.frame),
+				frame: r.frame,
 			};
 		}
 		case method.datagram: {

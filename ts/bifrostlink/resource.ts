@@ -1,19 +1,17 @@
-import {
-	type Input,
-	type Output,
-	PdsError,
-} from '@deltarocks/pds-bytes-runtime';
+import { Input, Output, PdsError } from '@deltarocks/pds-bytes-runtime';
 import {
 	readVarint,
 	varintSize,
 	writeVarint,
 } from '@deltarocks/pds-bytes-runtime/protobuf';
 import type { CapHandle, DynCapServer } from './cap.ts';
+import type { Ty as CapId } from './generated/CapId.ts';
 import type { PipeHost } from './pipe/host.ts';
 import type { Pipe } from './pipe/mod.ts';
+import type { Ty as ResourceId } from './generated/ResourceId.ts';
 
 export type Cleanup = () => void;
-export type ResourceId = bigint;
+export type { ResourceId };
 export type Parked = Array<[ResourceId, Cleanup]>;
 export type Pump = (signal: AbortSignal) => Promise<void>;
 export type PipePairFn = (hint: string) => [Pipe, Pipe];
@@ -24,131 +22,123 @@ export type CapEncodeHost = {
 	exportCap(
 		server: DynCapServer,
 		raw: unknown,
-	): { id: number; rollback: Cleanup };
+	): { id: CapId; rollback: Cleanup };
 	readonly localCaps?: CapHandle[];
 };
 
 export type CapDecodeHost = {
-	adoptSenderHosted(id: number): CapHandle;
-	resolveReceiverHosted(id: number): CapHandle;
+	adoptSenderHosted(id: CapId): CapHandle;
+	resolveReceiverHosted(id: CapId): CapHandle;
 	resolveIncomingPromise(rid: number, path: number[]): CapHandle;
 	readonly localCaps?: CapHandle[];
 };
 
-let lastId = 0n;
+const EMPTY = new Uint8Array(0);
 
-export function nextResourceId(): ResourceId {
-	return ++lastId;
-}
+export class ResourceIds {
+	#last = 0n;
 
-type Encoding = {
-	parked: Parked;
-	pumps: Pump[];
-	afterSend: Cleanup[];
-	rollbacks: Cleanup[];
-	destination: Uint8Array;
-	pipePair: PipePairFn | null;
-	capHost: CapEncodeHost | null;
-};
-type Decoding = {
-	makeDrop: (id: ResourceId) => Cleanup;
-	pipes: PipeHost;
-	capHost: CapDecodeHost | null;
-};
-
-let encoding: Encoding | null = null;
-let decoding: Decoding | null = null;
-
-export function withEncode<R>(
-	destination: Uint8Array,
-	f: () => R,
-	pipePair: PipePairFn | null = null,
-	capHost: CapEncodeHost | null = null,
-): { result: R; parked: Parked; pumps: Pump[]; afterSend: Cleanup[] } {
-	const prev = encoding;
-	const context: Encoding = {
-		parked: [],
-		pumps: [],
-		afterSend: [],
-		rollbacks: [],
-		destination,
-		pipePair,
-		capHost,
-	};
-	encoding = context;
-	try {
-		const result = f();
-		return {
-			result,
-			parked: context.parked,
-			pumps: context.pumps,
-			afterSend: context.afterSend,
-		};
-	} catch (e) {
-		for (const [, cleanup] of context.parked) {
-			cleanup();
-		}
-		for (const rollback of context.rollbacks) {
-			rollback();
-		}
-		for (const done of context.afterSend) {
-			done();
-		}
-		throw e;
-	} finally {
-		encoding = prev;
+	next(): ResourceId {
+		return ++this.#last as ResourceId;
 	}
 }
 
-export function withDecode<R>(
-	makeDrop: (id: ResourceId) => Cleanup,
-	pipes: PipeHost,
-	f: () => R,
-	capHost: CapDecodeHost | null = null,
-): R {
-	const prev = decoding;
-	decoding = { makeDrop, pipes, capHost };
-	try {
-		return f();
-	} finally {
-		decoding = prev;
+export class EncodeOutput extends Output {
+	readonly parked: Parked = [];
+	readonly pumps: Pump[] = [];
+	readonly afterSend: Cleanup[] = [];
+	readonly rollbacks: Cleanup[] = [];
+	readonly destination: Uint8Array | null;
+	readonly pipePair: PipePairFn | null;
+	readonly capHost: CapEncodeHost | null;
+	#resourceIds: ResourceIds | null;
+
+	constructor(
+		destination: Uint8Array | null,
+		pipePair: PipePairFn | null,
+		capHost: CapEncodeHost | null,
+		resourceIds: ResourceIds | null,
+	) {
+		super();
+		this.destination = destination;
+		this.pipePair = pipePair;
+		this.capHost = capHost;
+		this.#resourceIds = resourceIds;
+	}
+
+	static peer(
+		destination: Uint8Array,
+		pipePair: PipePairFn,
+		capHost: CapEncodeHost,
+		resourceIds: ResourceIds,
+	): EncodeOutput {
+		return new EncodeOutput(destination, pipePair, capHost, resourceIds);
+	}
+
+	static local(capHost: CapEncodeHost): EncodeOutput {
+		return new EncodeOutput(EMPTY, null, capHost, null);
+	}
+
+	static detached(): EncodeOutput {
+		return new EncodeOutput(null, null, null, null);
+	}
+
+	get resourceIds(): ResourceIds {
+		return this.#resourceIds ??= new ResourceIds();
+	}
+
+	encode(serialize: (output: EncodeOutput) => void): Uint8Array {
+		try {
+			serialize(this);
+			return this.into_inner();
+		} catch (e) {
+			for (const [, cleanup] of this.parked) {
+				cleanup();
+			}
+			for (const rollback of this.rollbacks) {
+				rollback();
+			}
+			for (const done of this.afterSend) {
+				done();
+			}
+			throw e;
+		}
 	}
 }
 
-export function encodeDestination(): Uint8Array | null {
-	return encoding?.destination ?? null;
-}
+export class DecodeInput extends Input {
+	readonly makeDrop: (id: ResourceId) => Cleanup;
+	readonly pipes: PipeHost;
+	readonly capHost: CapDecodeHost;
 
-export function encodePipePair(hint: string): [Pipe, Pipe] | null {
-	return encoding?.pipePair ? encoding.pipePair(hint) : null;
-}
-
-export function pushPump(pump: Pump): boolean {
-	if (encoding === null) {
-		return false;
+	constructor(
+		data: Uint8Array,
+		makeDrop: (id: ResourceId) => Cleanup,
+		pipes: PipeHost,
+		capHost: CapDecodeHost,
+	) {
+		super(data);
+		this.makeDrop = makeDrop;
+		this.pipes = pipes;
+		this.capHost = capHost;
 	}
-	encoding.pumps.push(pump);
-	return true;
-}
 
-export function encodeCapHost(): CapEncodeHost | null {
-	return encoding?.capHost ?? null;
-}
+	protected override sub(data: Uint8Array): this {
+		return new DecodeInput(
+			data,
+			this.makeDrop,
+			this.pipes,
+			this.capHost,
+		) as this;
+	}
 
-export function pushAfterSend(fn: Cleanup): void {
-	encoding?.afterSend.push(fn);
-}
-
-export function pushEncodeRollback(fn: Cleanup): void {
-	encoding?.rollbacks.push(fn);
-}
-
-export function decodePipeHost(): PipeHost | null {
-	return decoding?.pipes ?? null;
-}
-
-export function decodeCapHost(): CapDecodeHost | null {
-	return decoding?.capHost ?? null;
+	decode<T>(deserialize: (input: DecodeInput) => T): T {
+		const value = deserialize(this);
+		if (this.remaining() !== 0) {
+			throw new PdsError('InvalidValue', 'trailing bytes');
+		}
+		return value;
+	}
 }
 
 const finalizer = new FinalizationRegistry<{ cleanup: Cleanup | null }>(
@@ -163,6 +153,7 @@ export class Resource<T> {
 	readonly value: T;
 	#held: { cleanup: Cleanup | null };
 	#id: ResourceId | null = null;
+	#ids: ResourceIds | null = null;
 
 	constructor(value: T, cleanup: Cleanup) {
 		this.value = value;
@@ -170,8 +161,12 @@ export class Resource<T> {
 		finalizer.register(this, this.#held, this);
 	}
 
-	get id(): ResourceId {
-		return this.#id ??= nextResourceId();
+	idIn(ids: ResourceIds): ResourceId {
+		if (this.#id === null || this.#ids !== ids) {
+			this.#ids = ids;
+			this.#id = ids.next();
+		}
+		return this.#id;
 	}
 
 	#take(): Cleanup | null {
@@ -200,14 +195,17 @@ export class Resource<T> {
 	}
 }
 
-export function serialize<T>(resource: Resource<T>, output: Output): void {
-	if (encoding === null) {
+export function serialize<T>(
+	resource: Resource<T>,
+	output: EncodeOutput,
+): void {
+	if (output.destination === null) {
 		throw new PdsError(
 			'InvalidValue',
 			'a resource can only be serialized inside a bifrostlink message',
 		);
 	}
-	const id = resource.id;
+	const id = resource.idIn(output.resourceIds);
 	const cleanup = Resource.park(resource);
 	if (cleanup === null) {
 		throw new PdsError(
@@ -215,24 +213,25 @@ export function serialize<T>(resource: Resource<T>, output: Output): void {
 			'resource already serialized or dropped',
 		);
 	}
-	encoding.parked.push([id, cleanup]);
+	output.parked.push([id, cleanup]);
 	writeVarint(output, id);
 }
 
-export function id_size<T>(resource: Resource<T>): number {
-	return varintSize(resource.id);
+export function id_size<T>(
+	resource: Resource<T>,
+	context: EncodeOutput,
+): number {
+	return varintSize(resource.idIn(context.resourceIds));
 }
 
 export function read_id(input: Input): ResourceId {
-	return readVarint(input);
+	return readVarint(input) as ResourceId;
 }
 
-export function adopt<T>(id: ResourceId, payload: T): Resource<T> {
-	if (decoding === null) {
-		throw new PdsError(
-			'InvalidValue',
-			'a resource can only be deserialized inside a bifrostlink message',
-		);
-	}
-	return new Resource(payload, decoding.makeDrop(id));
+export function adopt<T>(
+	input: DecodeInput,
+	id: ResourceId,
+	payload: T,
+): Resource<T> {
+	return new Resource(payload, input.makeDrop(id));
 }

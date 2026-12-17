@@ -2,10 +2,10 @@
   "nodes": {
     "crane": {
       "locked": {
-        "lastModified": 1796168165,
+        "lastModified": 1797383977,
         "owner": "ipetkov",
         "repo": "crane",
-        "rev": "5b11710bb76ad7a97764dc630775a89d34d8c019",
+        "rev": "d998cece3aa3e1b6bbb405f361af53b7e3682406",
         "type": "github"
       },
       "original": {
@@ -35,10 +35,10 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1796777375,
+        "lastModified": 1797538450,
         "owner": "nixos",
         "repo": "nixpkgs",
-        "rev": "c2920233bec269cd1fc92fa244c70cccd11f4534",
+        "rev": "d33083e70a19ddc785e800fe616d5458c4651efb",
         "type": "github"
       },
       "original": {
@@ -67,10 +67,10 @@
         ]
       },
       "locked": {
-        "lastModified": 1796782023,
+        "lastModified": 1797540597,
         "owner": "deltarocks",
         "repo": "pds2",
-        "rev": "18f74120a115bdc069f0432b46bb30dae80f9a4f",
+        "rev": "e1cf473b75386d2133341b284638c063cca80b54",
         "type": "github"
       },
       "original": {
@@ -96,10 +96,10 @@
         ]
       },
       "locked": {
-        "lastModified": 1796734815,
+        "lastModified": 1797495327,
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "00937cecb042acd8f76a06824f4af5c2fad1b043",
+        "rev": "d7247da512f137bc56f529511a0fea50ec0b37b3",
         "type": "github"
       },
       "original": {

@@ -55,6 +55,7 @@
               cargo-release
               rustPlatform.bindgenHook
               pam
+              lean4
 
               inputs'.pds2.packages.pds2
             ];

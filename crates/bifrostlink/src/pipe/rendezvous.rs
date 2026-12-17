@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::generated::PipeHandle;
+use crate::generated::{PipeHandle, ResourceId};
 use crate::{AddressT, decode_address, encode_address, pds};
 
 pub(crate) const RENDEZVOUS: &str = "rendezvous";
@@ -71,7 +71,7 @@ pub(crate) enum Message<A> {
 		offerer: bool,
 	},
 	Release {
-		id: u64,
+		id: ResourceId,
 	},
 }
 
@@ -99,7 +99,7 @@ impl<A> Pending<A> {
 
 pub(crate) struct Broker<A> {
 	pending: HashMap<Token, Pending<A>>,
-	grants: HashSet<(A, A, u64)>,
+	grants: HashSet<(A, A, ResourceId)>,
 	lost: HashMap<A, Instant>,
 }
 
@@ -251,7 +251,7 @@ impl<A: AddressT> Broker<A> {
 		out
 	}
 
-	pub(crate) fn release(&mut self, from: &A, id: u64) {
+	pub(crate) fn release(&mut self, from: &A, id: ResourceId) {
 		self.grants
 			.retain(|(offerer, _, granted)| !(offerer == from && *granted == id));
 	}
@@ -309,12 +309,12 @@ impl<A: AddressT> Broker<A> {
 		out
 	}
 
-	pub(crate) fn allows(&self, offerer: &A, connector: &A, id: u64) -> bool {
+	pub(crate) fn allows(&self, offerer: &A, connector: &A, id: ResourceId) -> bool {
 		self.grants
 			.contains(&(offerer.clone(), connector.clone(), id))
 	}
 
-	#[cfg(test)]
+	#[cfg(all(test, madsim))]
 	pub(crate) fn revoke(&mut self) {
 		self.grants.clear();
 	}
@@ -327,14 +327,14 @@ impl<A: AddressT> Broker<A> {
 
 #[cfg(test)]
 mod tests {
-	use std::time::Instant;
-
 	use super::{Broker, LOST_GRANT_GRACE, Message, Ticket, Token};
-	use crate::generated::PipeHandle;
+	use crate::generated::{PipeHandle, ResourceId};
+	use crate::testing::clock::base;
 
 	const TOKEN: Token = [7; 16];
 
 	fn handle(id: u64) -> PipeHandle {
+		let id = ResourceId(id);
 		PipeHandle {
 			id,
 			hint: "test".to_owned(),
@@ -375,18 +375,18 @@ mod tests {
 		broker.create(TOKEN);
 		assert!(broker.join(2, TOKEN, false).is_empty());
 		assert_eq!(broker.join(1, TOKEN, true), [(1, joined(true, 2, None))]);
-		assert!(!broker.allows(&1, &2, 5));
+		assert!(!broker.allows(&1, &2, ResourceId(5)));
 		assert_eq!(
 			broker.offer(&1, TOKEN, handle(5)),
 			[(2, joined(false, 1, Some(handle(5))))]
 		);
-		assert!(broker.allows(&1, &2, 5));
-		assert!(!broker.allows(&2, &1, 5));
-		assert!(!broker.allows(&1, &2, 6));
-		assert!(!broker.allows(&1, &3, 5));
-		broker.release(&2, 5);
-		assert!(broker.allows(&1, &2, 5));
-		broker.release(&1, 5);
+		assert!(broker.allows(&1, &2, ResourceId(5)));
+		assert!(!broker.allows(&2, &1, ResourceId(5)));
+		assert!(!broker.allows(&1, &2, ResourceId(6)));
+		assert!(!broker.allows(&1, &3, ResourceId(5)));
+		broker.release(&2, ResourceId(5));
+		assert!(broker.allows(&1, &2, ResourceId(5)));
+		broker.release(&1, ResourceId(5));
 		assert!(broker.is_empty());
 	}
 
@@ -399,7 +399,7 @@ mod tests {
 		let _ = broker.join(2, TOKEN, false);
 		assert!(broker.offer(&3, TOKEN, handle(5)).is_empty());
 		assert!(broker.offer(&2, TOKEN, handle(5)).is_empty());
-		assert!(!broker.allows(&3, &2, 5));
+		assert!(!broker.allows(&3, &2, ResourceId(5)));
 	}
 
 	#[test]
@@ -440,7 +440,7 @@ mod tests {
 		broker.create(TOKEN);
 		broker.sent(TOKEN, false, 2);
 		let _ = broker.join(1, TOKEN, true);
-		let now = Instant::now();
+		let now = base();
 		assert!(broker.unreachable(&9, now).is_empty());
 		assert!(failed(&broker.unreachable(&2, now), 1, true));
 		assert!(broker.is_empty());
@@ -456,13 +456,13 @@ mod tests {
 			let _ = broker.offer(&1, TOKEN, handle(5));
 			broker
 		};
-		let now = Instant::now();
+		let now = base();
 
 		let mut broker = paired();
 		assert!(broker.unreachable(&2, now).is_empty());
-		assert!(broker.allows(&1, &2, 5));
+		assert!(broker.allows(&1, &2, ResourceId(5)));
 		broker.reachable(&2, now + LOST_GRANT_GRACE * 2);
-		assert!(broker.allows(&1, &2, 5));
+		assert!(broker.allows(&1, &2, ResourceId(5)));
 
 		let mut broker = paired();
 		assert!(broker.unreachable(&2, now).is_empty());

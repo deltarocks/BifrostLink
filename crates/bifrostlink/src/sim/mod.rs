@@ -7,12 +7,15 @@ use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
+#[cfg(not(madsim))]
 use tokio::time::{sleep, timeout};
 
 use crate::link::TableState;
 use crate::testing::TestConfig;
 use crate::testing::generated::test::pinger;
-use crate::{Config as _, Port, Rpc, Rtt};
+#[cfg(madsim)]
+use crate::testing::time::{sleep, timeout};
+use crate::{Config as _, Port, Reachability, Rpc, Rtt};
 
 mod scenarios;
 
@@ -211,7 +214,7 @@ pub(crate) struct World {
 	issued: Vec<Issued>,
 	tasks: Vec<JoinHandle<()>>,
 	hidden: Arc<Mutex<BTreeSet<(u32, u32, u32)>>>,
-	reachability: BTreeMap<u32, UnboundedReceiver<(u32, bool)>>,
+	reachability: BTreeMap<u32, UnboundedReceiver<(u32, Reachability)>>,
 }
 
 impl World {
@@ -670,17 +673,20 @@ impl World {
 		for (me, events) in &mut self.reachability {
 			let mut reported = BTreeMap::new();
 			while let Ok((to, up)) = events.try_recv() {
-				let state = if up { "reachable" } else { "unreachable" };
+				let state = match up {
+					Reachability::Reachable => "reachable",
+					Reachability::Unreachable => "unreachable",
+				};
 				if to == *me {
 					problems.push(format!("{me} reported itself {state}"));
 				}
-				if reported.insert(to, up).unwrap_or(false) == up {
+				if reported.insert(to, up).unwrap_or(Reachability::Unreachable) == up {
 					problems.push(format!("{me} reported {to} {state} twice in a row"));
 				}
 			}
 			let reachable: BTreeSet<u32> = reported
 				.into_iter()
-				.filter(|(_, up)| *up)
+				.filter(|(_, up)| *up == Reachability::Reachable)
 				.map(|(to, _)| to)
 				.collect();
 			let routes: BTreeSet<u32> = states[me].routes.iter().copied().collect();

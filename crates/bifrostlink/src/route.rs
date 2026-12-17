@@ -51,6 +51,11 @@ struct Neighbor<Address> {
 	told: HashMap<Address, Route<Address>>,
 }
 
+enum Announce {
+	New,
+	Update,
+}
+
 pub type ExportPolicy<Address> =
 	Arc<dyn Fn(&Address, &Address, &[Address]) -> bool + Send + Sync + 'static>;
 
@@ -148,7 +153,7 @@ where
 		rtt: Rtt,
 		path: Vec<Address>,
 	) -> Vec<RouteEvent<Address>> {
-		self.learned(from, to, rtt, path, false)
+		self.learned(from, to, rtt, path, Announce::New)
 	}
 
 	#[must_use]
@@ -159,7 +164,7 @@ where
 		rtt: Rtt,
 		path: Vec<Address>,
 	) -> Vec<RouteEvent<Address>> {
-		self.learned(from, to, rtt, path, true)
+		self.learned(from, to, rtt, path, Announce::Update)
 	}
 
 	fn learned(
@@ -168,7 +173,7 @@ where
 		to: Address,
 		rtt: Rtt,
 		mut path: Vec<Address>,
-		update: bool,
+		announce: Announce,
 	) -> Vec<RouteEvent<Address>> {
 		let mut out = Vec::new();
 		let Some(link) = self.neighbors.get(&from).map(|n| n.rtt) else {
@@ -184,9 +189,9 @@ where
 			.routes
 			.get(&to)
 			.is_some_and(|vias| vias.contains_key(&via));
-		match (update, known) {
-			(false, true) => warn!("{from:?} re-advertised known route to {to:?}"),
-			(true, false) => warn!("{from:?} updated unknown route to {to:?}"),
+		match (announce, known) {
+			(Announce::New, true) => warn!("{from:?} re-advertised known route to {to:?}"),
+			(Announce::Update, false) => warn!("{from:?} updated unknown route to {to:?}"),
 			_ => {}
 		}
 		let route = if path.contains(&self.me) {

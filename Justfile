@@ -5,20 +5,24 @@ out := "crates/bifrostlink/src/generated"
 test_out := "crates/bifrostlink/src/testing/generated"
 ts_out := "ts/bifrostlink/generated"
 ts_test_out := "ts/bifrostlink/testing/generated"
+lean_out := "crates/bifrostlink/proofs"
 
 gen:
-	rm -rf {{out}} {{test_out}} {{ts_out}} {{ts_test_out}}
-	{{pds2}} compile {{schema}} rust --to {{out}} --view ''
+	rm -rf {{out}} {{test_out}} {{ts_out}} {{ts_test_out}} {{lean_out}}
+	{{pds2}} compile {{schema}} lean --to {{lean_out}}
+	{{pds2}} compile {{schema}} rust --to {{out}}
 	{{pds2}} compile {{test_schema}} rust --to {{test_out}}
 	{{pds2}} compile {{schema}} typescript --to {{ts_out}}
 	{{pds2}} compile {{test_schema}} typescript --to {{ts_test_out}}
 
 check-gen:
 	rm -rf target/gen-check
-	mkdir -p target/gen-check/lib target/gen-check/testing target/gen-check/ts target/gen-check/ts-testing
+	mkdir -p target/gen-check/lib target/gen-check/testing target/gen-check/ts target/gen-check/ts-testing target/gen-check/lean
+	{{pds2}} compile {{schema}} lean --to target/gen-check/lean
+	diff -r {{lean_out}} target/gen-check/lean
 	cp .rustfmt.toml target/gen-check/rustfmt.toml
 	echo 'edition = "2021"' >> target/gen-check/rustfmt.toml
-	{{pds2}} compile {{schema}} rust --to target/gen-check/lib --view ''
+	{{pds2}} compile {{schema}} rust --to target/gen-check/lib
 	{{pds2}} compile {{test_schema}} rust --to target/gen-check/testing
 	{{pds2}} compile {{schema}} typescript --to target/gen-check/ts
 	{{pds2}} compile {{test_schema}} typescript --to target/gen-check/ts-testing
@@ -27,8 +31,12 @@ check-gen:
 	diff -r {{ts_out}} target/gen-check/ts
 	diff -r {{ts_test_out}} target/gen-check/ts-testing
 
-test:
+prove:
+	lean {{lean_out}}/model/Model.lean
+
+test: prove
 	cargo test --workspace
+	RUSTFLAGS="--cfg madsim" CARGO_TARGET_DIR=target/madsim cargo test -p bifrostlink --lib
 	cargo build -p bifrostlink-ports --example interop_peer
 	deno test --allow-run --allow-read --allow-env --allow-net=127.0.0.1 ts
 

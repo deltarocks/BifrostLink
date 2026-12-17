@@ -15,17 +15,15 @@ use futures::future::BoxFuture;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
 
+use crate::context::{DecodeContext, DecodeInput, EncodeContext, EncodeOutput};
 use crate::error::{HandlerError, RpcError};
+pub use crate::generated::CapId;
+use crate::generated::TrackPromise;
 use crate::packet::RequestId;
+use crate::pds;
 use crate::peer::{CallTarget, DynPeer, UnaryOutcome};
-use crate::resource;
 use crate::rpc::Encoded;
 use crate::stream::{DEFAULT_STREAM_WINDOW, DynRawSink, OutputStream, StreamEvent};
-use crate::{decode_body, pds};
-
-/// Per-peer capability identifier (`varu32` on the wire).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CapId(pub u32);
 
 /// Method dispatch classification reported by a [`DynCapServer`].
 #[doc(hidden)]
@@ -48,11 +46,11 @@ pub struct DynCall {
 	peer: Option<Arc<dyn DynPeer>>,
 	body: Bytes,
 	local_caps: Vec<CapHandle>,
-	track_promise: bool,
+	track_promise: TrackPromise,
 }
 
 impl DynCall {
-	pub(crate) fn remote(peer: Arc<dyn DynPeer>, body: Bytes, track_promise: bool) -> Self {
+	pub(crate) fn remote(peer: Arc<dyn DynPeer>, body: Bytes, track_promise: TrackPromise) -> Self {
 		Self {
 			peer: Some(peer),
 			body,
@@ -61,7 +59,11 @@ impl DynCall {
 		}
 	}
 
-	pub(crate) fn local(body: Bytes, local_caps: Vec<CapHandle>, track_promise: bool) -> Self {
+	pub(crate) fn local(
+		body: Bytes,
+		local_caps: Vec<CapHandle>,
+		track_promise: TrackPromise,
+	) -> Self {
 		Self {
 			peer: None,
 			body,
@@ -74,37 +76,35 @@ impl DynCall {
 		&self.body
 	}
 
-	pub(crate) fn is_promise_tracked(&self) -> bool {
+	pub(crate) fn track_promise(&self) -> TrackPromise {
 		self.track_promise
 	}
 
 	pub fn decode<T>(
 		&self,
-		decode: impl FnOnce(&mut pds::Input<'_>) -> pds::Result<T>,
+		decode: impl FnOnce(&mut DecodeInput) -> pds::Result<T>,
 	) -> Result<T, HandlerError> {
 		let res = match &self.peer {
-			Some(peer) => resource::with_decode(peer.clone(), || decode_body(&self.body, decode)),
-			None => {
-				resource::with_decode_local(&self.local_caps, || decode_body(&self.body, decode))
-			}
+			Some(peer) => DecodeContext::peer(peer.clone()).decode(&self.body, decode),
+			None => DecodeContext::local(&self.local_caps).decode(&self.body, decode),
 		};
 		res.map_err(|e| HandlerError::BadRequest(e.to_string()))
 	}
 
 	pub fn encode(
 		&self,
-		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
 	) -> Result<Encoded, HandlerError> {
-		encode_for_peer(self.peer.as_ref(), serialize).map_err(|e| HandlerError::Rpc(e))
+		encode_for_peer(self.peer.as_ref(), serialize).map_err(HandlerError::Rpc)
 	}
 
 	pub fn encode_promise(
 		&self,
-		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
 		collect: impl FnOnce(&mut Vec<(Vec<u32>, CapHandle)>),
 	) -> Result<Encoded, HandlerError> {
 		let mut encoded = self.encode(serialize)?;
-		if self.track_promise {
+		if self.track_promise == TrackPromise::Yes {
 			collect(&mut encoded.promise_caps);
 		}
 		Ok(encoded)
@@ -136,7 +136,7 @@ pub trait DynCapServer: Send + Sync + 'static {
 
 /// Helper used by generated code for void/unit responses.
 #[doc(hidden)]
-pub fn decode_unit(_input: &mut pds::Input<'_>) -> pds::Result<()> {
+pub fn decode_unit(_input: &mut DecodeInput) -> pds::Result<()> {
 	Ok(())
 }
 
@@ -547,15 +547,16 @@ impl CapHandle {
 	pub fn __request<T, E>(
 		&self,
 		method: u32,
-		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
-		decode: fn(&mut pds::Input<'_>) -> pds::Result<T>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		decode: fn(&mut DecodeInput) -> pds::Result<T>,
 		decode_err: fn(u32, String, String, Bytes) -> E,
 	) -> Promised<T, E, ()>
 	where
 		T: Send + 'static,
 		E: From<RpcError> + Send + 'static,
 	{
-		self.start_request(
+		start_request(
+			self,
 			method,
 			serialize,
 			decode,
@@ -569,8 +570,8 @@ impl CapHandle {
 	pub fn __request_pipelined<T, E, P>(
 		&self,
 		method: u32,
-		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
-		decode: fn(&mut pds::Input<'_>) -> pds::Result<T>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		decode: fn(&mut DecodeInput) -> pds::Result<T>,
 		decode_err: fn(u32, String, String, Bytes) -> E,
 		build_pipeline: impl FnOnce(PromiseCtx) -> P,
 		resolve: fn(&T, &mut PromiseResolver),
@@ -579,7 +580,8 @@ impl CapHandle {
 		T: Send + 'static,
 		E: From<RpcError> + Send + 'static,
 	{
-		self.start_request(
+		start_request(
+			self,
 			method,
 			serialize,
 			decode,
@@ -589,227 +591,13 @@ impl CapHandle {
 		)
 	}
 
-	fn start_request<T, E, P>(
-		&self,
-		method: u32,
-		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
-		decode: fn(&mut pds::Input<'_>) -> pds::Result<T>,
-		decode_err: fn(u32, String, String, Bytes) -> E,
-		build_pipeline: Option<impl FnOnce(PromiseCtx) -> P>,
-		resolve: Option<fn(&T, &mut PromiseResolver)>,
-	) -> Promised<T, E, P>
-	where
-		T: Send + 'static,
-		E: From<RpcError> + Send + 'static,
-	{
-		let track_promise = resolve.is_some();
-		let fail_with =
-			|err: RpcError, build_pipeline: Option<Box<dyn FnOnce(PromiseCtx) -> P>>| {
-				let pipeline = match build_pipeline {
-					Some(build) => {
-						let anchor = PromiseAnchor::new_local();
-						anchor.commit_failed(err.to_string());
-						build(PromiseCtx::new(anchor))
-					}
-					None => {
-						// SAFETY: `build_pipeline` is `None` iff `P = ()` (ZST).
-						unsafe { std::mem::zeroed() }
-					}
-				};
-				Promised {
-					state: PromisedState::Ready(Some(Err(err.into()))),
-					pipeline: ManuallyDrop::new(pipeline),
-				}
-			};
-
-		// Wait: avoid boxing `build_pipeline` on the hot path! Handle each variant directly.
-		match self.0.as_ref() {
-			CapInner::Local { server, .. } => {
-				let encoded = match encode_for_peer(None, serialize) {
-					Ok(e) => e,
-					Err(e) => {
-						let build_box =
-							build_pipeline.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
-						return fail_with(e, build_box);
-					}
-				};
-				let call =
-					DynCall::local(Bytes::from(encoded.body), encoded.local_caps, track_promise);
-				let fut = server.dispatch_request(method, call);
-				make_local_promised(fut, decode, decode_err, build_pipeline, resolve)
-			}
-			CapInner::Remote { peer, id, .. } => send_remote_promised(
-				peer.clone(),
-				CallTarget::Cap(*id),
-				method,
-				serialize,
-				decode,
-				decode_err,
-				None,
-				build_pipeline,
-				resolve,
-			),
-			CapInner::Promised {
-				peer,
-				anchor,
-				path,
-				resolved,
-			} => {
-				// Fast path: already resolved!
-				if let Some(res) = resolved.get() {
-					return match res {
-						Ok(h) => h.start_request(
-							method,
-							serialize,
-							decode,
-							decode_err,
-							build_pipeline,
-							resolve,
-						),
-						Err(reason) => {
-							let build_box = build_pipeline
-								.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
-							fail_with(RpcError::BrokenPromise(reason.clone()), build_box)
-						}
-					};
-				}
-
-				// Synchronize with `anchor.commit_resolved` so we never send `CallTarget::Promise`
-				// after `finish_promise` has been enqueued!
-				if let Some(peer) = peer {
-					let encoded = match encode_for_peer(Some(peer), serialize) {
-						Ok(e) => e,
-						Err(e) => {
-							let build_box = build_pipeline
-								.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
-							return fail_with(e, build_box);
-						}
-					};
-					let resolved_now = {
-						let st = anchor.state.lock().expect("anchor lock");
-						match &*st {
-							AnchorState::Pending { .. } => {
-								anchor.mark_pipelined();
-								let sent = peer.send_request(
-									CallTarget::Promise {
-										rid: anchor.rid.clone(),
-										path: path.clone(),
-									},
-									method,
-									track_promise,
-									encoded,
-								);
-								return finish_remote_send(
-									peer.clone(),
-									sent,
-									decode,
-									decode_err,
-									Some(anchor.clone()),
-									build_pipeline,
-									resolve,
-								);
-							}
-							AnchorState::Resolved { caps, .. } => {
-								Ok(caps.get(path).cloned().unwrap_or_else(|| {
-									CapHandle::broken("missing capability at promise path")
-								}))
-							}
-							AnchorState::Failed { reason, .. } => Err(reason.clone()),
-						}
-					};
-					// Resolved concurrently before we acquired the lock; dispatch using already-encoded payload.
-					return match resolved_now {
-						Ok(h) => dispatch_encoded_on_handle(
-							h,
-							method,
-							encoded,
-							decode,
-							decode_err,
-							build_pipeline,
-							resolve,
-						),
-						Err(reason) => {
-							let build_box = build_pipeline
-								.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
-							fail_with(RpcError::BrokenPromise(reason), build_box)
-						}
-					};
-				}
-
-				// Local promise (no remote peer): encode locally and await `anchor.wait_resolved`.
-				let encoded = match encode_for_peer(None, serialize) {
-					Ok(e) => e,
-					Err(e) => {
-						let build_box =
-							build_pipeline.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
-						return fail_with(e, build_box);
-					}
-				};
-				let anchor_wait = anchor.clone();
-				let path_wait = path.clone();
-				anchor_wait.mark_pipelined();
-				let fut: BoxFuture<'static, Result<Encoded, HandlerError>> = Box::pin(async move {
-					let h = anchor_wait
-						.wait_resolved(&path_wait)
-						.await
-						.map_err(|r| HandlerError::Rpc(RpcError::BrokenPromise(r)))?;
-					h.proxy_request_encoded(method, encoded, track_promise)
-						.await
-				});
-				make_local_promised(fut, decode, decode_err, build_pipeline, resolve)
-			}
-			CapInner::IncomingPromise { state } => {
-				if let Some(res) = state.try_get() {
-					return match res {
-						Ok(h) => h.start_request(
-							method,
-							serialize,
-							decode,
-							decode_err,
-							build_pipeline,
-							resolve,
-						),
-						Err(reason) => {
-							let build_box = build_pipeline
-								.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
-							fail_with(RpcError::BrokenPromise(reason), build_box)
-						}
-					};
-				}
-				let encoded = match encode_for_peer(None, serialize) {
-					Ok(e) => e,
-					Err(e) => {
-						let build_box =
-							build_pipeline.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
-						return fail_with(e, build_box);
-					}
-				};
-				let state = state.clone();
-				let fut: BoxFuture<'static, Result<Encoded, HandlerError>> = Box::pin(async move {
-					let h = state
-						.wait()
-						.await
-						.map_err(|r| HandlerError::Rpc(RpcError::BrokenPromise(r)))?;
-					h.proxy_request_encoded(method, encoded, track_promise)
-						.await
-				});
-				make_local_promised(fut, decode, decode_err, build_pipeline, resolve)
-			}
-			CapInner::Broken(reason) => {
-				let build_box =
-					build_pipeline.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
-				fail_with(RpcError::BrokenPromise(reason.clone()), build_box)
-			}
-		}
-	}
-
 	#[doc(hidden)]
 	pub fn __request_stream<T, E>(
 		&self,
 		method: u32,
 		window: u32,
-		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
-		decode: impl Fn(&mut pds::Input<'_>) -> pds::Result<T> + Send + Sync + 'static,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		decode: impl Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync + 'static,
 		decode_err: impl FnOnce(u32, String, String, Bytes) -> E + Send + 'static,
 	) -> OutputStream<T, E>
 	where
@@ -927,7 +715,11 @@ impl CapHandle {
 				let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 				let sink = DynRawSink::local(tx.clone());
 				let handle = tokio::spawn(async move {
-					let call = DynCall::local(Bytes::from(encoded.body), encoded.local_caps, false);
+					let call = DynCall::local(
+						Bytes::from(encoded.body),
+						encoded.local_caps,
+						TrackPromise::No,
+					);
 					let res = server.dispatch_stream(method, call, sink).await;
 					let terminal = match res {
 						Ok(()) => StreamEvent::End,
@@ -996,7 +788,7 @@ impl CapHandle {
 		method: u32,
 		window: u32,
 		encoded: Encoded,
-		decode: impl Fn(&mut pds::Input<'_>) -> pds::Result<T> + Send + Sync + 'static,
+		decode: impl Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync + 'static,
 		decode_err: impl FnOnce(u32, String, String, Bytes) -> E + Send + 'static,
 	) -> OutputStream<T, E> {
 		match self.0.as_ref() {
@@ -1041,7 +833,11 @@ impl CapHandle {
 	) {
 		match self.0.as_ref() {
 			CapInner::Local { server, .. } => {
-				let call = DynCall::local(Bytes::from(encoded.body), encoded.local_caps, false);
+				let call = DynCall::local(
+					Bytes::from(encoded.body),
+					encoded.local_caps,
+					TrackPromise::No,
+				);
 				let terminal = match server.dispatch_stream(method, call, sink).await {
 					Ok(()) => StreamEvent::End,
 					Err(HandlerError::Thrown {
@@ -1104,7 +900,7 @@ impl CapHandle {
 	pub fn __notify(
 		&self,
 		method: u32,
-		serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
 	) -> Result<(), RpcError> {
 		match self.0.as_ref() {
 			CapInner::Remote { peer, id, .. } => {
@@ -1164,7 +960,11 @@ impl CapHandle {
 			}
 			CapInner::Local { server, .. } => {
 				let encoded = encode_for_peer(None, serialize)?;
-				let call = DynCall::local(Bytes::from(encoded.body), encoded.local_caps, false);
+				let call = DynCall::local(
+					Bytes::from(encoded.body),
+					encoded.local_caps,
+					TrackPromise::No,
+				);
 				tokio::spawn(server.dispatch_notification(method, call));
 				Ok(())
 			}
@@ -1192,7 +992,7 @@ impl CapHandle {
 		&self,
 		method: u32,
 		encoded: Encoded,
-		track_promise: bool,
+		track_promise: TrackPromise,
 	) -> Result<Encoded, HandlerError> {
 		match self.0.as_ref() {
 			CapInner::Local { server, .. } => {
@@ -1202,7 +1002,7 @@ impl CapHandle {
 			}
 			CapInner::Remote { peer, id, .. } => {
 				let (rid, rx, _pumps) = peer
-					.send_request(CallTarget::Cap(*id), method, false, encoded)
+					.send_request(CallTarget::Cap(*id), method, TrackPromise::No, encoded)
 					.map_err(HandlerError::Rpc)?;
 				let mut cancel = SimpleCancel {
 					peer: peer.clone(),
@@ -1253,7 +1053,7 @@ impl CapHandle {
 									path: path.clone(),
 								},
 								method,
-								false,
+								TrackPromise::No,
 								encoded.take().expect("once"),
 							)),
 							_ => None,
@@ -1316,7 +1116,11 @@ impl CapHandle {
 	fn proxy_notify_encoded(&self, method: u32, encoded: Encoded) -> Result<(), RpcError> {
 		match self.0.as_ref() {
 			CapInner::Local { server, .. } => {
-				let call = DynCall::local(Bytes::from(encoded.body), encoded.local_caps, false);
+				let call = DynCall::local(
+					Bytes::from(encoded.body),
+					encoded.local_caps,
+					TrackPromise::No,
+				);
 				tokio::spawn(server.dispatch_notification(method, call));
 				Ok(())
 			}
@@ -1409,7 +1213,7 @@ impl DynCapServer for ProxyCapServer {
 	) -> BoxFuture<'static, Result<Encoded, HandlerError>> {
 		let handle = self.0.clone();
 		let encoded = Encoded::raw(call.raw_body().to_vec());
-		let track = call.is_promise_tracked();
+		let track = call.track_promise();
 		Box::pin(async move { handle.proxy_request_encoded(method, encoded, track).await })
 	}
 
@@ -1435,7 +1239,11 @@ impl DynCapServer for ProxyCapServer {
 			};
 			match resolved.0.as_ref() {
 				CapInner::Local { server, .. } => {
-					let call = DynCall::local(Bytes::from(encoded.body), encoded.local_caps, false);
+					let call = DynCall::local(
+						Bytes::from(encoded.body),
+						encoded.local_caps,
+						TrackPromise::No,
+					);
 					server.dispatch_stream(method, call, sink).await
 				}
 				CapInner::Remote { peer, id, .. } => {
@@ -1500,21 +1308,20 @@ impl DynCapServer for ProxyCapServer {
 
 pub(crate) fn encode_for_peer(
 	peer: Option<&Arc<dyn DynPeer>>,
-	serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
+	serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
 ) -> Result<Encoded, RpcError> {
-	let mut output = pds::Output::new();
-	let (res, parked, pumps, local_caps, send_tokens) = match peer {
-		Some(peer) => resource::with_encode(peer.clone(), || serialize(&mut output)),
-		None => resource::with_encode_local(|| serialize(&mut output)),
+	let context = match peer {
+		Some(peer) => EncodeContext::peer(peer.clone()),
+		None => EncodeContext::local(),
 	};
-	res.map_err(RpcError::Encode)?;
+	let (body, collected) = context.encode(serialize);
 	Ok(Encoded {
-		body: output.into_inner(),
-		parked,
-		pumps,
+		body: body.map_err(RpcError::Encode)?,
+		parked: collected.parked,
+		pumps: collected.pumps,
 		promise_caps: Vec::new(),
-		local_caps,
-		send_tokens,
+		local_caps: collected.local_caps,
+		send_tokens: collected.send_tokens,
 	})
 }
 
@@ -1522,7 +1329,7 @@ fn dispatch_encoded_on_handle<T, E, P>(
 	handle: CapHandle,
 	method: u32,
 	encoded: Encoded,
-	decode: fn(&mut pds::Input<'_>) -> pds::Result<T>,
+	decode: fn(&mut DecodeInput) -> pds::Result<T>,
 	decode_err: fn(u32, String, String, Bytes) -> E,
 	build_pipeline: Option<impl FnOnce(PromiseCtx) -> P>,
 	resolve: Option<fn(&T, &mut PromiseResolver)>,
@@ -1531,7 +1338,11 @@ where
 	T: Send + 'static,
 	E: From<RpcError> + Send + 'static,
 {
-	let track_promise = resolve.is_some();
+	let track_promise = if resolve.is_some() {
+		TrackPromise::Yes
+	} else {
+		TrackPromise::No
+	};
 	match handle.0.as_ref() {
 		CapInner::Remote { peer, id, .. } => {
 			let sent = peer.send_request(CallTarget::Cap(*id), method, track_promise, encoded);
@@ -1558,7 +1369,7 @@ where
 
 fn decode_local_outcome<T, E>(
 	outcome: Result<Encoded, HandlerError>,
-	decode: fn(&mut pds::Input<'_>) -> pds::Result<T>,
+	decode: fn(&mut DecodeInput) -> pds::Result<T>,
 	decode_err: fn(u32, String, String, Bytes) -> E,
 	anchor: Option<&PromiseAnchor>,
 	resolve: Option<fn(&T, &mut PromiseResolver)>,
@@ -1567,9 +1378,9 @@ where
 	E: From<RpcError>,
 {
 	match outcome {
-		Ok(encoded) => match resource::with_decode_local(&encoded.local_caps, || {
-			decode_body(&encoded.body, decode)
-		}) {
+		Ok(encoded) => match DecodeContext::local(&encoded.local_caps)
+			.decode(&Bytes::copy_from_slice(&encoded.body), decode)
+		{
 			Ok(val) => {
 				if let Some(anchor) = anchor {
 					let mut resolver = PromiseResolver::new();
@@ -1620,7 +1431,7 @@ where
 
 fn make_local_promised<T, E, P>(
 	fut: BoxFuture<'static, Result<Encoded, HandlerError>>,
-	decode: fn(&mut pds::Input<'_>) -> pds::Result<T>,
+	decode: fn(&mut DecodeInput) -> pds::Result<T>,
 	decode_err: fn(u32, String, String, Bytes) -> E,
 	build_pipeline: Option<impl FnOnce(PromiseCtx) -> P>,
 	resolve: Option<fn(&T, &mut PromiseResolver)>,
@@ -1686,8 +1497,8 @@ pub(crate) fn send_remote_promised<T, E, P>(
 	peer: Arc<dyn DynPeer>,
 	target: CallTarget,
 	method: u32,
-	serialize: impl FnOnce(&mut pds::Output) -> pds::Result<()>,
-	decode: fn(&mut pds::Input<'_>) -> pds::Result<T>,
+	serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+	decode: fn(&mut DecodeInput) -> pds::Result<T>,
 	decode_err: fn(u32, String, String, Bytes) -> E,
 	upstream_anchor: Option<Arc<PromiseAnchor>>,
 	build_pipeline: Option<impl FnOnce(PromiseCtx) -> P>,
@@ -1697,7 +1508,11 @@ where
 	T: Send + 'static,
 	E: From<RpcError> + Send + 'static,
 {
-	let track_promise = resolve.is_some();
+	let track_promise = if resolve.is_some() {
+		TrackPromise::Yes
+	} else {
+		TrackPromise::No
+	};
 	let encoded = match encode_for_peer(Some(&peer), serialize) {
 		Ok(e) => e,
 		Err(err) => {
@@ -1731,7 +1546,7 @@ where
 fn finish_remote_send<T, E, P>(
 	peer: Arc<dyn DynPeer>,
 	sent: Result<(RequestId, oneshot::Receiver<UnaryOutcome>, Vec<AbortHandle>), RpcError>,
-	decode: fn(&mut pds::Input<'_>) -> pds::Result<T>,
+	decode: fn(&mut DecodeInput) -> pds::Result<T>,
 	decode_err: fn(u32, String, String, Bytes) -> E,
 	upstream_anchor: Option<Arc<PromiseAnchor>>,
 	build_pipeline: Option<impl FnOnce(PromiseCtx) -> P>,
@@ -1786,6 +1601,224 @@ where
 	}
 }
 
+fn start_request<T, E, P>(
+	cap: &CapHandle,
+	method: u32,
+	serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+	decode: fn(&mut DecodeInput) -> pds::Result<T>,
+	decode_err: fn(u32, String, String, Bytes) -> E,
+	build_pipeline: Option<impl FnOnce(PromiseCtx) -> P>,
+	resolve: Option<fn(&T, &mut PromiseResolver)>,
+) -> Promised<T, E, P>
+where
+	T: Send + 'static,
+	E: From<RpcError> + Send + 'static,
+{
+	let track_promise = if resolve.is_some() {
+		TrackPromise::Yes
+	} else {
+		TrackPromise::No
+	};
+	let fail_with = |err: RpcError, build_pipeline: Option<Box<dyn FnOnce(PromiseCtx) -> P>>| {
+		let pipeline = match build_pipeline {
+			Some(build) => {
+				let anchor = PromiseAnchor::new_local();
+				anchor.commit_failed(err.to_string());
+				build(PromiseCtx::new(anchor))
+			}
+			None => {
+				assert_eq!(size_of::<P>(), 0);
+				// SAFETY: `build_pipeline` is `None` iff `P = ()` (ZST).
+				unsafe { std::mem::zeroed() }
+			}
+		};
+		Promised {
+			state: PromisedState::Ready(Some(Err(err.into()))),
+			pipeline: ManuallyDrop::new(pipeline),
+		}
+	};
+
+	// Wait: avoid boxing `build_pipeline` on the hot path! Handle each variant directly.
+	match cap.0.as_ref() {
+		CapInner::Local { server, .. } => {
+			let encoded = match encode_for_peer(None, serialize) {
+				Ok(e) => e,
+				Err(e) => {
+					let build_box =
+						build_pipeline.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
+					return fail_with(e, build_box);
+				}
+			};
+			let call = DynCall::local(Bytes::from(encoded.body), encoded.local_caps, track_promise);
+			let fut = server.dispatch_request(method, call);
+			make_local_promised(fut, decode, decode_err, build_pipeline, resolve)
+		}
+		CapInner::Remote { peer, id, .. } => send_remote_promised(
+			peer.clone(),
+			CallTarget::Cap(*id),
+			method,
+			serialize,
+			decode,
+			decode_err,
+			None,
+			build_pipeline,
+			resolve,
+		),
+		CapInner::Promised {
+			peer,
+			anchor,
+			path,
+			resolved,
+		} => {
+			// Fast path: already resolved
+			if let Some(res) = resolved.get() {
+				return match res {
+					Ok(h) => start_request(
+						h,
+						method,
+						serialize,
+						decode,
+						decode_err,
+						build_pipeline,
+						resolve,
+					),
+					Err(reason) => {
+						let build_box =
+							build_pipeline.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
+						fail_with(RpcError::BrokenPromise(reason.clone()), build_box)
+					}
+				};
+			}
+
+			// Synchronize with `anchor.commit_resolved` so we never send `CallTarget::Promise`
+			// after `finish_promise` has been enqueued
+			if let Some(peer) = peer {
+				let encoded = match encode_for_peer(Some(peer), serialize) {
+					Ok(e) => e,
+					Err(e) => {
+						let build_box =
+							build_pipeline.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
+						return fail_with(e, build_box);
+					}
+				};
+				let resolved_now = {
+					let st = anchor.state.lock().expect("anchor lock");
+					match &*st {
+						AnchorState::Pending { .. } => {
+							anchor.mark_pipelined();
+							let sent = peer.send_request(
+								CallTarget::Promise {
+									rid: anchor.rid.clone(),
+									path: path.clone(),
+								},
+								method,
+								track_promise,
+								encoded,
+							);
+							return finish_remote_send(
+								peer.clone(),
+								sent,
+								decode,
+								decode_err,
+								Some(anchor.clone()),
+								build_pipeline,
+								resolve,
+							);
+						}
+						AnchorState::Resolved { caps, .. } => {
+							Ok(caps.get(path).cloned().unwrap_or_else(|| {
+								CapHandle::broken("missing capability at promise path")
+							}))
+						}
+						AnchorState::Failed { reason, .. } => Err(reason.clone()),
+					}
+				};
+				// Resolved concurrently before we acquired the lock; dispatch using already-encoded payload.
+				return match resolved_now {
+					Ok(h) => dispatch_encoded_on_handle(
+						h,
+						method,
+						encoded,
+						decode,
+						decode_err,
+						build_pipeline,
+						resolve,
+					),
+					Err(reason) => {
+						let build_box =
+							build_pipeline.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
+						fail_with(RpcError::BrokenPromise(reason), build_box)
+					}
+				};
+			}
+
+			// Local promise (no remote peer): encode locally and await `anchor.wait_resolved`.
+			let encoded = match encode_for_peer(None, serialize) {
+				Ok(e) => e,
+				Err(e) => {
+					let build_box =
+						build_pipeline.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
+					return fail_with(e, build_box);
+				}
+			};
+			let anchor_wait = anchor.clone();
+			let path_wait = path.clone();
+			anchor_wait.mark_pipelined();
+			let fut: BoxFuture<'static, Result<Encoded, HandlerError>> = Box::pin(async move {
+				let h = anchor_wait
+					.wait_resolved(&path_wait)
+					.await
+					.map_err(|r| HandlerError::Rpc(RpcError::BrokenPromise(r)))?;
+				h.proxy_request_encoded(method, encoded, track_promise)
+					.await
+			});
+			make_local_promised(fut, decode, decode_err, build_pipeline, resolve)
+		}
+		CapInner::IncomingPromise { state } => {
+			if let Some(res) = state.try_get() {
+				return match res {
+					Ok(h) => start_request(
+						&h,
+						method,
+						serialize,
+						decode,
+						decode_err,
+						build_pipeline,
+						resolve,
+					),
+					Err(reason) => {
+						let build_box =
+							build_pipeline.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
+						fail_with(RpcError::BrokenPromise(reason), build_box)
+					}
+				};
+			}
+			let encoded = match encode_for_peer(None, serialize) {
+				Ok(e) => e,
+				Err(e) => {
+					let build_box =
+						build_pipeline.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
+					return fail_with(e, build_box);
+				}
+			};
+			let state = state.clone();
+			let fut: BoxFuture<'static, Result<Encoded, HandlerError>> = Box::pin(async move {
+				let h = state
+					.wait()
+					.await
+					.map_err(|r| HandlerError::Rpc(RpcError::BrokenPromise(r)))?;
+				h.proxy_request_encoded(method, encoded, track_promise)
+					.await
+			});
+			make_local_promised(fut, decode, decode_err, build_pipeline, resolve)
+		}
+		CapInner::Broken(reason) => {
+			let build_box = build_pipeline.map(|b| Box::new(b) as Box<dyn FnOnce(PromiseCtx) -> P>);
+			fail_with(RpcError::BrokenPromise(reason.clone()), build_box)
+		}
+	}
+}
+
 struct DynCancelGuard {
 	peer: Arc<dyn DynPeer>,
 	rid: RequestId,
@@ -1823,13 +1856,13 @@ enum PromisedState<T, E> {
 	Remote {
 		rx: oneshot::Receiver<UnaryOutcome>,
 		guard: DynCancelGuard,
-		decode: fn(&mut pds::Input<'_>) -> pds::Result<T>,
+		decode: fn(&mut DecodeInput) -> pds::Result<T>,
 		decode_err: fn(u32, String, String, Bytes) -> E,
 		resolve: Option<fn(&T, &mut PromiseResolver)>,
 	},
 	Local {
 		fut: BoxFuture<'static, Result<Encoded, HandlerError>>,
-		decode: fn(&mut pds::Input<'_>) -> pds::Result<T>,
+		decode: fn(&mut DecodeInput) -> pds::Result<T>,
 		decode_err: fn(u32, String, String, Bytes) -> E,
 		anchor: Option<Arc<PromiseAnchor>>,
 		resolve: Option<fn(&T, &mut PromiseResolver)>,
@@ -1932,8 +1965,7 @@ impl<T: Send + 'static, E: Send + 'static, P> Drop for Promised<T, E, P> {
 							}
 							match outcome {
 								Ok(UnaryOutcome::Ok(body)) => {
-									let decoded =
-										resource::with_decode(peer, || decode_body(&body, decode));
+									let decoded = DecodeContext::peer(peer).decode(&body, decode);
 									match decoded {
 										Ok(val) => {
 											let mut resolver = PromiseResolver::new();
@@ -1967,9 +1999,7 @@ impl<T: Send + 'static, E: Send + 'static, P> Drop for Promised<T, E, P> {
 					// so exported capabilities in the response are cleanly released.
 					if let Ok(UnaryOutcome::Ok(body)) = rx.try_recv() {
 						guard.defuse();
-						let _ = resource::with_decode(guard.peer.clone(), || {
-							decode_body(&body, decode)
-						});
+						let _ = DecodeContext::peer(guard.peer.clone()).decode(&body, decode);
 						anchor.commit_failed("request dropped".to_owned());
 						return;
 					}
@@ -1989,10 +2019,8 @@ impl<T: Send + 'static, E: Send + 'static, P> Drop for Promised<T, E, P> {
 					rt.spawn(async move {
 						match fut.await {
 							Ok(encoded) => {
-								let decoded =
-									resource::with_decode_local(&encoded.local_caps, || {
-										decode_body(&encoded.body, decode)
-									});
+								let decoded = DecodeContext::local(&encoded.local_caps)
+									.decode(&Bytes::copy_from_slice(&encoded.body), decode);
 								match decoded {
 									Ok(val) => {
 										let mut resolver = PromiseResolver::new();
@@ -2021,12 +2049,12 @@ impl<T: Send + 'static, E: Send + 'static, P> Drop for Promised<T, E, P> {
 			} => {
 				anchor.commit_failed("request cancelled".to_owned());
 			}
-			PromisedState::LocalEager { anchor, abort, .. } => {
-				if Arc::strong_count(&anchor) <= 2 && !anchor.was_pipelined() {
-					// Only `self` and the spawned task hold `anchor`; nobody pipelined on it.
-					abort.abort();
-					anchor.commit_failed("request cancelled".to_owned());
-				}
+			PromisedState::LocalEager { anchor, abort, .. }
+				if Arc::strong_count(&anchor) <= 2 && !anchor.was_pipelined() =>
+			{
+				// Only `self` and the spawned task hold `anchor`; nobody pipelined on it.
+				abort.abort();
+				anchor.commit_failed("request cancelled".to_owned());
 			}
 			_ => {}
 		}
@@ -2066,7 +2094,7 @@ where
 					this.state = PromisedState::Done;
 					let result = match outcome {
 						Ok(UnaryOutcome::Ok(body)) => {
-							match resource::with_decode(peer, || decode_body(&body, decode)) {
+							match DecodeContext::peer(peer).decode(&body, decode) {
 								Ok(val) => {
 									if let Some(anchor) = anchor {
 										let mut resolver = PromiseResolver::new();
@@ -2154,40 +2182,40 @@ pub mod wire {
 	use tracing::warn;
 
 	use super::{AnchorState, CapHandle, CapId, CapInner, ProxyCapServer};
+	use crate::context::{DecodeBacking, DecodeMode, EncodeSink};
 	use crate::generated::{CapRef, PromiseRef, cap_ref};
-	use crate::packet::RequestId;
-	use crate::pds::{Error, Input, Output, Result};
-	use crate::resource;
+	use crate::pds::{Error, Output, Result};
 
-	pub fn serialize(handle: &CapHandle, output: &mut Output) -> Result<()> {
-		if let Some(idx) = resource::push_local_cap(handle.clone()) {
-			return cap_ref::serialize(&CapRef::SenderHosted(idx), output);
+	pub fn serialize<S: EncodeSink>(handle: &CapHandle, output: &mut Output<S>) -> Result<()> {
+		let context = output.sink_mut().encode_context();
+		if let Some(idx) = context.push_local_cap(handle.clone()) {
+			return cap_ref::serialize(&CapRef::SenderHosted(CapId(idx)), output);
 		}
-		let Some(peer) = resource::encode_peer() else {
+		let Some(peer) = context.encode_peer().cloned() else {
 			warn!("Capability can only be serialized inside a bifrostlink message");
 			return Err(Error::InvalidValue);
 		};
 		serialize_to_peer(handle, &peer, output)
 	}
 
-	fn serialize_to_peer(
+	fn serialize_to_peer<S: EncodeSink>(
 		handle: &CapHandle,
 		peer: &Arc<dyn crate::peer::DynPeer>,
-		output: &mut Output,
+		output: &mut Output<S>,
 	) -> Result<()> {
 		match handle.0.as_ref() {
 			CapInner::Local { server, concrete } => {
 				let id = peer
 					.export_cap(server.clone(), concrete.clone())
 					.map_err(|_| Error::InvalidValue)?;
-				cap_ref::serialize(&CapRef::SenderHosted(id.0), output)
+				cap_ref::serialize(&CapRef::SenderHosted(id), output)
 			}
 			CapInner::Remote {
 				peer: cap_peer, id, ..
 			} => {
 				if cap_peer.rpc_id() == peer.rpc_id() && cap_peer.peer_bytes() == peer.peer_bytes()
 				{
-					cap_ref::serialize(&CapRef::ReceiverHosted(id.0), output)
+					cap_ref::serialize(&CapRef::ReceiverHosted(*id), output)
 				} else {
 					let proxy: Arc<dyn super::DynCapServer> =
 						Arc::new(ProxyCapServer(handle.clone()));
@@ -2195,7 +2223,7 @@ pub mod wire {
 					let new_id = peer
 						.export_cap(proxy, concrete)
 						.map_err(|_| Error::InvalidValue)?;
-					cap_ref::serialize(&CapRef::SenderHosted(new_id.0), output)
+					cap_ref::serialize(&CapRef::SenderHosted(new_id), output)
 				}
 			}
 			CapInner::Promised {
@@ -2216,12 +2244,14 @@ pub mod wire {
 						AnchorState::Pending { pending_sends, .. } => {
 							anchor.mark_pipelined();
 							*pending_sends += 1;
-							resource::push_send_token(super::AnchorSendToken {
-								anchor: anchor.clone(),
-							});
+							output.sink_mut().encode_context().push_send_token(
+								super::AnchorSendToken {
+									anchor: anchor.clone(),
+								},
+							);
 							return cap_ref::serialize(
 								&CapRef::Promise(PromiseRef {
-									rid: anchor.rid.0,
+									rid: anchor.rid.clone(),
 									path: path.clone(),
 								}),
 								output,
@@ -2241,7 +2271,7 @@ pub mod wire {
 				let new_id = peer
 					.export_cap(proxy, concrete)
 					.map_err(|_| Error::InvalidValue)?;
-				cap_ref::serialize(&CapRef::SenderHosted(new_id.0), output)
+				cap_ref::serialize(&CapRef::SenderHosted(new_id), output)
 			}
 			CapInner::IncomingPromise { state } => {
 				if let Some(Ok(h)) = state.try_get() {
@@ -2252,7 +2282,7 @@ pub mod wire {
 				let new_id = peer
 					.export_cap(proxy, concrete)
 					.map_err(|_| Error::InvalidValue)?;
-				cap_ref::serialize(&CapRef::SenderHosted(new_id.0), output)
+				cap_ref::serialize(&CapRef::SenderHosted(new_id), output)
 			}
 			CapInner::Broken(_) => {
 				let proxy: Arc<dyn super::DynCapServer> = Arc::new(ProxyCapServer(handle.clone()));
@@ -2260,40 +2290,41 @@ pub mod wire {
 				let new_id = peer
 					.export_cap(proxy, concrete)
 					.map_err(|_| Error::InvalidValue)?;
-				cap_ref::serialize(&CapRef::SenderHosted(new_id.0), output)
+				cap_ref::serialize(&CapRef::SenderHosted(new_id), output)
 			}
 		}
 	}
 
-	pub fn deserialize(input: &mut Input<'_>) -> Result<CapHandle> {
+	pub fn deserialize<B: crate::pds::Backing<'static> + DecodeBacking>(
+		input: &mut crate::pds::Input<'static, B>,
+	) -> Result<CapHandle> {
 		let wire = cap_ref::deserialize(input)?;
-		if let Some(caps) = resource::decode_local_caps() {
-			return match wire {
-				CapRef::SenderHosted(idx) => {
-					caps.get(idx as usize).cloned().ok_or(Error::InvalidValue)
-				}
-				_ => Err(Error::InvalidValue),
-			};
-		}
-		let Some(peer) = resource::decode_peer() else {
-			warn!("Capability can only be deserialized inside a bifrostlink message");
-			return Err(Error::InvalidValue);
+		let peer = match input.backing().decode_context().mode() {
+			DecodeMode::Local(caps) => {
+				return match wire {
+					CapRef::SenderHosted(idx) => {
+						caps.get(idx.0 as usize).cloned().ok_or(Error::InvalidValue)
+					}
+					_ => Err(Error::InvalidValue),
+				};
+			}
+			DecodeMode::Peer(peer) => peer.clone(),
 		};
 		Ok(match wire {
-			CapRef::SenderHosted(id) => CapHandle::remote(peer, CapId(id)),
+			CapRef::SenderHosted(id) => CapHandle::remote(peer, id),
 			CapRef::ReceiverHosted(id) => peer
-				.resolve_receiver_hosted(CapId(id))
+				.resolve_receiver_hosted(id)
 				.unwrap_or_else(|| CapHandle::broken("unknown receiver-hosted capability")),
-			CapRef::Promise(pref) => peer.resolve_incoming_promise(RequestId(pref.rid), pref.path),
+			CapRef::Promise(pref) => peer.resolve_incoming_promise(pref.rid, pref.path),
 		})
 	}
 
 	pub fn size_of(handle: &CapHandle) -> usize {
 		match handle.0.as_ref() {
-			CapInner::Remote { id, .. } => cap_ref::size_of(&CapRef::ReceiverHosted(id.0)),
+			CapInner::Remote { id, .. } => cap_ref::size_of(&CapRef::ReceiverHosted(*id)),
 			CapInner::Promised { anchor, path, .. } => {
 				cap_ref::size_of(&CapRef::Promise(PromiseRef {
-					rid: anchor.rid.0,
+					rid: anchor.rid.clone(),
 					path: path.clone(),
 				}))
 			}
@@ -2306,13 +2337,20 @@ pub mod wire {
 mod tests {
 	use std::sync::Arc;
 	use std::sync::atomic::{AtomicU64, Ordering};
+	#[cfg(madsim)]
 	use std::time::Duration;
 
 	use tokio::sync::Notify;
 
+	use crate::ResponseSink;
+	use crate::testing::TestConfig;
 	use crate::testing::generated::test::{Counter, CounterPair, IoFailed, counter, factory};
-	use crate::testing::{TestConfig, link, linked};
-	use crate::{ResponseSink, Rpc, RpcError};
+	#[cfg(madsim)]
+	use crate::testing::time::sleep;
+	#[cfg(madsim)]
+	use crate::testing::{link, linked};
+	#[cfg(madsim)]
+	use crate::{Rpc, RpcError};
 
 	struct MyCounter {
 		value: AtomicU64,
@@ -2391,6 +2429,7 @@ mod tests {
 	#[derive(Default)]
 	struct TestFactory {
 		drops: Arc<AtomicU64>,
+		#[cfg(madsim)]
 		delay: Option<Duration>,
 	}
 
@@ -2401,8 +2440,9 @@ mod tests {
 			initial: u64,
 			fail: bool,
 		) -> Result<Counter, factory::Error> {
+			#[cfg(madsim)]
 			if let Some(d) = self.delay {
-				tokio::time::sleep(d).await;
+				sleep(d).await;
 			}
 			if fail {
 				return Err(IoFailed {
@@ -2420,8 +2460,9 @@ mod tests {
 			a: u64,
 			b: u64,
 		) -> Result<CounterPair, factory::Error> {
+			#[cfg(madsim)]
 			if let Some(d) = self.delay {
-				tokio::time::sleep(d).await;
+				sleep(d).await;
 			}
 			Ok(CounterPair {
 				first: Counter::new(MyCounter::new(a, self.drops.clone())),
@@ -2477,16 +2518,18 @@ mod tests {
 		}
 	}
 
+	#[cfg(madsim)]
 	async fn wait_drops(drops: &AtomicU64, expected: u64) {
 		for _ in 0..200 {
 			if drops.load(Ordering::SeqCst) >= expected {
 				return;
 			}
-			tokio::time::sleep(Duration::from_millis(5)).await;
+			sleep(Duration::from_millis(5)).await;
 		}
 		assert_eq!(drops.load(Ordering::SeqCst), expected);
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn basic_cap_clone_and_deterministic_drop() {
 		let (a, b) = linked();
@@ -2507,13 +2550,14 @@ mod tests {
 		assert_eq!(c.get().await.unwrap(), 22);
 
 		drop(c);
-		tokio::time::sleep(Duration::from_millis(20)).await;
+		sleep(Duration::from_millis(20)).await;
 		assert_eq!(drops.load(Ordering::SeqCst), 0);
 
 		drop(c2);
 		wait_drops(&drops, 1).await;
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn peer_disconnect_drops_exported_caps() {
 		let (a, b) = linked();
@@ -2569,6 +2613,7 @@ mod tests {
 		assert_eq!(drops.load(Ordering::SeqCst), 2); // original + forked
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn callback_cap_and_receiver_hosted_downcast() {
 		let (a, b) = linked();
@@ -2609,6 +2654,7 @@ mod tests {
 		wait_drops(&server_drops, 1).await;
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn proxy_on_forward_multi_hop() {
 		// Topology: A (1) -- B (2) -- C (3), but A holds a cap from C and forwards it to B
@@ -2707,7 +2753,7 @@ mod tests {
 
 		// A drops its local reference; proxy on A must keep C's cap alive while B holds it!
 		drop(cap_from_c);
-		tokio::time::sleep(Duration::from_millis(25)).await;
+		sleep(Duration::from_millis(25)).await;
 		assert_eq!(c_drops.load(Ordering::SeqCst), 0);
 
 		// B calls inc(10) -> 25 through A's proxy, then drops its reference -> C drops!
@@ -2716,6 +2762,7 @@ mod tests {
 		wait_drops(&c_drops, 1).await;
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn cap_streaming_notifications_and_typed_errors() {
 		let (a, b) = linked();
@@ -2762,6 +2809,7 @@ mod tests {
 		wait_drops(&drops, 4).await;
 	}
 
+	#[cfg(madsim)]
 	#[tokio::test]
 	async fn promise_pipelining_direct_multihop_struct_args_broken_drop_and_late() {
 		let (a, b) = linked();
@@ -2820,7 +2868,7 @@ mod tests {
 
 		// 6. Late pipelined call after Response(rid) already arrived
 		let late = client.create(5, false);
-		tokio::time::sleep(Duration::from_millis(60)).await;
+		sleep(Duration::from_millis(60)).await;
 		assert_eq!(late.inc(4).await.unwrap(), 9);
 		let resolved = late.await.unwrap();
 		assert_eq!(resolved.get().await.unwrap(), 9);

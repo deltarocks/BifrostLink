@@ -1,7 +1,7 @@
 extern crate self as bifrostlink;
 
 mod port;
-use std::{fmt, hash::Hash};
+use std::{fmt, hash::Hash, sync::Arc};
 
 pub use port::Port;
 mod connection;
@@ -15,6 +15,7 @@ mod internal;
 mod link;
 mod packet;
 
+mod context;
 mod resource;
 pub use resource::{Resource, ResourceId};
 
@@ -28,14 +29,16 @@ mod stream;
 pub use stream::{DEFAULT_STREAM_WINDOW, OutputStream, ResponseSink};
 
 mod cap;
+mod clock;
 mod peer;
 pub use cap::{CapHandle, CapId, Promised};
+pub use clock::{Clock, TokioClock};
 
 // pub(crate) mod polling;
 // pub use polling::request::PollingRequest;
 
 mod rpc;
-pub use rpc::{AlreadyConnected, Remote, Rpc, WaitError, WeakRpc};
+pub use rpc::{AlreadyConnected, Reachability, Remote, Rpc, WaitError, WeakRpc};
 
 pub mod error;
 pub use error::{RpcError, StreamClosed, StreamError, TrySendError};
@@ -43,6 +46,24 @@ pub use error::{RpcError, StreamClosed, StreamError, TrySendError};
 pub mod pds {
 	pub use pds_bits_runtime as bits;
 	pub use pds_bytes_runtime::*;
+
+	pub use bytes::Bytes;
+	pub use futures::future::BoxFuture;
+
+	pub use crate::cap::{
+		CapMethodFlags, DynCall, DynCapServer, PromiseCtx, PromiseResolver, decode_unit,
+		wire as cap,
+	};
+	pub use crate::context::{
+		DecodeBacking, DecodeBytes, DecodeContext, DecodeInput, EncodeContext, EncodeOutput,
+		EncodeSink,
+	};
+	pub use crate::error::{HandlerError, decode_error};
+	pub use crate::iterator::wire as iterator;
+	pub use crate::pipe::wire as pipe;
+	pub use crate::resource::wire as resource;
+	pub use crate::rpc::{Call, Encoded};
+	pub use crate::stream::{DynRawSink, RawSink, into_dyn_response_sink, into_response_sink};
 }
 pub mod pds_native;
 
@@ -56,9 +77,6 @@ pub mod pds_native;
 	clippy::all
 )]
 mod generated;
-
-#[doc(hidden)]
-pub mod __private;
 
 #[cfg(test)]
 mod sim;
@@ -110,6 +128,10 @@ pub trait Config: 'static {
 	) -> bool {
 		true
 	}
+
+	fn clock() -> Arc<dyn Clock> {
+		Arc::new(TokioClock)
+	}
 }
 
 pub(crate) fn encode_address<A: AddressT>(address: &A) -> Vec<u8> {
@@ -125,6 +147,18 @@ pub(crate) fn decode_body<'i, T>(
 	decode: impl FnOnce(&mut pds::Input<'i>) -> pds::Result<T>,
 ) -> pds::Result<T> {
 	let mut input = pds::Input::new(body);
+	let value = decode(&mut input)?;
+	if input.remaining() != 0 {
+		return Err(pds::Error::InvalidValue);
+	}
+	Ok(value)
+}
+
+pub(crate) fn decode_shared<T>(
+	body: &bytes::Bytes,
+	decode: impl FnOnce(&mut pds::BytesInput) -> pds::Result<T>,
+) -> pds::Result<T> {
+	let mut input = pds::BytesInput::over(body.clone());
 	let value = decode(&mut input)?;
 	if input.remaining() != 0 {
 		return Err(pds::Error::InvalidValue);

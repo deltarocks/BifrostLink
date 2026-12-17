@@ -89,7 +89,7 @@ function impair(overrides: Partial<Impair> = {}): Impair {
 }
 
 function frameSize(frame: Frame): number {
-	return frame.kind === 'data' ? frame.data.length + 16 : 16;
+	return frame.kind === 'data' ? frame.value.data.length + 16 : 16;
 }
 
 type Queued = { at: number; seq: number; frame: Frame };
@@ -351,14 +351,14 @@ class Net {
 					const receiver = this.ends[1 - side].s;
 					if (frame.kind === 'data') {
 						assert(
-							frame.offset + frame.data.length <=
-								receiver['consumed'] + receiver['recvWindow'],
+							frame.value.offset + frame.value.data.length <=
+								receiver.receiveLimit(),
 							'flow control limit exceeded',
 						);
 					}
 					receiver.handle(frame, now);
 					assert(
-						receiver['recvWindow'] <= this.maxWindow,
+						receiver.receiveWindow() <= this.maxWindow,
 						'window grew past its cap',
 					);
 				}
@@ -698,8 +698,8 @@ function bdpTransfer(maxWindow: number): [Net, number] {
 Deno.test('window_grows_to_fill_a_long_link', () => {
 	const [fixed, fixedTime] = bdpTransfer(64 << 10);
 	const [grown, grownTime] = bdpTransfer(16 << 20);
-	assertEquals(fixed.ends[1].s['recvWindow'], 64 << 10);
-	assert(grown.ends[1].s['recvWindow'] > 64 << 10);
+	assertEquals(fixed.ends[1].s.receiveWindow(), 64 << 10);
+	assert(grown.ends[1].s.receiveWindow() > 64 << 10);
 	assert(
 		grownTime * 3 < fixedTime,
 		`grown window took ${grownTime}ms, fixed ${fixedTime}ms`,
@@ -713,7 +713,7 @@ Deno.test('slow_reader_keeps_the_initial_window', () => {
 	net.addLink(1, 128, impair({ delayMs: 20 }));
 	net.run(1_000_000);
 	net.assertDelivered();
-	assertEquals(net.ends[1].s['recvWindow'], 64 << 10);
+	assertEquals(net.ends[1].s.receiveWindow(), 64 << 10);
 });
 
 function bloatCfg(pacing: boolean): SessionConfig {

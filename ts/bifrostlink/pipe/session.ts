@@ -1,19 +1,8 @@
-export type CarrierId = number;
+import type { Ty as Frame } from '../generated/PipeFrame.ts';
 
-export type Frame =
-	| { kind: 'data'; offset: number; fin: boolean; data: Uint8Array }
-	| { kind: 'probe'; offset: number }
-	| {
-		kind: 'ack';
-		offset: number;
-		limit: number;
-		fin: boolean;
-		probe: number | null;
-		delay: number;
-	}
-	| { kind: 'stop' }
-	| { kind: 'reset'; error: string }
-	| { kind: 'blocked'; limit: number };
+export type { Frame };
+
+export type CarrierId = number;
 
 export type SessionConfig = {
 	window: number;
@@ -326,131 +315,139 @@ class Pacer {
 }
 
 export class Session {
-	private cfg: SessionConfig;
-	private carriers: Carrier[] = [];
-	private noCarrierSince: number | null;
-	private failed: string | null = null;
-	private resetOut: string | null = null;
-	private events: Events = noEvents();
-	private closed = false;
+	#cfg: SessionConfig;
+	#carriers: Carrier[] = [];
+	#noCarrierSince: number | null;
+	#failed: string | null = null;
+	#resetOut: string | null = null;
+	#events: Events = noEvents();
+	#closed = false;
 
-	private sendBuf = new SendBuffer();
-	private acked = 0;
-	private next = 0;
-	private maxSent = 0;
-	private retransmittedBytes = 0;
-	private peerLimit: number;
-	private blockedAt: number | null = null;
-	private writeRefused = false;
-	private finQueued = false;
-	private finSent = false;
-	private finAcked = false;
-	private stopped = false;
-	private inFlight = new Set<CarrierId>();
-	private pacer: Pacer;
-	private appDrained: number | null = null;
-	private lastDataCarrier: CarrierId | null = null;
-	private waitingSince: number | null = null;
-	private rto: number;
-	private probeWanted = false;
-	private probePending: number | null = null;
+	#sendBuf = new SendBuffer();
+	#acked = 0;
+	#next = 0;
+	#maxSent = 0;
+	#retransmittedBytes = 0;
+	#peerLimit: number;
+	#blockedAt: number | null = null;
+	#writeRefused = false;
+	#finQueued = false;
+	#finSent = false;
+	#finAcked = false;
+	#stopped = false;
+	#inFlight = new Set<CarrierId>();
+	#pacer: Pacer;
+	#appDrained: number | null = null;
+	#lastDataCarrier: CarrierId | null = null;
+	#waitingSince: number | null = null;
+	#rto: number;
+	#probeWanted = false;
+	#probePending: number | null = null;
 
-	private recvNext = 0;
-	private recvWindow: number;
-	private lastArrival: number | null = null;
-	private blockedSeen: { limit: number; seen: number } | null = null;
-	private consumed = 0;
-	private readBuf = new Queue<Uint8Array>();
-	private reassembly = new Reassembly();
-	private peerFin: number | null = null;
-	private eofRead = false;
-	private abandoned = false;
-	private stopNeeded = false;
-	private stopSent = false;
-	private ackNeeded = false;
-	private ackDeadline: number | null = null;
-	private ackedOffset = 0;
-	private ackedLimit: number;
-	private finAckSent = false;
-	private probeAnswer: number | null = null;
+	#recvNext = 0;
+	#recvWindow: number;
+	#lastArrival: number | null = null;
+	#blockedSeen: { limit: number; seen: number } | null = null;
+	#consumed = 0;
+	#readBuf = new Queue<Uint8Array>();
+	#reassembly = new Reassembly();
+	#peerFin: number | null = null;
+	#eofRead = false;
+	#abandoned = false;
+	#stopNeeded = false;
+	#stopSent = false;
+	#ackNeeded = false;
+	#ackDeadline: number | null = null;
+	#ackedOffset = 0;
+	#ackedLimit: number;
+	#finAckSent = false;
+	#probeAnswer: number | null = null;
 
 	constructor(cfg: SessionConfig, now: number) {
-		this.cfg = { ...cfg };
-		this.noCarrierSince = now;
-		this.peerLimit = cfg.window;
-		this.pacer = new Pacer(cfg);
-		this.rto = cfg.rto;
-		this.recvWindow = cfg.window;
-		this.ackedLimit = cfg.window;
+		this.#cfg = { ...cfg };
+		this.#noCarrierSince = now;
+		this.#peerLimit = cfg.window;
+		this.#pacer = new Pacer(cfg);
+		this.#rto = cfg.rto;
+		this.#recvWindow = cfg.window;
+		this.#ackedLimit = cfg.window;
 	}
 
 	isClosed(): boolean {
-		return this.closed;
+		return this.#closed;
 	}
 
 	failure(): string | null {
-		return this.failed;
+		return this.#failed;
 	}
 
 	retransmitted(): number {
-		return this.retransmittedBytes;
+		return this.#retransmittedBytes;
 	}
 
-	private written(): number {
-		return this.acked + this.sendBuf.length;
+	receiveWindow(): number {
+		return this.#recvWindow;
+	}
+
+	receiveLimit(): number {
+		return this.#consumed + this.#recvWindow;
+	}
+
+	#written(): number {
+		return this.#acked + this.#sendBuf.length;
 	}
 
 	write(data: Uint8Array): Write {
-		if (this.failed !== null) {
-			return { kind: 'failed', error: this.failed };
+		if (this.#failed !== null) {
+			return { kind: 'failed', error: this.#failed };
 		}
-		if (this.stopped) {
+		if (this.#stopped) {
 			return { kind: 'stopped' };
 		}
-		if (this.finQueued) {
+		if (this.#finQueued) {
 			return { kind: 'failed', error: 'write after finish' };
 		}
 		const capacity = Math.min(
-			Math.max(this.cfg.window, this.peerLimit - this.acked),
-			this.cfg.maxWindow,
+			Math.max(this.#cfg.window, this.#peerLimit - this.#acked),
+			this.#cfg.maxWindow,
 		);
-		const space = Math.max(0, capacity - this.sendBuf.length);
+		const space = Math.max(0, capacity - this.#sendBuf.length);
 		const n = Math.min(space, data.length);
 		if (n === 0 && data.length !== 0) {
-			this.writeRefused = true;
+			this.#writeRefused = true;
 			return { kind: 'blocked' };
 		}
-		this.sendBuf.push(data.subarray(0, n));
+		this.#sendBuf.push(data.subarray(0, n));
 		return { kind: 'wrote', n };
 	}
 
 	hello(): void {
-		this.ackNeeded = true;
+		this.#ackNeeded = true;
 	}
 
 	finish(): void {
-		if (this.failed === null && !this.stopped) {
-			this.finQueued = true;
+		if (this.#failed === null && !this.#stopped) {
+			this.#finQueued = true;
 		}
 	}
 
 	abandonRead(): void {
-		if (this.abandoned || this.failed !== null) {
+		if (this.#abandoned || this.#failed !== null) {
 			return;
 		}
-		this.abandoned = true;
+		this.#abandoned = true;
 		let unread = 0;
-		for (const chunk of this.readBuf.drain()) {
+		for (const chunk of this.#readBuf.drain()) {
 			unread += chunk.length;
 		}
-		this.consumed += unread;
-		if (this.peerFin === this.recvNext) {
-			this.eofRead = true;
-			this.ackNeeded ||= !this.finAckSent;
-		} else if (!this.eofRead) {
-			this.stopNeeded = true;
+		this.#consumed += unread;
+		if (this.#peerFin === this.#recvNext) {
+			this.#eofRead = true;
+			this.#ackNeeded ||= !this.#finAckSent;
+		} else if (!this.#eofRead) {
+			this.#stopNeeded = true;
 		}
-		this.checkClosed();
+		this.#checkClosed();
 	}
 
 	close(): void {
@@ -459,105 +456,105 @@ export class Session {
 	}
 
 	reset(error: string): void {
-		if (this.failed !== null) {
+		if (this.#failed !== null) {
 			return;
 		}
-		this.resetOut = error;
-		this.fail(error);
+		this.#resetOut = error;
+		this.#fail(error);
 	}
 
 	read(buf: Uint8Array, now: number): Read {
-		if (this.failed !== null) {
-			return { kind: 'failed', error: this.failed };
+		if (this.#failed !== null) {
+			return { kind: 'failed', error: this.#failed };
 		}
-		if (this.abandoned) {
+		if (this.#abandoned) {
 			return { kind: 'failed', error: 'reading was abandoned' };
 		}
 		let n = 0;
 		while (n < buf.length) {
-			const front = this.readBuf.front();
+			const front = this.#readBuf.front();
 			if (front === undefined) {
 				break;
 			}
 			const take = Math.min(front.length, buf.length - n);
 			buf.set(front.subarray(0, take), n);
 			if (take === front.length) {
-				this.readBuf.shift();
+				this.#readBuf.shift();
 			} else {
-				this.readBuf.replaceFront(front.subarray(take));
+				this.#readBuf.replaceFront(front.subarray(take));
 			}
 			n += take;
 		}
 		if (n > 0) {
-			this.consumed += n;
-			this.drained(now);
+			this.#consumed += n;
+			this.#drained(now);
 			if (
-				this.consumed + this.recvWindow - this.ackedLimit >=
-					Math.floor(this.recvWindow / 4)
+				this.#consumed + this.#recvWindow - this.#ackedLimit >=
+					Math.floor(this.#recvWindow / 4)
 			) {
-				this.ackNeeded = true;
+				this.#ackNeeded = true;
 			}
 			return { kind: 'data', n };
 		}
-		if (this.peerFin === this.recvNext) {
-			this.eofRead = true;
-			this.checkClosed();
+		if (this.#peerFin === this.#recvNext) {
+			this.#eofRead = true;
+			this.#checkClosed();
 			return { kind: 'eof' };
 		}
 		return { kind: 'blocked' };
 	}
 
 	carrierUp(id: CarrierId, rank: number, paced: boolean): void {
-		const c = this.carriers.find((c) => c.id === id);
+		const c = this.#carriers.find((c) => c.id === id);
 		if (c !== undefined) {
 			c.rank = rank;
 			c.usable = true;
 			c.paced = paced;
 		} else {
-			this.carriers.push({ id, rank, usable: true, paced });
+			this.#carriers.push({ id, rank, usable: true, paced });
 		}
-		this.noCarrierSince = null;
+		this.#noCarrierSince = null;
 	}
 
-	private trackGrace(now: number): void {
-		if (this.carriers.some((c) => c.usable)) {
-			this.noCarrierSince = null;
-		} else if (this.noCarrierSince === null) {
-			this.noCarrierSince = now;
+	#trackGrace(now: number): void {
+		if (this.#carriers.some((c) => c.usable)) {
+			this.#noCarrierSince = null;
+		} else if (this.#noCarrierSince === null) {
+			this.#noCarrierSince = now;
 		}
 	}
 
 	carrierUsable(id: CarrierId, usable: boolean, now: number): void {
-		const c = this.carriers.find((c) => c.id === id);
+		const c = this.#carriers.find((c) => c.id === id);
 		if (c === undefined) {
 			return;
 		}
 		const was = c.usable;
 		c.usable = usable;
-		if (was && !usable && this.inFlight.has(id)) {
-			this.rewind();
+		if (was && !usable && this.#inFlight.has(id)) {
+			this.#rewind();
 		}
-		this.trackGrace(now);
+		this.#trackGrace(now);
 	}
 
 	carrierDown(id: CarrierId, now: number): void {
-		if (this.carriers.some((c) => c.id === id && c.paced)) {
-			this.pacer.resetPath(this.cfg);
+		if (this.#carriers.some((c) => c.id === id && c.paced)) {
+			this.#pacer.resetPath(this.#cfg);
 		}
-		this.carriers = this.carriers.filter((c) => c.id !== id);
-		if (this.inFlight.has(id)) {
-			this.rewind();
+		this.#carriers = this.#carriers.filter((c) => c.id !== id);
+		if (this.#inFlight.has(id)) {
+			this.#rewind();
 		}
-		this.trackGrace(now);
+		this.#trackGrace(now);
 	}
 
-	private usable(id: CarrierId): boolean {
-		return this.carriers.some((c) => c.id === id && c.usable);
+	#usable(id: CarrierId): boolean {
+		return this.#carriers.some((c) => c.id === id && c.usable);
 	}
 
-	private best(writable: (id: CarrierId) => boolean): CarrierId | null {
+	#best(writable: (id: CarrierId) => boolean): CarrierId | null {
 		let best: Carrier | null = null;
-		for (const c of this.carriers) {
+		for (const c of this.#carriers) {
 			if (!c.usable || !writable(c.id)) {
 				continue;
 			}
@@ -571,111 +568,116 @@ export class Session {
 		return best === null ? null : best.id;
 	}
 
-	private rewind(): void {
-		this.next = this.acked;
-		if (!this.finAcked) {
-			this.finSent = false;
+	#rewind(): void {
+		this.#next = this.#acked;
+		if (!this.#finAcked) {
+			this.#finSent = false;
 		}
-		this.inFlight.clear();
-		this.probePending = null;
-		this.pacer.reset(this.cfg);
+		this.#inFlight.clear();
+		this.#probePending = null;
+		this.#pacer.reset(this.#cfg);
 	}
 
-	private waiting(): boolean {
-		return this.failed === null &&
-			!this.stopped &&
-			(this.acked < this.written() || (this.finQueued && !this.finAcked));
+	#waiting(): boolean {
+		return this.#failed === null &&
+			!this.#stopped &&
+			(this.#acked < this.#written() || (this.#finQueued && !this.#finAcked));
 	}
 
-	private startWaiting(now: number): void {
-		if (this.waitingSince === null && this.waiting()) {
-			this.waitingSince = now;
+	#startWaiting(now: number): void {
+		if (this.#waitingSince === null && this.#waiting()) {
+			this.#waitingSince = now;
 		}
 	}
 
-	private progress(now: number): void {
-		this.rto = this.cfg.rto;
-		this.probeWanted = false;
-		this.waitingSince = this.waiting() ? now : null;
+	#progress(now: number): void {
+		this.#rto = this.#cfg.rto;
+		this.#probeWanted = false;
+		this.#waitingSince = this.#waiting() ? now : null;
 	}
 
-	private fail(error: string): void {
-		this.failed = error;
-		this.closed = true;
-		this.events = { readable: true, writable: true, closed: true };
+	#fail(error: string): void {
+		this.#failed = error;
+		this.#closed = true;
+		this.#events = { readable: true, writable: true, closed: true };
 	}
 
-	private protocolError(error: string): void {
+	#protocolError(error: string): void {
 		this.reset(error);
 	}
 
-	private checkClosed(): void {
-		if (this.closed) {
+	#checkClosed(): void {
+		if (this.#closed) {
 			return;
 		}
-		const sendDone = this.stopped || (this.finQueued && this.finAcked);
-		const recvDone = (this.abandoned && (this.stopSent || this.eofRead) &&
-			!this.stopNeeded) ||
-			(this.eofRead && this.finAckSent);
-		const owesAck = this.ackNeeded || this.ackDeadline !== null ||
-			this.probeAnswer !== null;
+		const sendDone = this.#stopped || (this.#finQueued && this.#finAcked);
+		const recvDone = (this.#abandoned && (this.#stopSent || this.#eofRead) &&
+			!this.#stopNeeded) ||
+			(this.#eofRead && this.#finAckSent);
+		const owesAck = this.#ackNeeded || this.#ackDeadline !== null ||
+			this.#probeAnswer !== null;
 		if (sendDone && recvDone && !owesAck) {
-			this.closed = true;
-			this.events.closed = true;
+			this.#closed = true;
+			this.#events.closed = true;
 		}
 	}
 
 	takeEvents(): Events {
-		const events = this.events;
-		this.events = noEvents();
+		const events = this.#events;
+		this.#events = noEvents();
 		return events;
 	}
 
 	handle(frame: Frame, now: number): void {
-		if (this.failed !== null) {
+		if (this.#failed !== null) {
 			return;
 		}
 		switch (frame.kind) {
 			case 'data':
-				this.onData(frame.offset, frame.fin, frame.data, now);
+				this.#onData(
+					frame.value.offset,
+					frame.value.fin,
+					frame.value.data,
+					now,
+				);
 				break;
 			case 'probe':
-				this.probeAnswer = frame.offset;
+				this.#probeAnswer = frame.value;
 				break;
 			case 'ack':
-				this.onAck(
-					frame.offset,
-					frame.limit,
-					frame.fin,
-					frame.probe,
-					frame.delay / 1000,
+				this.#onAck(
+					frame.value.offset,
+					frame.value.limit,
+					frame.value.fin,
+					frame.value.probe,
+					frame.value.delay / 1000,
 					now,
 				);
 				break;
 			case 'stop':
-				this.onStop();
+				this.#onStop();
 				break;
 			case 'blocked':
-				this.onBlocked(frame.limit, now);
+				this.#onBlocked(frame.value, now);
 				break;
 			case 'reset':
-				this.fail(frame.error);
+				this.#fail(frame.value);
 				return;
 		}
-		this.checkClosed();
+		this.#checkClosed();
 	}
 
-	private accept(data: Uint8Array): void {
-		this.recvNext += data.length;
-		if (this.abandoned) {
-			this.consumed += data.length;
+	#accept(data: Uint8Array): void {
+		this.#recvNext += data.length;
+		if (this.#abandoned) {
+			this.#consumed += data.length;
 		} else if (data.length !== 0) {
-			this.readBuf.push(data);
-			this.events.readable = true;
+			this.#readBuf.push(data);
+			this.#events.readable = true;
 		}
 	}
 
-	private onData(
+	#onData(
 		offset: number,
 		fin: boolean,
 		data: Uint8Array,
@@ -683,59 +685,59 @@ export class Session {
 	): void {
 		const end = offset + data.length;
 		if (fin) {
-			if (this.peerFin !== null && this.peerFin !== end) {
-				this.protocolError('conflicting final size');
+			if (this.#peerFin !== null && this.#peerFin !== end) {
+				this.#protocolError('conflicting final size');
 				return;
 			}
-			this.peerFin = end;
-			this.ackNeeded = true;
+			this.#peerFin = end;
+			this.#ackNeeded = true;
 		}
-		if (this.peerFin !== null && end > this.peerFin) {
-			this.protocolError('data beyond the final size');
+		if (this.#peerFin !== null && end > this.#peerFin) {
+			this.#protocolError('data beyond the final size');
 			return;
 		}
-		if (end > this.consumed + this.recvWindow) {
-			this.protocolError('data beyond the flow control limit');
+		if (end > this.#consumed + this.#recvWindow) {
+			this.#protocolError('data beyond the flow control limit');
 			return;
 		}
-		if (end <= this.recvNext) {
-			this.ackNeeded = true;
-		} else if (offset > this.recvNext) {
-			const held = this.reassembly.get(offset);
+		if (end <= this.#recvNext) {
+			this.#ackNeeded = true;
+		} else if (offset > this.#recvNext) {
+			const held = this.#reassembly.get(offset);
 			if (held === undefined || held.length < data.length) {
-				this.reassembly.insert(offset, data);
+				this.#reassembly.insert(offset, data);
 			}
-			this.ackNeeded = true;
+			this.#ackNeeded = true;
 		} else {
-			this.lastArrival = now;
-			this.accept(data.subarray(this.recvNext - offset));
-			let start = this.reassembly.first();
-			while (start !== undefined && start <= this.recvNext) {
-				const held = this.reassembly.popFirst();
+			this.#lastArrival = now;
+			this.#accept(data.subarray(this.#recvNext - offset));
+			let start = this.#reassembly.first();
+			while (start !== undefined && start <= this.#recvNext) {
+				const held = this.#reassembly.popFirst();
 				const heldEnd = start + held.length;
-				if (heldEnd > this.recvNext) {
-					this.accept(held.subarray(this.recvNext - start));
+				if (heldEnd > this.#recvNext) {
+					this.#accept(held.subarray(this.#recvNext - start));
 				}
-				start = this.reassembly.first();
+				start = this.#reassembly.first();
 			}
 			if (
-				this.recvNext - this.ackedOffset >= Math.floor(this.recvWindow / 4)
+				this.#recvNext - this.#ackedOffset >= Math.floor(this.#recvWindow / 4)
 			) {
-				this.ackNeeded = true;
-			} else if (this.ackDeadline === null) {
-				this.ackDeadline = now + this.cfg.ackDelay;
+				this.#ackNeeded = true;
+			} else if (this.#ackDeadline === null) {
+				this.#ackDeadline = now + this.#cfg.ackDelay;
 			}
 		}
-		if (this.peerFin === this.recvNext) {
-			this.events.readable = true;
-			if (this.abandoned) {
-				this.eofRead = true;
-				this.stopNeeded = false;
+		if (this.#peerFin === this.#recvNext) {
+			this.#events.readable = true;
+			if (this.#abandoned) {
+				this.#eofRead = true;
+				this.#stopNeeded = false;
 			}
 		}
 	}
 
-	private onAck(
+	#onAck(
 		offset: number,
 		limit: number,
 		fin: boolean,
@@ -743,233 +745,238 @@ export class Session {
 		delay: number,
 		now: number,
 	): void {
-		const written = this.written();
+		const written = this.#written();
 		if (offset > written) {
-			this.protocolError('ack beyond the written data');
+			this.#protocolError('ack beyond the written data');
 			return;
 		}
 		let progressed = false;
-		if (offset > this.acked) {
-			const newly = offset - this.acked;
-			this.sendBuf.advance(newly);
-			this.acked = offset;
-			this.pacer.acked(offset, newly, this.next, delay, now, this.cfg);
-			this.next = Math.max(this.next, offset);
-			this.events.writable = true;
-			this.writeRefused = false;
+		if (offset > this.#acked) {
+			const newly = offset - this.#acked;
+			this.#sendBuf.advance(newly);
+			this.#acked = offset;
+			this.#pacer.acked(offset, newly, this.#next, delay, now, this.#cfg);
+			this.#next = Math.max(this.#next, offset);
+			this.#events.writable = true;
+			this.#writeRefused = false;
 			progressed = true;
 		}
-		if (limit > this.peerLimit) {
-			this.peerLimit = limit;
+		if (limit > this.#peerLimit) {
+			this.#peerLimit = limit;
 			progressed = true;
 		}
-		if (fin && this.finQueued && offset === written && !this.finAcked) {
-			this.finAcked = true;
+		if (fin && this.#finQueued && offset === written && !this.#finAcked) {
+			this.#finAcked = true;
 			progressed = true;
 		}
-		if (probe !== null && this.probePending === probe) {
-			this.probePending = null;
+		if (probe !== null && this.#probePending === probe) {
+			this.#probePending = null;
 			if (offset < probe) {
-				this.rewind();
+				this.#rewind();
 			}
 		}
-		if (this.acked === this.next && (!this.finSent || this.finAcked)) {
-			this.inFlight.clear();
+		if (this.#acked === this.#next && (!this.#finSent || this.#finAcked)) {
+			this.#inFlight.clear();
 		}
 		if (progressed) {
-			this.progress(now);
+			this.#progress(now);
 		}
 	}
 
-	private onBlocked(limit: number, now: number): void {
-		if (this.abandoned || this.recvWindow >= this.cfg.maxWindow) {
+	#onBlocked(limit: number, now: number): void {
+		if (this.#abandoned || this.#recvWindow >= this.#cfg.maxWindow) {
 			return;
 		}
-		this.blockedSeen = { limit, seen: now };
-		this.drained(now);
+		this.#blockedSeen = { limit, seen: now };
+		this.#drained(now);
 	}
 
-	private drained(now: number): void {
-		const blocked = this.blockedSeen;
+	#drained(now: number): void {
+		const blocked = this.#blockedSeen;
 		if (blocked === null) {
 			return;
 		}
-		if (this.consumed < blocked.limit) {
+		if (this.#consumed < blocked.limit) {
 			return;
 		}
-		this.blockedSeen = null;
-		if (now <= blocked.seen + this.cfg.ackDelay) {
-			this.recvWindow = Math.min(this.recvWindow * 2, this.cfg.maxWindow);
-			this.ackNeeded = true;
+		this.#blockedSeen = null;
+		if (now <= blocked.seen + this.#cfg.ackDelay) {
+			this.#recvWindow = Math.min(this.#recvWindow * 2, this.#cfg.maxWindow);
+			this.#ackNeeded = true;
 		}
 	}
 
-	private onStop(): void {
-		if (this.stopped) {
+	#onStop(): void {
+		if (this.#stopped) {
 			return;
 		}
-		this.stopped = true;
-		const written = this.written();
-		this.sendBuf.clear();
-		this.acked = written;
-		this.next = written;
-		this.inFlight.clear();
-		this.probeWanted = false;
-		this.probePending = null;
-		this.waitingSince = null;
-		this.events.writable = true;
+		this.#stopped = true;
+		const written = this.#written();
+		this.#sendBuf.clear();
+		this.#acked = written;
+		this.#next = written;
+		this.#inFlight.clear();
+		this.#probeWanted = false;
+		this.#probePending = null;
+		this.#waitingSince = null;
+		this.#events.writable = true;
 	}
 
-	private makeAck(now: number): Frame {
-		const limit = this.consumed + this.recvWindow;
-		const fin = this.peerFin === this.recvNext;
-		const probe = this.probeAnswer;
-		this.probeAnswer = null;
+	#makeAck(now: number): Frame {
+		const limit = this.#consumed + this.#recvWindow;
+		const fin = this.#peerFin === this.#recvNext;
+		const probe = this.#probeAnswer;
+		this.#probeAnswer = null;
 		const frame: Frame = {
 			kind: 'ack',
-			offset: this.recvNext,
-			limit,
-			fin,
-			probe,
-			delay: this.lastArrival === null
-				? 0
-				: Math.max(0, Math.round((now - this.lastArrival) * 1000)),
+			value: {
+				offset: this.#recvNext,
+				limit,
+				fin,
+				probe,
+				delay: this.#lastArrival === null
+					? 0
+					: Math.max(0, Math.round((now - this.#lastArrival) * 1000)),
+			},
 		};
-		this.ackNeeded = false;
-		this.ackDeadline = null;
-		this.ackedOffset = this.recvNext;
-		this.ackedLimit = limit;
+		this.#ackNeeded = false;
+		this.#ackDeadline = null;
+		this.#ackedOffset = this.#recvNext;
+		this.#ackedLimit = limit;
 		if (fin) {
-			this.finAckSent = true;
+			this.#finAckSent = true;
 		}
-		this.checkClosed();
+		this.#checkClosed();
 		return frame;
 	}
 
-	private noteSent(
+	#noteSent(
 		carrier: CarrierId,
 		offset: number,
 		len: number,
 		now: number,
 	): void {
-		this.inFlight.add(carrier);
-		this.lastDataCarrier = carrier;
-		if (this.waitingSince === null) {
-			this.waitingSince = now;
+		this.#inFlight.add(carrier);
+		this.#lastDataCarrier = carrier;
+		if (this.#waitingSince === null) {
+			this.#waitingSince = now;
 		}
 		const end = offset + len;
-		if (len > 0 && offset >= this.maxSent) {
-			const idleFor = this.appDrained !== null && offset === this.acked
-				? now - this.appDrained
+		if (len > 0 && offset >= this.#maxSent) {
+			const idleFor = this.#appDrained !== null && offset === this.#acked
+				? now - this.#appDrained
 				: null;
-			const full = len === this.cfg.maxFrame;
-			this.pacer.sent(end, full, idleFor, now, this.cfg);
+			const full = len === this.#cfg.maxFrame;
+			this.#pacer.sent(end, full, idleFor, now, this.#cfg);
 		}
-		if (offset < this.maxSent) {
-			this.retransmittedBytes += Math.min(end, this.maxSent) - offset;
+		if (offset < this.#maxSent) {
+			this.#retransmittedBytes += Math.min(end, this.#maxSent) - offset;
 		}
-		this.maxSent = Math.max(this.maxSent, end);
+		this.#maxSent = Math.max(this.#maxSent, end);
 	}
 
 	pollTransmit(
 		now: number,
 		writable: (id: CarrierId) => boolean,
 	): [CarrierId, Frame] | null {
-		this.startWaiting(now);
-		const best = this.best(writable);
+		this.#startWaiting(now);
+		const best = this.#best(writable);
 		if (best === null) {
 			return null;
 		}
-		if (this.resetOut !== null) {
-			const error = this.resetOut;
-			this.resetOut = null;
-			return [best, { kind: 'reset', error }];
+		if (this.#resetOut !== null) {
+			const error = this.#resetOut;
+			this.#resetOut = null;
+			return [best, { kind: 'reset', value: error }];
 		}
-		if (this.failed !== null) {
+		if (this.#failed !== null) {
 			return null;
 		}
-		if (this.stopNeeded) {
-			this.stopNeeded = false;
-			this.stopSent = true;
-			this.checkClosed();
+		if (this.#stopNeeded) {
+			this.#stopNeeded = false;
+			this.#stopSent = true;
+			this.#checkClosed();
 			return [best, { kind: 'stop' }];
 		}
 		if (
-			this.ackNeeded ||
-			this.probeAnswer !== null ||
-			(this.ackDeadline !== null && this.ackDeadline <= now)
+			this.#ackNeeded ||
+			this.#probeAnswer !== null ||
+			(this.#ackDeadline !== null && this.#ackDeadline <= now)
 		) {
-			return [best, this.makeAck(now)];
+			return [best, this.#makeAck(now)];
 		}
-		if (this.probeWanted) {
-			this.probeWanted = false;
-			const last = this.lastDataCarrier;
-			const carrier = last !== null && this.usable(last) && writable(last)
+		if (this.#probeWanted) {
+			this.#probeWanted = false;
+			const last = this.#lastDataCarrier;
+			const carrier = last !== null && this.#usable(last) && writable(last)
 				? last
 				: best;
-			this.probePending = this.next;
-			return [carrier, { kind: 'probe', offset: this.next }];
+			this.#probePending = this.#next;
+			return [carrier, { kind: 'probe', value: this.#next }];
 		}
-		if (this.stopped) {
+		if (this.#stopped) {
 			return null;
 		}
-		const written = this.written();
-		let limit = Math.min(this.peerLimit, written);
+		const written = this.#written();
+		let limit = Math.min(this.#peerLimit, written);
 		if (
-			this.cfg.pacing && this.carriers.some((c) => c.id === best && c.paced)
+			this.#cfg.pacing && this.#carriers.some((c) => c.id === best && c.paced)
 		) {
-			limit = Math.min(limit, this.acked + this.pacer.cwnd);
+			limit = Math.min(limit, this.#acked + this.#pacer.cwnd);
 		}
-		if (this.next < limit) {
-			const start = this.next - this.acked;
-			const len = Math.min(limit - this.next, this.cfg.maxFrame);
-			const data = this.sendBuf.copy(start, len);
-			const offset = this.next;
-			this.next += len;
-			const fin = this.finQueued && this.next === written;
+		if (this.#next < limit) {
+			const start = this.#next - this.#acked;
+			const len = Math.min(limit - this.#next, this.#cfg.maxFrame);
+			const data = this.#sendBuf.copy(start, len);
+			const offset = this.#next;
+			this.#next += len;
+			const fin = this.#finQueued && this.#next === written;
 			if (fin) {
-				this.finSent = true;
+				this.#finSent = true;
 			}
-			this.noteSent(best, offset, len, now);
-			this.appDrained = this.next === written ? now : null;
-			return [best, { kind: 'data', offset, fin, data }];
+			this.#noteSent(best, offset, len, now);
+			this.#appDrained = this.#next === written ? now : null;
+			return [best, { kind: 'data', value: { offset, fin, data } }];
 		}
 		if (
-			(this.next < written || this.writeRefused) &&
-			this.next >= this.peerLimit &&
-			this.blockedAt !== this.peerLimit
+			(this.#next < written || this.#writeRefused) &&
+			this.#next >= this.#peerLimit &&
+			this.#blockedAt !== this.#peerLimit
 		) {
-			this.blockedAt = this.peerLimit;
-			const last = this.lastDataCarrier;
-			const carrier = last !== null && this.usable(last) && writable(last)
+			this.#blockedAt = this.#peerLimit;
+			const last = this.#lastDataCarrier;
+			const carrier = last !== null && this.#usable(last) && writable(last)
 				? last
 				: best;
-			return [carrier, { kind: 'blocked', limit: this.peerLimit }];
+			return [carrier, { kind: 'blocked', value: this.#peerLimit }];
 		}
-		if (this.finQueued && !this.finSent && this.next === written) {
-			this.finSent = true;
-			this.noteSent(best, written, 0, now);
+		if (this.#finQueued && !this.#finSent && this.#next === written) {
+			this.#finSent = true;
+			this.#noteSent(best, written, 0, now);
 			return [
 				best,
-				{ kind: 'data', offset: written, fin: true, data: new Uint8Array(0) },
+				{
+					kind: 'data',
+					value: { offset: written, fin: true, data: new Uint8Array(0) },
+				},
 			];
 		}
 		return null;
 	}
 
 	pollTimeout(): number | null {
-		if (this.failed !== null) {
+		if (this.#failed !== null) {
 			return null;
 		}
-		const grace = this.noCarrierSince === null
+		const grace = this.#noCarrierSince === null
 			? null
-			: this.noCarrierSince + this.cfg.grace;
+			: this.#noCarrierSince + this.#cfg.grace;
 		const probe =
-			this.waitingSince !== null && this.waiting() && !this.probeWanted
-				? this.waitingSince + this.rto
+			this.#waitingSince !== null && this.#waiting() && !this.#probeWanted
+				? this.#waitingSince + this.#rto
 				: null;
 		let deadline: number | null = null;
-		for (const t of [grace, this.ackDeadline, probe]) {
+		for (const t of [grace, this.#ackDeadline, probe]) {
 			if (t !== null && (deadline === null || t < deadline)) {
 				deadline = t;
 			}
@@ -978,30 +985,30 @@ export class Session {
 	}
 
 	handleTimeout(now: number): void {
-		if (this.failed !== null) {
+		if (this.#failed !== null) {
 			return;
 		}
 		if (
-			this.noCarrierSince !== null &&
-			now >= this.noCarrierSince + this.cfg.grace
+			this.#noCarrierSince !== null &&
+			now >= this.#noCarrierSince + this.#cfg.grace
 		) {
-			this.fail(`no transport for ${formatDuration(this.cfg.grace)}`);
+			this.#fail(`no transport for ${formatDuration(this.#cfg.grace)}`);
 			return;
 		}
-		if (this.ackDeadline !== null && this.ackDeadline <= now) {
-			this.ackDeadline = null;
-			this.ackNeeded = true;
+		if (this.#ackDeadline !== null && this.#ackDeadline <= now) {
+			this.#ackDeadline = null;
+			this.#ackNeeded = true;
 		}
-		this.startWaiting(now);
+		this.#startWaiting(now);
 		if (
-			this.waitingSince !== null &&
-			this.waiting() &&
-			!this.probeWanted &&
-			now >= this.waitingSince + this.rto
+			this.#waitingSince !== null &&
+			this.#waiting() &&
+			!this.#probeWanted &&
+			now >= this.#waitingSince + this.#rto
 		) {
-			this.probeWanted = true;
-			this.rto = Math.min(this.rto * 2, this.cfg.maxRto);
-			this.waitingSince = now;
+			this.#probeWanted = true;
+			this.#rto = Math.min(this.#rto * 2, this.#cfg.maxRto);
+			this.#waitingSince = now;
 		}
 	}
 }

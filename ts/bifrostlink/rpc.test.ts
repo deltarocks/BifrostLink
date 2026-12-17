@@ -6,7 +6,7 @@ import {
 	assertStringIncludes,
 	assertThrows,
 } from '@std/assert';
-import { Resource } from './resource.ts';
+import { EncodeOutput, Resource } from './resource.ts';
 import * as internal from './internal.ts';
 import { PEER } from './link.ts';
 import { log, setLogger } from './log.ts';
@@ -36,6 +36,7 @@ import {
 	within,
 	writeAll,
 } from './testing/mod.ts';
+import * as varu64_resource from './testing/generated/varu64_resource.ts';
 
 function pinger(rpc: Rpc<number>, to: number) {
 	return new test.Pinger.Client(rpc.remote(to));
@@ -717,6 +718,72 @@ Deno.test('serializing a resource twice fails', () => {
 		failed = true;
 	}
 	assert(failed);
+	closeAll(a, b);
+});
+
+function resourceOutput(rpc: Rpc<number>): EncodeOutput {
+	return EncodeOutput.peer(
+		new Uint8Array([9]),
+		() => {
+			throw new Error('no pipes');
+		},
+		{
+			rpcId: 0,
+			peerKey: '',
+			exportCap: () => {
+				throw new Error('no caps');
+			},
+		},
+		rpc.__resourceIds,
+	);
+}
+
+function serializedResource(
+	rpc: Rpc<number>,
+	res: Resource<bigint>,
+): Uint8Array {
+	return resourceOutput(rpc).encode((output) =>
+		varu64_resource.serialize(res, output)
+	);
+}
+
+Deno.test('resource ids are allocated per rpc', () => {
+	const a = node(1);
+	const b = node(2);
+	const resource = () => new Resource(0n, () => {});
+	assertEquals(serializedResource(a, resource()), new Uint8Array([1, 0]));
+	assertEquals(serializedResource(a, resource()), new Uint8Array([2, 0]));
+	assertEquals(serializedResource(b, resource()), new Uint8Array([1, 0]));
+	assertEquals(serializedResource(a, resource()), new Uint8Array([3, 0]));
+	assertEquals(serializedResource(b, resource()), new Uint8Array([2, 0]));
+	closeAll(a, b);
+});
+
+Deno.test('a resource takes its id from the output it is encoded under', () => {
+	const a = node(1);
+	const b = node(2);
+	for (let i = 0; i < 200; i++) {
+		a.__resourceIds.next();
+	}
+
+	const sized = new Resource(0n, () => {});
+	const abandoned = resourceOutput(a);
+	assertEquals(varu64_resource.size_of(sized, abandoned), 3);
+	assertEquals(varu64_resource.size_of(sized, abandoned), 3);
+	const output = resourceOutput(b);
+	assertEquals(varu64_resource.size_of(sized, output), 2);
+	assertEquals(
+		output.encode((output) => varu64_resource.serialize(sized, output)),
+		new Uint8Array([1, 0]),
+	);
+
+	const sizedElsewhere = new Resource(0n, () => {});
+	assertEquals(varu64_resource.size_of(sizedElsewhere, abandoned), 3);
+	assertEquals(serializedResource(b, sizedElsewhere), new Uint8Array([2, 0]));
+	assertEquals(
+		serializedResource(a, new Resource(0n, () => {})),
+		new Uint8Array([203, 1, 0]),
+	);
 	closeAll(a, b);
 });
 

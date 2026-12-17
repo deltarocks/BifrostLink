@@ -1,15 +1,7 @@
-import {
-	type Input,
-	type Output,
-	PdsError,
-} from '@deltarocks/pds-bytes-runtime';
+import { PdsError } from '@deltarocks/pds-bytes-runtime';
 import * as PipeHandle from '../generated/PipeHandle.ts';
 import { log } from '../log.ts';
-import {
-	decodePipeHost,
-	encodeDestination,
-	type ResourceId,
-} from '../resource.ts';
+import type { DecodeInput, EncodeOutput, ResourceId } from '../resource.ts';
 import { abortable, type AsyncQueue } from '../stream.ts';
 import type { PipeHost, PipeStream } from './host.ts';
 import { RENDEZVOUS } from './rendezvous.ts';
@@ -167,7 +159,7 @@ export class Pipe {
 	}
 
 	get id(): ResourceId {
-		return this.#state.kind === 'end' ? 0n : this.#state.id;
+		return this.#state.kind === 'end' ? (0n as ResourceId) : this.#state.id;
 	}
 
 	get hint(): string {
@@ -249,12 +241,12 @@ export class Pipe {
 		this.dispose();
 	}
 
-	static serialize(pipe: Pipe, output: Output): void {
+	static serialize(pipe: Pipe, output: EncodeOutput): void {
 		const state = pipe.#state;
 		if (state.kind === 'received') {
 			throw new PdsError('InvalidValue', 'a received pipe can not be sent on');
 		}
-		const destination = encodeDestination();
+		const destination = output.destination;
 		if (destination === null) {
 			throw new PdsError(
 				'InvalidValue',
@@ -305,7 +297,7 @@ function handle(pipe: Pipe): PipeHandle.Ty {
 	return Pipe.handle(pipe);
 }
 
-export function serialize(pipe: Pipe, output: Output): void {
+export function serialize(pipe: Pipe, output: EncodeOutput): void {
 	Pipe.serialize(pipe, output);
 }
 
@@ -313,15 +305,9 @@ export function size_of(pipe: Pipe): number {
 	return PipeHandle.size_of(handle(pipe));
 }
 
-export function deserialize(input: Input): Pipe {
+export function deserialize(input: DecodeInput): Pipe {
 	const decoded = PipeHandle.deserialize(input);
-	const host = decodePipeHost();
-	if (host === null) {
-		throw new PdsError(
-			'InvalidValue',
-			'a pipe can only be deserialized inside a bifrostlink message',
-		);
-	}
+	const host = input.pipes;
 	const [only] = decoded.candidates;
 	if (decoded.candidates.length === 1 && only.provider === RENDEZVOUS) {
 		return Pipe.end(only.ticket, decoded.hint, host);

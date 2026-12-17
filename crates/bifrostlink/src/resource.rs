@@ -1,99 +1,23 @@
-use std::cell::RefCell;
 use std::fmt;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::future::BoxFuture;
-
-use crate::cap::{AnchorSendToken, CapHandle};
-use crate::peer::DynPeer;
-use crate::pipe::Pipe;
 
 pub(crate) type Cleanup = Box<dyn FnOnce() + Send + Sync>;
 pub(crate) type Pump = BoxFuture<'static, ()>;
 
-/// Unique per node
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ResourceId(pub u64);
+pub use crate::generated::ResourceId;
 
-// TODO: Move this to Rpc somehow?.. Should not be possible to overflow here, but still doesn't seem too good.
-static NEXT_RESOURCE_ID: AtomicU64 = AtomicU64::new(1);
+#[derive(Default)]
+pub(crate) struct ResourceIds(AtomicU64);
 
-thread_local! {
-	// Set during encode, drained into resource registry afterwards
-	static SER_PARKED: RefCell<Option<Vec<(ResourceId, Cleanup)>>> = const { RefCell::new(None) };
-	static SER_PEER: RefCell<Option<Arc<dyn DynPeer>>> = const { RefCell::new(None) };
-	static SER_DEST_FALLBACK: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
-	static SER_PUMPS: RefCell<Option<Vec<Pump>>> = const { RefCell::new(None) };
-	static SER_LOCAL_CAPS: RefCell<Option<Vec<CapHandle>>> = const { RefCell::new(None) };
-	static SER_SEND_TOKENS: RefCell<Option<Vec<AnchorSendToken>>> = const { RefCell::new(None) };
-	// Set during decode
-	static DE_PEER: RefCell<Option<Arc<dyn DynPeer>>> = const { RefCell::new(None) };
-	static DE_LOCAL_CAPS: RefCell<Option<Vec<CapHandle>>> = const { RefCell::new(None) };
-}
-
-pub(crate) fn next_id() -> ResourceId {
-	ResourceId(NEXT_RESOURCE_ID.fetch_add(1, Ordering::Relaxed))
-}
-
-pub(crate) fn encode_peer() -> Option<Arc<dyn DynPeer>> {
-	SER_PEER.with(|p| p.borrow().clone())
-}
-
-pub(crate) fn decode_peer() -> Option<Arc<dyn DynPeer>> {
-	DE_PEER.with(|p| p.borrow().clone())
-}
-
-pub(crate) fn push_local_cap(handle: CapHandle) -> Option<u32> {
-	SER_LOCAL_CAPS.with(|c| {
-		let mut c = c.borrow_mut();
-		let caps = c.as_mut()?;
-		let idx = caps.len() as u32;
-		caps.push(handle);
-		Some(idx)
-	})
-}
-
-pub(crate) fn decode_local_caps() -> Option<Vec<CapHandle>> {
-	DE_LOCAL_CAPS.with(|c| c.borrow().clone())
-}
-
-pub(crate) fn push_send_token(token: AnchorSendToken) {
-	SER_SEND_TOKENS.with(|t| {
-		if let Some(tokens) = t.borrow_mut().as_mut() {
-			tokens.push(token);
-		}
-	});
-}
-
-pub(crate) fn destination<R>(f: impl FnOnce(Option<&[u8]>) -> R) -> R {
-	SER_PEER.with(|p| {
-		if let Some(peer) = p.borrow().as_ref() {
-			return f(Some(peer.peer_bytes()));
-		}
-		SER_DEST_FALLBACK.with(|d| f(d.borrow().as_deref()))
-	})
-}
-
-pub(crate) fn make_pipe_pair(hint: &str) -> Option<(Pipe, Pipe)> {
-	SER_PEER.with(|p| p.borrow().as_ref().and_then(|peer| peer.pipe_pair(hint)))
-}
-
-pub(crate) fn push_pump(pump: Pump) -> bool {
-	SER_PUMPS.with(|p| {
-		let mut p = p.borrow_mut();
-		let Some(pumps) = p.as_mut() else {
-			return false;
-		};
-		pumps.push(pump);
-		true
-	})
-}
-
-pub(crate) fn pipe_host() -> Option<Arc<dyn DynPeer>> {
-	decode_peer()
+impl ResourceIds {
+	pub(crate) fn next(&self) -> ResourceId {
+		ResourceId(self.0.fetch_add(1, Ordering::Relaxed) + 1)
+	}
 }
 
 /// A handle to a resource owned elsewhere (or here, until serialized).
@@ -103,7 +27,7 @@ pub(crate) fn pipe_host() -> Option<Arc<dyn DynPeer>> {
 pub struct Resource<T> {
 	payload: T,
 	on_drop: Mutex<Option<Cleanup>>,
-	id: OnceLock<ResourceId>,
+	id: Mutex<Option<(Arc<ResourceIds>, ResourceId)>>,
 }
 
 impl<T> Resource<T> {
@@ -111,7 +35,7 @@ impl<T> Resource<T> {
 		Self {
 			payload,
 			on_drop: Mutex::new(Some(Box::new(cleanup))),
-			id: OnceLock::new(),
+			id: Mutex::new(None),
 		}
 	}
 
@@ -132,8 +56,16 @@ impl<T> Resource<T> {
 		unsafe { std::ptr::read(&me.payload) }
 	}
 
-	fn id(&self) -> ResourceId {
-		*self.id.get_or_init(next_id)
+	fn id_in(&self, ids: &Arc<ResourceIds>) -> ResourceId {
+		let mut bound = self.id.lock().unwrap_or_else(PoisonError::into_inner);
+		match &*bound {
+			Some((owner, id)) if Arc::ptr_eq(owner, ids) => *id,
+			_ => {
+				let id = ids.next();
+				*bound = Some((ids.clone(), id));
+				id
+			}
+		}
 	}
 }
 
@@ -167,38 +99,45 @@ pub mod wire {
 	use pds_bytes_runtime::protobuf::{read_varint, varint_size, write_varint};
 	use tracing::warn;
 
-	use super::{DE_PEER, Resource, ResourceId, SER_PARKED};
-	use crate::pds::{Error, Input, Output, Result};
+	use super::{Resource, ResourceId};
+	use crate::context::{DecodeBacking, EncodeSink};
+	use crate::pds::{Backing, Error, Input, Output, Result};
 
-	pub fn serialize<T>(resource: &Resource<T>, output: &mut Output) -> Result<()> {
-		let id = resource.id();
-		SER_PARKED.with(|p| {
-			let mut p = p.borrow_mut();
-			let Some(parked) = p.as_mut() else {
-				warn!("Resource can only be serialized inside a bifrostlink message");
-				return Err(Error::InvalidValue);
-			};
-			let Some(cleanup) = resource.on_drop.lock().ok().and_then(|mut c| c.take()) else {
-				warn!("Resource already serialized or dropped");
-				return Err(Error::InvalidValue);
-			};
-			parked.push((id, cleanup));
-			Ok(())
-		})?;
+	pub fn serialize<T, S: EncodeSink>(
+		resource: &Resource<T>,
+		output: &mut Output<S>,
+	) -> Result<()> {
+		let context = output.sink_mut().encode_context();
+		let id = resource.id_in(context.resource_ids());
+		let Some(cleanup) = resource.on_drop.lock().ok().and_then(|mut c| c.take()) else {
+			warn!("Resource already serialized or dropped");
+			return Err(Error::InvalidValue);
+		};
+		context.park(id, cleanup);
 		write_varint(output, id.0);
 		Ok(())
 	}
 
-	pub fn id_size<T>(resource: &Resource<T>) -> usize {
-		varint_size(resource.id().0)
+	pub fn id_size<T, S: EncodeSink>(resource: &Resource<T>, context: &mut S) -> usize {
+		varint_size(resource.id_in(context.encode_context().resource_ids()).0)
 	}
 
-	pub fn read_id(input: &mut Input<'_>) -> Result<ResourceId> {
+	pub fn read_id<'i, B: pds_bytes_runtime::Backing<'i>>(
+		input: &mut Input<'i, B>,
+	) -> Result<ResourceId> {
 		Ok(ResourceId(read_varint(input)?))
 	}
 
-	pub fn adopt<T>(id: ResourceId, payload: T) -> Result<Resource<T>> {
-		let on_drop = DE_PEER.with(|p| p.borrow().as_ref().map(|peer| peer.resource_drop(id)));
+	pub fn adopt<T, B: Backing<'static> + DecodeBacking>(
+		input: &mut Input<'static, B>,
+		id: ResourceId,
+		payload: T,
+	) -> Result<Resource<T>> {
+		let on_drop = input
+			.backing()
+			.decode_context()
+			.decode_peer()
+			.map(|peer| peer.resource_drop(id));
 		let Some(on_drop) = on_drop else {
 			warn!("Resource can only be deserialized inside a bifrostlink message");
 			return Err(Error::InvalidValue);
@@ -206,7 +145,7 @@ pub mod wire {
 		Ok(Resource {
 			payload,
 			on_drop: std::sync::Mutex::new(Some(on_drop)),
-			id: std::sync::OnceLock::new(),
+			id: std::sync::Mutex::new(None),
 		})
 	}
 }
@@ -214,115 +153,6 @@ pub mod wire {
 pub(crate) struct RegisterResources<Address> {
 	pub(crate) holder: Address,
 	pub(crate) items: Vec<(ResourceId, Cleanup)>,
-}
-
-pub(crate) fn with_encode<R>(
-	peer: Arc<dyn DynPeer>,
-	f: impl FnOnce() -> R,
-) -> (
-	R,
-	Vec<(ResourceId, Cleanup)>,
-	Vec<Pump>,
-	Vec<CapHandle>,
-	Vec<AnchorSendToken>,
-) {
-	struct Guard;
-	impl Drop for Guard {
-		fn drop(&mut self) {
-			SER_PARKED.with(|p| *p.borrow_mut() = None);
-			SER_PEER.with(|p| *p.borrow_mut() = None);
-			SER_PUMPS.with(|p| *p.borrow_mut() = None);
-			SER_SEND_TOKENS.with(|t| *t.borrow_mut() = None);
-		}
-	}
-	SER_PARKED.with(|p| {
-		let prev = p.borrow_mut().replace(Vec::new());
-		debug_assert!(prev.is_none(), "nested with_encode");
-	});
-	SER_PEER.with(|p| *p.borrow_mut() = Some(peer));
-	SER_PUMPS.with(|p| *p.borrow_mut() = Some(Vec::new()));
-	SER_SEND_TOKENS.with(|t| *t.borrow_mut() = Some(Vec::new()));
-	let _g = Guard;
-	let r = f();
-	let parked = SER_PARKED.with(|p| p.borrow_mut().take().unwrap_or_default());
-	let pumps = SER_PUMPS.with(|p| p.borrow_mut().take().unwrap_or_default());
-	let tokens = SER_SEND_TOKENS.with(|t| t.borrow_mut().take().unwrap_or_default());
-	(r, parked, pumps, Vec::new(), tokens)
-}
-
-pub(crate) fn with_encode_local<R>(
-	f: impl FnOnce() -> R,
-) -> (
-	R,
-	Vec<(ResourceId, Cleanup)>,
-	Vec<Pump>,
-	Vec<CapHandle>,
-	Vec<AnchorSendToken>,
-) {
-	struct Guard;
-	impl Drop for Guard {
-		fn drop(&mut self) {
-			SER_PARKED.with(|p| *p.borrow_mut() = None);
-			SER_LOCAL_CAPS.with(|c| *c.borrow_mut() = None);
-			SER_PUMPS.with(|p| *p.borrow_mut() = None);
-		}
-	}
-	SER_PARKED.with(|p| *p.borrow_mut() = Some(Vec::new()));
-	SER_LOCAL_CAPS.with(|c| *c.borrow_mut() = Some(Vec::new()));
-	SER_PUMPS.with(|p| *p.borrow_mut() = Some(Vec::new()));
-	let _g = Guard;
-	let r = f();
-	let parked = SER_PARKED.with(|p| p.borrow_mut().take().unwrap_or_default());
-	let pumps = SER_PUMPS.with(|p| p.borrow_mut().take().unwrap_or_default());
-	let local_caps = SER_LOCAL_CAPS.with(|c| c.borrow_mut().take().unwrap_or_default());
-	(r, parked, pumps, local_caps, Vec::new())
-}
-
-#[cfg(test)]
-pub(crate) fn with_encode_detached<R>(
-	destination: Vec<u8>,
-	f: impl FnOnce() -> R,
-) -> (R, Vec<(ResourceId, Cleanup)>, Vec<Pump>) {
-	struct Guard;
-	impl Drop for Guard {
-		fn drop(&mut self) {
-			SER_PARKED.with(|p| *p.borrow_mut() = None);
-			SER_DEST_FALLBACK.with(|d| *d.borrow_mut() = None);
-			SER_PUMPS.with(|p| *p.borrow_mut() = None);
-		}
-	}
-	SER_PARKED.with(|p| *p.borrow_mut() = Some(Vec::new()));
-	SER_DEST_FALLBACK.with(|d| *d.borrow_mut() = Some(destination));
-	SER_PUMPS.with(|p| *p.borrow_mut() = Some(Vec::new()));
-	let _g = Guard;
-	let r = f();
-	let parked = SER_PARKED.with(|p| p.borrow_mut().take().unwrap_or_default());
-	let pumps = SER_PUMPS.with(|p| p.borrow_mut().take().unwrap_or_default());
-	(r, parked, pumps)
-}
-
-pub(crate) fn with_decode<R>(peer: Arc<dyn DynPeer>, f: impl FnOnce() -> R) -> R {
-	struct Guard;
-	impl Drop for Guard {
-		fn drop(&mut self) {
-			DE_PEER.with(|p| *p.borrow_mut() = None);
-		}
-	}
-	DE_PEER.with(|p| *p.borrow_mut() = Some(peer));
-	let _g = Guard;
-	f()
-}
-
-pub(crate) fn with_decode_local<R>(local_caps: &[CapHandle], f: impl FnOnce() -> R) -> R {
-	struct Guard;
-	impl Drop for Guard {
-		fn drop(&mut self) {
-			DE_LOCAL_CAPS.with(|c| *c.borrow_mut() = None);
-		}
-	}
-	DE_LOCAL_CAPS.with(|c| *c.borrow_mut() = Some(local_caps.to_vec()));
-	let _g = Guard;
-	f()
 }
 
 #[cfg(test)]
@@ -565,40 +395,23 @@ mod tests {
 	}
 
 	#[test]
-	fn serialize_outside_context_errors() {
-		let res = Resource::new(1u64, || {});
-		let mut output = crate::pds::Output::new();
-		assert!(
-			super::wire::serialize(&res, &mut output).is_err(),
-			"serialize without encode context must fail"
-		);
-		assert!(
-			super::wire::serialize(&res, &mut output).is_err(),
-			"still fails, still armed"
-		);
-	}
-
-	#[test]
 	fn double_serialize_errors() {
 		let res = Resource::new(1u64, || {});
-		let mut output = crate::pds::Output::new();
-		let (results, _parked, _pumps) = super::with_encode_detached(vec![], || {
-			let first = super::wire::serialize(&res, &mut output);
-			let second = super::wire::serialize(&res, &mut output);
-			(first, second)
-		});
-		assert!(results.0.is_ok(), "first serialize ok");
-		assert!(results.1.is_err(), "second serialize must error");
+		let mut output =
+			crate::pds::Output::with_sink(crate::context::EncodeContext::detached(vec![]));
+		let first = super::wire::serialize(&res, &mut output);
+		let second = super::wire::serialize(&res, &mut output);
+		assert!(first.is_ok(), "first serialize ok");
+		assert!(second.is_err(), "second serialize must error");
 	}
 
 	#[test]
 	fn size_matches_serialized_id() {
 		let res = Resource::new(1u64, || {});
-		let size = super::wire::id_size(&res);
-		let mut output = crate::pds::Output::new();
-		let (result, _parked, _pumps) =
-			super::with_encode_detached(vec![], || super::wire::serialize(&res, &mut output));
-		result.expect("serialized");
+		let mut output =
+			crate::pds::Output::with_sink(crate::context::EncodeContext::detached(vec![]));
+		let size = super::wire::id_size(&res, output.sink_mut());
+		super::wire::serialize(&res, &mut output).expect("serialized");
 		assert_eq!(output.into_inner().len(), size);
 	}
 }

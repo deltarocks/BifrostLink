@@ -1,12 +1,11 @@
 [package]
 name = "bifrostlink-ports"
 description = "Transports for bifrostlink"
-version = "0.4.6"
+version = "0.4.7"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/bifrostlink-ports"
 keywords = ["rpc", "async", "transport", "tokio", "networking"]
 categories = ["network-programming", "asynchronous"]
