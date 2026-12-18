@@ -495,19 +495,21 @@ fn output_and_input_iterators_in_service() {
 	);
 	let out = compile(&schema).unwrap();
 	let svc = squash(&out[&PathBuf::from("stream/mod.rs")]);
-	assert!(svc.contains(&squash("fn download(&self, from: C::Address, id: super::U8, sink: ::bifrostlink::ResponseSink<self::download::Response>,) -> impl ::core::future::Future<Output = ::core::result::Result<(), self::download::Error>,> + Send;")), "{}", out[&PathBuf::from("stream/mod.rs")]);
-	assert!(svc.contains(&squash("rpc.__register_stream(SERVICE_ID, method::DOWNLOAD,")), "{}", out[&PathBuf::from("stream/mod.rs")]);
-	assert!(svc.contains(&squash("pub fn download(&self, id: super::U8,) -> ::bifrostlink::OutputStream<self::download::Response, self::download::Error>")), "{}", out[&PathBuf::from("stream/mod.rs")]);
-	assert!(svc.contains(&squash("self.remote.__request_stream(SERVICE_ID, method::DOWNLOAD,")), "{}", out[&PathBuf::from("stream/mod.rs")]);
-	assert!(svc.contains(&squash("pub async fn upload(&self, chunks: ::bifrostlink::InputStream<super::U8>,) -> ::core::result::Result<self::upload::Response, self::upload::Error>")), "{}", out[&PathBuf::from("stream/mod.rs")]);
+	assert!(svc.contains(&squash("fn download(&self, from: C::Address, id: super::U8,) -> impl ::core::future::Future<Output = ::core::result::Result<::bifrostlink::Stream<self::download::Response, self::download::Error>, self::download::Error>,> + Send;")), "{}", out[&PathBuf::from("stream/mod.rs")]);
+	assert!(svc.contains(&squash("rpc.__register_request(SERVICE_ID, method::DOWNLOAD, true,")), "{}", out[&PathBuf::from("stream/mod.rs")]);
+	assert!(!svc.contains("__register_stream"), "{}", out[&PathBuf::from("stream/mod.rs")]);
+	assert!(svc.contains(&squash("pub fn download(&self, id: super::U8,) -> ::bifrostlink::Stream<self::download::Response, self::download::Error>")), "{}", out[&PathBuf::from("stream/mod.rs")]);
+	assert!(svc.contains(&squash("self.remote.__request_stream_cap(SERVICE_ID, method::DOWNLOAD,")), "{}", out[&PathBuf::from("stream/mod.rs")]);
+	assert!(svc.contains(&squash("pub async fn upload(&self, chunks: ::bifrostlink::Stream<super::U8>,) -> ::core::result::Result<self::upload::Response, self::upload::Error>")), "{}", out[&PathBuf::from("stream/mod.rs")]);
 	assert!(svc.contains(&squash("pub fn with_stream_window(self, window: u32) -> Self")), "{}", out[&PathBuf::from("stream/mod.rs")]);
 
 	let ts = compile_ts(&schema).unwrap();
 	let ts_svc = squash(&ts[&PathBuf::from("Stream/service.ts")]);
-	assert!(ts_svc.contains(&squash("download(from: A, request: pds$Stream$download$Request.Ty, signal: AbortSignal,): AsyncIterable<pds$Stream$download$Response.Ty>;")), "{}", ts[&PathBuf::from("Stream/service.ts")]);
-	assert!(ts_svc.contains(&squash("rpc.registerStream(SERVICE_ID, method.download, ERROR_ENCODERS,")), "{}", ts[&PathBuf::from("Stream/service.ts")]);
-	assert!(ts_svc.contains(&squash("download(request: pds$Stream$download$Request.Ty, options?: StreamOptions,): OutputStream<pds$Stream$download$Response.Ty>")), "{}", ts[&PathBuf::from("Stream/service.ts")]);
-	assert!(ts_svc.contains(&squash("this.remote.requestStream(SERVICE_ID, method.download,")), "{}", ts[&PathBuf::from("Stream/service.ts")]);
+	assert!(ts_svc.contains(&squash("Promise<Stream<pds$Stream$download$Response.Ty> | AsyncIterable<pds$Stream$download$Response.Ty>>")), "{}", ts[&PathBuf::from("Stream/service.ts")]);
+	assert!(ts_svc.contains(&squash("rpc.registerRequest(SERVICE_ID, method.download, true, ERROR_ENCODERS,")), "{}", ts[&PathBuf::from("Stream/service.ts")]);
+	assert!(!ts_svc.contains("registerStream"), "{}", ts[&PathBuf::from("Stream/service.ts")]);
+	assert!(ts_svc.contains(&squash("download(request: pds$Stream$download$Request.Ty, options?: StreamOptions,): Stream<pds$Stream$download$Response.Ty>")), "{}", ts[&PathBuf::from("Stream/service.ts")]);
+	assert!(ts_svc.contains(&squash("this.remote.requestStreamCap(SERVICE_ID, method.download,")), "{}", ts[&PathBuf::from("Stream/service.ts")]);
 	assert!(ts_svc.contains(&squash("withStreamWindow(window: number): Client<A>")), "{}", ts[&PathBuf::from("Stream/service.ts")]);
 }
 
@@ -543,15 +545,18 @@ fn rejects_invalid_throws_and_iterators() {
 	);
 	assert!(e.contains("streaming response requests are always cancellable"), "{e}");
 
-	// Nested iterator in unary response and inside streaming response items is allowed (pipe-backed).
+	// Nested iterator in unary response and inside streaming response items is allowed (cap-backed).
 	let nested = compile(&format!(
 		"{ERR_NATIVES} def(Nested) => container {{ field(xs) => iterator => u8; }}; service(S) {{ request(a, id: 1) {{}} => Nested; request(b, id: 2) {{}} => iterator => iterator => u8; }};"
 	))
 	.unwrap();
 	let nested_rs = squash(&nested[&PathBuf::from("nested.rs")]);
-	assert!(nested_rs.contains(&squash("pub xs: ::bifrostlink::InputStream<")), "{nested_rs}");
+	assert!(nested_rs.contains(&squash("pub xs: ::bifrostlink::Stream<")), "{nested_rs}");
 	let s_rs = squash(&nested[&PathBuf::from("s/mod.rs")]);
-	assert!(s_rs.contains(&squash("sink: ::bifrostlink::ResponseSink<self::b::Response>")), "{s_rs}");
+	assert!(s_rs.contains(&squash("Result<::bifrostlink::Stream<self::b::Response, self::b::Error>, self::b::Error>")), "{s_rs}");
+	let a_pipe = squash(&nested[&PathBuf::from("s/a/mod.rs")]);
+	assert!(a_pipe.contains(&squash("pub struct Pipeline")), "{a_pipe}");
+	assert!(a_pipe.contains(&squash("pub xs: ::bifrostlink::Stream<")), "{a_pipe}");
 	let b_resp = squash(&nested[&PathBuf::from("s/b/mod.rs")]);
 	assert!(b_resp.contains(&squash("pub use super::super::u8_iterator as response;")), "{b_resp}");
 
@@ -665,4 +670,103 @@ fn error_cannot_contain_interface() {
 		.unwrap_err()
 	);
 	assert!(e.contains("cannot contain a capability"), "{e}");
+}
+
+#[test]
+fn resumable_interfaces_overflow_watch_collection_and_cursor_streams() {
+	let src = format!(
+		r#"{ERR_NATIVES}
+		import("specializer:bifrostlink", watch, collection);
+
+		namespace(app) {{
+			error(NoGrant) {{ }};
+			throws(NoGrant);
+
+			interface(Workspace, resume) {{
+				request(env, id: 1) {{}} => watch(resume) => u8;
+				request(agents, id: 2) {{}} => collection(Key: u8, window: 16, max: 128, resume) => u8;
+				request(build_log, id: 3) {{ field(build) => u8; }} => iterator(resume: u8) => u8;
+				request(ot, id: 4) {{}} => iterator(window: 32, overflow: lag(256), resume: u8) => u8;
+				request(term, id: 5) {{}} => iterator(overflow: coalesce(65536), resume: u8) => u8;
+				request(plain_watch, id: 6) {{}} => watch => u8;
+				request(plain_coll, id: 7) {{}} => collection(Key: u8) => u8;
+			}};
+
+			service(Hub) {{
+				request(attach, id: 1) {{}} => Workspace;
+			}};
+		}};
+		"#
+	);
+
+	let rs = compile(&src).unwrap();
+	let ws_rs = squash(&rs[&PathBuf::from("app/workspace.rs")]);
+	assert!(ws_rs.contains(&squash("fn on_release(&self) {}")), "{ws_rs}");
+	assert!(ws_rs.contains(&squash("fn resume_id(&self) -> ::core::option::Option<::std::vec::Vec<u8>>")), "{ws_rs}");
+	assert!(ws_rs.contains(&squash("fn is_resumable(&self) -> bool { true }")), "{ws_rs}");
+	assert!(ws_rs.contains(&squash("pub fn controlled<S: Server>")), "{ws_rs}");
+	assert!(ws_rs.contains(&squash("pub async fn resume<C: ::bifrostlink::Config>")), "{ws_rs}");
+	assert!(ws_rs.contains(&squash("pub fn register_resume<C, F, Fut>")), "{ws_rs}");
+	assert!(ws_rs.contains(&squash("pub fn env(&self,) -> ::bifrostlink::WatchStream<")), "{ws_rs}");
+	assert!(ws_rs.contains(&squash("::bifrostlink::WatchStream::__resumable(")), "{ws_rs}");
+	assert!(ws_rs.contains(&squash("pub fn agents(&self,) -> ::bifrostlink::CollectionStream<")), "{ws_rs}");
+	assert!(ws_rs.contains(&squash("__with_collection_compact(128usize)")), "{ws_rs}");
+	assert!(ws_rs.contains(&squash("pub fn build_log(&self, build: super::super::U8,) -> ::bifrostlink::ResumableStream<")), "{ws_rs}");
+	assert!(ws_rs.contains(&squash("fn build_log(&self, after: ::core::option::Option<")), "{ws_rs}");
+	assert!(ws_rs.contains(&squash("::bifrostlink::Overflow::Lag(256usize)")), "{ws_rs}");
+	assert!(ws_rs.contains(&squash("__with_coalesce(65536usize)")), "{ws_rs}");
+	assert!(!ws_rs.contains("dispatch_stream"), "{ws_rs}");
+
+	let ts = compile_ts(&src).unwrap();
+	let ws_ts = &ts[&PathBuf::from("app/Workspace.ts")];
+	assert!(ws_ts.contains("onRelease?(): void;"), "{ws_ts}");
+	assert!(ws_ts.contains("resumeId?(): Uint8Array;"), "{ws_ts}");
+	assert!(ws_ts.contains("isResumable: true,"), "{ws_ts}");
+	assert!(ws_ts.contains("static controlled(server: Server): [Client, CapControl<Error>]"), "{ws_ts}");
+	assert!(ws_ts.contains("static async resume<A>(remote: Remote<A>, resumeId: Uint8Array): Promise<Client>"), "{ws_ts}");
+	assert!(ws_ts.contains("export function registerResume<A>("), "{ws_ts}");
+	assert!(ws_ts.contains("WatchStream.__resumable("), "{ws_ts}");
+	assert!(ws_ts.contains("CollectionStream.__resumable("), "{ws_ts}");
+	assert!(ws_ts.contains("ResumableStream.__create("), "{ws_ts}");
+	assert!(ws_ts.contains("maxBytes: 65536"), "{ws_ts}");
+	assert!(!ws_ts.contains("dispatchStream"), "{ws_ts}");
+}
+
+#[test]
+fn rejects_invalid_resume_watch_collection_schemas() {
+	let e = format!(
+		"{:#}",
+		compile(&format!(
+			"{ERR_NATIVES} service(S, resume) {{ request(a, id: 1) {{}}; }};"
+		))
+		.unwrap_err()
+	);
+	assert!(e.contains("only valid on an `interface`"), "{e}");
+
+	let e = format!(
+		"{:#}",
+		compile(&format!(
+			"{ERR_NATIVES} service(S) {{ request(a, id: 1) {{}} => iterator(resume) => u8; }};"
+		))
+		.unwrap_err()
+	);
+	assert!(e.contains("requires a cursor type"), "{e}");
+
+	let e = format!(
+		"{:#}",
+		compile(&format!(
+			"{ERR_NATIVES} service(S) {{ request(a, id: 1) {{ field(after) => u8; }} => iterator(resume: u8) => u8; }};"
+		))
+		.unwrap_err()
+	);
+	assert!(e.contains("can't be named `after`"), "{e}");
+
+	let e = format!(
+		"{:#}",
+		compile(&format!(
+			"{ERR_NATIVES} import(\"specializer:bifrostlink\", watch); error(Bad) {{ field(w) => watch => u8; }}; service(S) {{ request(a, id: 1) {{}}; }};"
+		))
+		.unwrap_err()
+	);
+	assert!(e.contains("cannot contain `watch`"), "{e}");
 }

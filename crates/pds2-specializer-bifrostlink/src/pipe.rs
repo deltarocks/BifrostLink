@@ -13,6 +13,55 @@ use pds2_specializer_bytes::{Encoder, Encoding, Input};
 
 pub struct PipeNative;
 
+#[derive(Clone, Copy)]
+enum PipeDir {
+	Duplex,
+	Read,
+	Write,
+}
+
+impl PipeDir {
+	fn of(native: &mir::NativeType) -> Self {
+		match native.specializer.as_ref().map(|(_, v)| v.as_str()) {
+			Some("read") => Self::Read,
+			Some("write") => Self::Write,
+			_ => Self::Duplex,
+		}
+	}
+
+	fn rust_ty(self) -> rust::Tokens {
+		match self {
+			Self::Duplex => quote!(::bifrostlink::Pipe),
+			Self::Read => quote!(::bifrostlink::PipeReader),
+			Self::Write => quote!(::bifrostlink::PipeWriter),
+		}
+	}
+
+	fn rust_mod(self) -> &'static str {
+		match self {
+			Self::Duplex => "pipe",
+			Self::Read => "pipe_reader",
+			Self::Write => "pipe_writer",
+		}
+	}
+
+	fn ts_ty(self) -> &'static str {
+		match self {
+			Self::Duplex => "Pipe",
+			Self::Read => "PipeReader",
+			Self::Write => "PipeWriter",
+		}
+	}
+
+	fn ts_codec(self) -> &'static str {
+		match self {
+			Self::Duplex => "pipe",
+			Self::Read => "pipeReader",
+			Self::Write => "pipeWriter",
+		}
+	}
+}
+
 impl NativeLayout for PipeNative {
 	fn visit(&self, _native: &mir::NativeType, _v: &mut dyn SlotVisitor) {}
 }
@@ -21,10 +70,10 @@ impl<R: RustRepr> StructCodegen<Rust, R> for PipeNative {
 	fn inline_ty(
 		&self,
 		_id: TypeId,
-		_native: &mir::NativeType,
+		native: &mir::NativeType,
 		_names: &dyn Names<Rust>,
 	) -> Option<rust::Tokens> {
-		Some(quote!(::bifrostlink::Pipe))
+		Some(PipeDir::of(native).rust_ty())
 	}
 	fn value_traits(&self, _native: &mir::NativeType) -> bool {
 		false
@@ -42,26 +91,28 @@ impl<R: RustRepr, C: RustWireCodec<R>> FunctionCodegen<Rust, C, R> for PipeNativ
 
 impl PipeNative {
 	fn declaration(&self, ctx: &RustCx) -> Result<rust::Tokens> {
+		let ty = PipeDir::of(ctx.core.native).rust_ty();
 		Ok(quote! {
 			$((ctx.code.args_struct)())
 
-			pub type Ty = ::bifrostlink::Pipe;
+			pub type Ty = $ty;
 		})
 	}
 	fn codec_functions(&self, ctx: &RustCodecCx) -> Result<rust::Tokens> {
+		let module = PipeDir::of(ctx.core.native).rust_mod();
 		let (pinput, poutput, presult) = ctx.io();
 		let (pinput, poutput, presult) = (&pinput, &poutput, &presult);
 		Ok(quote! {
 			pub fn $(ctx.func("serialize"))$(ctx.ser_generics())(_0: &Ty, output: &mut $poutput) -> $presult<()>$(ctx.ser_where()) {
-				::bifrostlink::pds::pipe::serialize(_0, output)
+				::bifrostlink::pds::$module::serialize(_0, output)
 			}
 
 			pub fn $(ctx.func("deserialize"))$(ctx.de_generics())$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty>$(ctx.de_where()) {
-				::bifrostlink::pds::pipe::deserialize(input)
+				::bifrostlink::pds::$module::deserialize(input)
 			}
 
 			pub fn $(ctx.func("size_of"))$(ctx.size_generics())(_0: &Ty$(ctx.size_context())) -> usize$(ctx.size_where()) {
-				::bifrostlink::pds::pipe::size_of(_0)
+				::bifrostlink::pds::$module::size_of(_0)
 			}
 		})
 	}
@@ -71,10 +122,10 @@ impl StructCodegen<JavaScript, TsDefault> for PipeNative {
 	fn inline_ty(
 		&self,
 		_id: TypeId,
-		_native: &mir::NativeType,
+		native: &mir::NativeType,
 		names: &dyn Names<JavaScript>,
 	) -> Option<js::Tokens> {
-		Some(quote!($(names.runtime_type("Pipe"))))
+		Some(quote!($(names.runtime_type(PipeDir::of(native).ts_ty()))))
 	}
 	fn declare(&self, ctx: &TsCx) -> Result<js::Tokens> {
 		self.ts_declaration(ctx)
@@ -89,26 +140,27 @@ impl<C: TsWireCodec> FunctionCodegen<JavaScript, C, TsDefault> for PipeNative {
 
 impl PipeNative {
 	fn ts_declaration(&self, ctx: &TsCx) -> Result<js::Tokens> {
+		let ty = PipeDir::of(ctx.core.native).ts_ty();
 		Ok(quote! {
 			$((ctx.code.args_struct)())
 
-			export type Ty = $(ctx.core.runtime_type("Pipe"));
+			export type Ty = $(ctx.core.runtime_type(ty));
 		})
 	}
 	fn ts_codec_functions(&self, ctx: &TsCodecCx) -> Result<js::Tokens> {
-		let pipe = &ctx.core.runtime("pipe");
+		let codec = &ctx.core.runtime(PipeDir::of(ctx.core.native).ts_codec());
 		let (pinput, poutput) = (&ctx.input(), &ctx.output());
 		Ok(quote! {
 			export function $(ctx.func("serialize"))(_0: Ty, output: $poutput): void {
-				$pipe.serialize(_0, output);
+				$codec.serialize(_0, output);
 			}
 
 			export function $(ctx.func("deserialize"))$(ctx.de_params(quote!(input: $pinput))): Ty {
-				return $pipe.deserialize(input);
+				return $codec.deserialize(input);
 			}
 
 			export function $(ctx.func("size_of"))(_0: Ty$(ctx.size_context())): number {
-				return $pipe.size_of(_0);
+				return $codec.size_of(_0);
 			}
 		})
 	}

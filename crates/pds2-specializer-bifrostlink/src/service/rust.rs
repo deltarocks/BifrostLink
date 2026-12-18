@@ -12,17 +12,22 @@ use pds2_specializer_protodef::container;
 use crate::error::ResolvedError;
 
 use super::{
-	Method, MethodKind, PipelineShape, ResolvedMethod, ResolvedService, ServiceData,
-	analyze_pipeline, collect_all_services, resolve_plan,
+	Method, MethodKind, OverflowSpec, PipelineShape, ResolvedMethod, ResolvedService, ResumeSpec,
+	ServiceData, StreamKind, analyze_pipeline, collect_all_services, resolve_plan,
 };
 
 const SERVICE_RESERVED: &[&str] = &["register_endpoints", "new", "clone", "with_stream_window"];
 const INTERFACE_RESERVED: &[&str] = &[
 	"new",
 	"from_arc",
+	"controlled",
+	"controlled_arc",
 	"as_local",
 	"clone",
 	"with_stream_window",
+	"resume_id",
+	"resume",
+	"register_resume",
 	"serialize",
 	"deserialize",
 	"size_of",
@@ -32,6 +37,21 @@ struct Param {
 	name: String,
 	ty: rust::Tokens,
 	boxed: bool,
+}
+
+struct TypeCodec {
+	ty: rust::Tokens,
+	serialize: rust::Tokens,
+	deserialize: rust::Tokens,
+}
+
+struct GenStream {
+	kind: StreamKind,
+	window: Option<u32>,
+	overflow: OverflowSpec,
+	resume: ResumeSpec,
+	key: Option<TypeCodec>,
+	cursor: Option<TypeCodec>,
 }
 
 struct Response {
@@ -45,6 +65,7 @@ struct Gen {
 	name: String,
 	constant: String,
 	kind: MethodKind,
+	stream: Option<GenStream>,
 	request: rust::Tokens,
 	serialize: rust::Tokens,
 	deserialize: rust::Tokens,
@@ -326,6 +347,10 @@ fn pipeline_struct_defs(
 				let ty = names.ty(*cap_type);
 				field_decls.push(quote!(pub $rust_field: $ty,));
 			}
+			PipelineShape::DirectStream { item_type } => {
+				let ty = names.ty(*item_type);
+				field_decls.push(quote!(pub $rust_field: ::bifrostlink::Stream<$ty>,));
+			}
 			PipelineShape::Struct { .. } => {
 				let sub_name = format!("{struct_name}_{}", rust_field.trim_start_matches("r#"));
 				pipeline_struct_defs(&f.shape, &sub_name, names, out);
@@ -334,8 +359,13 @@ fn pipeline_struct_defs(
 			PipelineShape::None => {}
 		}
 	}
+	let derive = if shape.contains_stream() {
+		quote!(#[derive(Debug)])
+	} else {
+		quote!(#[derive(Clone, Debug)])
+	};
 	out.push(quote! {
-		#[derive(Clone, Debug)]
+		$derive
 		pub struct $struct_name {
 			$(for d in field_decls join ($['\r']) => $d)
 		}
@@ -356,6 +386,16 @@ fn pipeline_build_expr(
 			let elems: Vec<rust::Tokens> = path.iter().map(|i| quote!($(i.to_string())u32)).collect();
 			quote! {
 				$ty::__from_handle(__ctx.cap_at(&[$(for e in elems join (, ) => $e)]))
+			}
+		}
+		PipelineShape::DirectStream { item_type } => {
+			let de = names.deserialize(*item_type);
+			let elems: Vec<rust::Tokens> = path.iter().map(|i| quote!($(i.to_string())u32)).collect();
+			quote! {
+				::bifrostlink::Stream::__from_promised_handle(
+					__ctx.cap_at(&[$(for e in elems join (, ) => $e)]),
+					|__input| $de(__input),
+				)
 			}
 		}
 		PipelineShape::Struct {
@@ -389,7 +429,7 @@ fn pipeline_collect_leaves(
 ) {
 	match shape {
 		PipelineShape::None => {}
-		PipelineShape::Direct { .. } => {
+		PipelineShape::Direct { .. } | PipelineShape::DirectStream { .. } => {
 			out.push((path.clone(), expr));
 		}
 		PipelineShape::Struct {
@@ -433,7 +473,13 @@ fn method(
 	};
 	let fields = container::view(native)
 		.ok_or_else(|| anyhow!("request of {} must be a protodef container", m.name))?;
-	let is_stream = matches!(m.kind, MethodKind::Request { stream: true, .. });
+	let stream_meta = match &m.kind {
+		MethodKind::Request { stream, .. } => stream.as_ref(),
+		MethodKind::Notification { .. } => None,
+	};
+	let is_stream = stream_meta.is_some();
+	let has_cursor = stream_meta
+		.is_some_and(|sm| matches!(sm.resume, ResumeSpec::Cursor(_)));
 	let params = fields
 		.iter()
 		.filter(|f| f.load_from.is_none())
@@ -446,10 +492,10 @@ fn method(
 					m.name
 				);
 			}
-			if is_stream {
+			if has_cursor {
 				ensure!(
-					field != "sink",
-					"{}: a streaming request field can't be named `sink`",
+					field != "after",
+					"{}: a cursor-resumable request field can't be named `after`",
 					m.name
 				);
 			}
@@ -460,6 +506,51 @@ fn method(
 			})
 		})
 		.collect::<Result<Vec<_>>>()?;
+	let gen_stream = match stream_meta {
+		Some(sm) => {
+			let key = match &sm.kind {
+				StreamKind::Collection { key } => {
+					let id = ctx.type_id(key)?;
+					ensure!(
+						types[id].params.is_empty(),
+						"collection Key of {} can't take arguments",
+						m.name
+					);
+					Some(TypeCodec {
+						ty: names.ty(id),
+						serialize: names.serialize(id),
+						deserialize: names.deserialize(id),
+					})
+				}
+				_ => None,
+			};
+			let cursor = match &sm.resume {
+				ResumeSpec::Cursor(cursor) => {
+					let id = ctx.type_id(cursor)?;
+					ensure!(
+						types[id].params.is_empty(),
+						"resume cursor of {} can't take arguments",
+						m.name
+					);
+					Some(TypeCodec {
+						ty: names.ty(id),
+						serialize: names.serialize(id),
+						deserialize: names.deserialize(id),
+					})
+				}
+				_ => None,
+			};
+			Some(GenStream {
+				kind: sm.kind.clone(),
+				window: sm.window,
+				overflow: sm.overflow.clone(),
+				resume: sm.resume.clone(),
+				key,
+				cursor,
+			})
+		}
+		None => None,
+	};
 	let response = m
 		.response
 		.as_ref()
@@ -500,6 +591,10 @@ fn method(
 	};
 	let (pipeline_ty, pipeline_mod) = match response.as_ref().map(|r| &r.pipeline) {
 		Some(PipelineShape::Direct { cap_type }) => (Some(names.ty(*cap_type)), None),
+		Some(PipelineShape::DirectStream { item_type }) => (
+			Some(quote!(::bifrostlink::Stream<$(names.ty(*item_type))>)),
+			None,
+		),
 		Some(PipelineShape::Struct { .. }) => {
 			if is_interface {
 				(
@@ -513,9 +608,7 @@ fn method(
 					.chain([m.name.clone()])
 					.collect();
 				let pipe_ty = ctx.item_in(service_ns, &method_ns, "Pipeline")?;
-				// Extract the module prefix by trimming `::Pipeline`.
 				let mod_path = ctx.item_in(service_ns, service_ns, &name)?;
-				// Actually compute exact module path from `item_in` if method name differs from snake_case:
 				let pipe_str = Rust::text(&pipe_ty);
 				let mod_prefix = pipe_str
 					.strip_suffix("::Pipeline")
@@ -529,7 +622,8 @@ fn method(
 	Ok(Gen {
 		constant: name.trim_start_matches("r#").to_uppercase(),
 		name,
-		kind: m.kind,
+		kind: m.kind.clone(),
+		stream: gen_stream,
 		request: names.ty(request),
 		serialize: names.serialize(request),
 		deserialize: names.deserialize(request),
@@ -755,14 +849,12 @@ fn interface(
 		.map(|g| {
 			let constant = &g.constant;
 			let val = match g.kind {
-				MethodKind::Request {
-					cancel,
-					stream: false,
-				} => quote!(::bifrostlink::pds::CapMethodFlags::Request { cancel: $(cancel.to_string()) }),
-				MethodKind::Request { stream: true, .. } => {
-					quote!(::bifrostlink::pds::CapMethodFlags::Stream)
+				MethodKind::Request { cancel, bulk, .. } => {
+					quote!(::bifrostlink::pds::CapMethodFlags::Request { cancel: $(cancel.to_string()), bulk: $(bulk.to_string()) })
 				}
-				MethodKind::Notification { blocking } => quote!(::bifrostlink::pds::CapMethodFlags::Notification { blocking: $(blocking.to_string()) }),
+				MethodKind::Notification { blocking, bulk } => {
+					quote!(::bifrostlink::pds::CapMethodFlags::Notification { blocking: $(blocking.to_string()), bulk: $(bulk.to_string()) })
+				}
 			};
 			quote!(method::$constant => ::core::option::Option::Some($val),)
 		})
@@ -770,14 +862,8 @@ fn interface(
 
 	let req_arms: Vec<rust::Tokens> = methods
 		.iter()
-		.filter(|g| matches!(g.kind, MethodKind::Request { stream: false, .. }))
+		.filter(|g| matches!(g.kind, MethodKind::Request { .. }))
 		.map(|g| interface_dispatch_request_arm(g, &names))
-		.collect();
-
-	let stream_arms: Vec<rust::Tokens> = methods
-		.iter()
-		.filter(|g| matches!(g.kind, MethodKind::Request { stream: true, .. }))
-		.map(interface_dispatch_stream_arm)
 		.collect();
 
 	let notify_arms: Vec<rust::Tokens> = methods
@@ -785,6 +871,71 @@ fn interface(
 		.filter(|g| matches!(g.kind, MethodKind::Notification { .. }))
 		.map(interface_dispatch_notify_arm)
 		.collect();
+
+	let server_resume_method = if s.resumable {
+		quote! {
+			fn resume_id(&self) -> ::core::option::Option<::std::vec::Vec<u8>> {
+				::core::option::Option::None
+			}
+		}
+	} else {
+		quote!()
+	};
+
+	let dyn_resume_methods = if s.resumable {
+		quote! {
+			fn is_resumable(&self) -> bool {
+				true
+			}
+
+			fn resume_id(&self) -> ::core::option::Option<::std::vec::Vec<u8>> {
+				self.0.resume_id()
+			}
+		}
+	} else {
+		quote!()
+	};
+
+	let client_resume_methods = if s.resumable {
+		quote! {
+			pub fn resume_id(&self) -> ::core::option::Option<::bifrostlink::pds::Bytes> {
+				self.handle.resume_id()
+			}
+
+			pub async fn resume<C: ::bifrostlink::Config>(
+				remote: &::bifrostlink::Remote<C>,
+				resume_id: impl ::core::convert::Into<::bifrostlink::pds::Bytes>,
+			) -> ::core::result::Result<Self, Error> {
+				let handle = remote
+					.__resume_cap(INTERFACE_ID, resume_id.into(), Error::__from_thrown)
+					.await?;
+				::core::result::Result::Ok(Self::__from_handle(handle))
+			}
+
+			pub fn register_resume<C, F, Fut>(rpc: &::bifrostlink::Rpc<C>, handler: F)
+			where
+				C: ::bifrostlink::Config,
+				F: Fn(C::Address, ::bifrostlink::pds::Bytes) -> Fut + Send + Sync + 'static,
+				Fut: ::core::future::Future<Output = ::core::result::Result<Self, Error>> + Send + 'static,
+			{
+				rpc.__register_resume_cap(INTERFACE_ID, move |__from, __resume_id| {
+					let __fut = handler(__from, __resume_id);
+					::std::boxed::Box::pin(async move {
+						match __fut.await {
+							::core::result::Result::Ok(__client) => {
+								::core::result::Result::Ok(__client.__handle().clone())
+							}
+							::core::result::Result::Err(__e) => {
+								::core::result::Result::Err(__e.__into_wire())
+							}
+						}
+					})
+				});
+			}
+		}
+	} else {
+		quote!()
+	};
 
 	Ok(quote! {
 		pub const INTERFACE_NAME: &str = $(quoted(s.full_name.as_str()));
@@ -800,6 +951,10 @@ fn interface(
 
 		pub trait Server: Send + Sync + 'static {
 			$(for s in signatures join ($['\r']) => $s)
+
+			fn on_release(&self) {}
+
+			$server_resume_method
 		}
 
 		struct __Server<S>(::std::sync::Arc<S>);
@@ -812,6 +967,12 @@ fn interface(
 			fn interface_name(&self) -> &'static str {
 				INTERFACE_NAME
 			}
+
+			fn on_release(&self) {
+				self.0.on_release();
+			}
+
+			$dyn_resume_methods
 
 			fn method_flags(&self, method: u32) -> ::core::option::Option<::bifrostlink::pds::CapMethodFlags> {
 				match method {
@@ -834,26 +995,6 @@ fn interface(
 				let __this = self.0.clone();
 				match method {
 					$(for a in req_arms join ($['\r']) => $a)
-					_ => ::std::boxed::Box::pin(async {
-						::core::result::Result::Err(::bifrostlink::pds::HandlerError::Rpc(
-							::bifrostlink::RpcError::UnknownMethod,
-						))
-					}),
-				}
-			}
-
-			fn dispatch_stream(
-				&self,
-				method: u32,
-				__call: ::bifrostlink::pds::DynCall,
-				__sink: ::bifrostlink::pds::DynRawSink,
-			) -> ::bifrostlink::pds::BoxFuture<
-				'static,
-				::core::result::Result<(), ::bifrostlink::pds::HandlerError>,
-			> {
-				let __this = self.0.clone();
-				match method {
-					$(for a in stream_arms join ($['\r']) => $a)
 					_ => ::std::boxed::Box::pin(async {
 						::core::result::Result::Err(::bifrostlink::pds::HandlerError::Rpc(
 							::bifrostlink::RpcError::UnknownMethod,
@@ -896,6 +1037,27 @@ fn interface(
 				}
 			}
 
+			pub fn controlled<S: Server>(server: S) -> (Self, ::bifrostlink::CapControl<Error>) {
+				Self::controlled_arc(::std::sync::Arc::new(server))
+			}
+
+			pub fn controlled_arc<S: Server>(
+				server: ::std::sync::Arc<S>,
+			) -> (Self, ::bifrostlink::CapControl<Error>) {
+				let concrete: ::std::sync::Arc<dyn ::core::any::Any + Send + Sync> = server.clone();
+				let dyn_server: ::std::sync::Arc<dyn ::bifrostlink::pds::DynCapServer> =
+					::std::sync::Arc::new(__Server(server));
+				let (handle, raw_ctrl) =
+					::bifrostlink::CapHandle::__local_controlled(dyn_server, concrete);
+				(
+					Self {
+						handle,
+						stream_window: ::bifrostlink::DEFAULT_STREAM_WINDOW,
+					},
+					::bifrostlink::CapControl::__new(raw_ctrl, Error::__into_wire),
+				)
+			}
+
 			pub fn as_local<S: ::core::any::Any + Send + Sync + 'static>(
 				&self,
 			) -> ::core::option::Option<::std::sync::Arc<S>> {
@@ -906,6 +1068,8 @@ fn interface(
 				self.stream_window = window.max(1);
 				self
 			}
+
+			$client_resume_methods
 
 			#[doc(hidden)]
 			pub fn __from_handle(handle: ::bifrostlink::CapHandle) -> Self {
@@ -959,6 +1123,126 @@ fn response_ty(g: &Gen) -> rust::Tokens {
 	}
 }
 
+fn server_stream_item_ty(gs: &GenStream, resp: &Response) -> rust::Tokens {
+	match &gs.kind {
+		StreamKind::Collection { .. } => {
+			let key = gs.key.as_ref().expect("collection has key");
+			quote!(::bifrostlink::CollectionFrame<$(&key.ty), $(&resp.ty)>)
+		}
+		StreamKind::Iterator => match &gs.cursor {
+			Some(cur) => quote!(($(&cur.ty), $(&resp.ty))),
+			None => resp.ty.clone(),
+		},
+		StreamKind::Watch => resp.ty.clone(),
+	}
+}
+
+fn server_stream_item_ser(gs: &GenStream, resp: &Response) -> rust::Tokens {
+	match &gs.kind {
+		StreamKind::Collection { .. } => {
+			let key = gs.key.as_ref().expect("collection has key");
+			quote! {
+				|__v, __output| ::bifrostlink::pds::collection::serialize_frame(
+					__v,
+					__output,
+					|__k, __output| $(&key.serialize)(__k, __output),
+					|__val, __output| $(&resp.serialize)(__val, __output),
+				)
+			}
+		}
+		StreamKind::Iterator => match &gs.cursor {
+			Some(cur) => quote! {
+				|__v, __output| {
+					$(&cur.serialize)(&__v.0, __output)?;
+					$(&resp.serialize)(&__v.1, __output)
+				}
+			},
+			None => quote!(|__v, __output| $(&resp.serialize)(__v, __output)),
+		},
+		StreamKind::Watch => quote!(|__v, __output| $(&resp.serialize)(__v, __output)),
+	}
+}
+
+fn client_stream_item_de(gs: &GenStream, resp: &Response) -> rust::Tokens {
+	match &gs.kind {
+		StreamKind::Collection { .. } => {
+			let key = gs.key.as_ref().expect("collection has key");
+			quote! {
+				|__input| ::bifrostlink::pds::collection::deserialize_frame(
+					__input,
+					|__input| $(&key.deserialize)(__input),
+					|__input| $(&resp.deserialize)(__input),
+				)
+			}
+		}
+		StreamKind::Iterator => match &gs.cursor {
+			Some(cur) => quote! {
+				|__input| {
+					let __c = $(&cur.deserialize)(__input)?;
+					let __v = $(&resp.deserialize)(__input)?;
+					::core::result::Result::Ok((__c, __v))
+				}
+			},
+			None => quote!(|__input| $(&resp.deserialize)(__input)),
+		},
+		StreamKind::Watch => quote!(|__input| $(&resp.deserialize)(__input)),
+	}
+}
+
+fn server_stream_encode(gs: &GenStream, resp: &Response, err: &rust::Tokens) -> rust::Tokens {
+	let item_ser = server_stream_item_ser(gs, resp);
+	let apply_overflow = match &gs.overflow {
+		OverflowSpec::Block => {
+			quote!(let __response = __response.__with_default_overflow(::bifrostlink::Overflow::Block);)
+		}
+		OverflowSpec::Conflate => {
+			quote!(let __response = __response.__with_default_overflow(::bifrostlink::Overflow::Conflate);)
+		}
+		OverflowSpec::Lag(n) => {
+			let max = match n.or(gs.window) {
+				Some(v) => quote!($(v.to_string())usize),
+				None => quote!(::bifrostlink::DEFAULT_STREAM_WINDOW as usize),
+			};
+			quote!(let __response = __response.__with_default_overflow(::bifrostlink::Overflow::Lag($max));)
+		}
+		OverflowSpec::Compact(n) => {
+			let max = match n.or(gs.window) {
+				Some(v) => quote!($(v.to_string())usize),
+				None => quote!(::bifrostlink::DEFAULT_COMPACT_MAX),
+			};
+			if matches!(gs.kind, StreamKind::Collection { .. }) {
+				quote!(let __response = __response.__with_collection_compact($max);)
+			} else {
+				quote!(let __response = __response.__with_default_overflow(::bifrostlink::Overflow::Compact($max));)
+			}
+		}
+		OverflowSpec::Coalesce(n) => {
+			let max = match n {
+				Some(v) => quote!($(v.to_string())usize),
+				None => quote!(::bifrostlink::DEFAULT_COALESCE_BYTES),
+			};
+			quote!(let __response = __response.__with_coalesce($max);)
+		}
+	};
+	let apply_cursor = match &gs.cursor {
+		Some(cur) => quote! {
+			let __response = __response.__with_cursor_encoder(|__c, __output| $(&cur.serialize)(__c, __output));
+		},
+		None => quote!(),
+	};
+	quote! {
+		$apply_overflow
+		$apply_cursor
+		let __stream_handle = __response.__into_server_handle($item_ser, $err::__into_wire);
+		__call.encode_promise(
+			|__output| ::bifrostlink::pds::cap::serialize(&__stream_handle, __output),
+			|__caps| {
+				__caps.push((::std::vec![], __stream_handle.clone()));
+			},
+		)
+	}
+}
+
 fn fits(indent: usize, width: usize) -> bool {
 	indent * layout::TAB + width <= Rust::MAX_WIDTH
 }
@@ -1004,30 +1288,30 @@ fn closure_call(
 }
 
 fn signature(g: &Gen, is_interface: bool) -> rust::Tokens {
-	let (output, extra_param) = match g.kind {
-		MethodKind::Request { stream: false, .. } => {
+	let output = match &g.kind {
+		MethodKind::Request { .. } => {
 			let err = g.error_ty.as_ref().expect("request has error_ty");
-			(quote!(::core::result::Result<$(response_ty(g)), $err>), None)
+			match &g.stream {
+				Some(gs) => {
+					let resp = g.response.as_ref().expect("stream request has item type");
+					let item_ty = server_stream_item_ty(gs, resp);
+					quote!(::core::result::Result<::bifrostlink::Stream<$item_ty, $err>, $err>)
+				}
+				None => quote!(::core::result::Result<$(response_ty(g)), $err>),
+			}
 		}
-		MethodKind::Request { stream: true, .. } => {
-			let err = g.error_ty.as_ref().expect("request has error_ty");
-			(
-				quote!(::core::result::Result<(), $err>),
-				Some(quote!(sink: ::bifrostlink::ResponseSink<$(response_ty(g))>)),
-			)
-		}
-		MethodKind::Notification { .. } => (quote!(()), None),
+		MethodKind::Notification { .. } => quote!(()),
 	};
 	let head = quote!(fn $(&g.name));
-	let receiver = if is_interface {
+	let mut receiver = if is_interface {
 		vec![quote!(&self)]
 	} else {
 		vec![quote!(&self), quote!(from: C::Address)]
 	};
-	let mut params = params(g, receiver);
-	if let Some(sink) = extra_param {
-		params.push(sink);
+	if let Some(cur) = g.stream.as_ref().and_then(|gs| gs.cursor.as_ref()) {
+		receiver.push(quote!(after: ::core::option::Option<$(&cur.ty)>));
 	}
+	let params = params(g, receiver);
 	let future = quote!(impl ::core::future::Future<Output = $(&output)> + Send);
 	let tail = quote!($[' ']-> $(&future););
 	let inline = match (
@@ -1111,33 +1395,53 @@ fn registration(g: &Gen, names: &RustNames) -> rust::Tokens {
 	let constant = &g.constant;
 	let deserialize = &g.deserialize;
 	let decode = quote!(__call.decode($deserialize));
-	let register = match g.kind {
-		MethodKind::Request {
-			cancel,
-			stream: false,
-		} => {
-			let args = std::iter::once(quote!(__from))
-				.chain(
-					g.params
-						.iter()
-						.zip(&locals)
-						.map(|(p, l)| quote!($(if p.boxed => *)$l)),
-				)
-				.collect();
+	let register = match &g.kind {
+		MethodKind::Request { cancel, .. } => {
+			let mut args = vec![quote!(__from)];
+			if g.stream.as_ref().and_then(|gs| gs.cursor.as_ref()).is_some() {
+				args.push(quote!(__after));
+			}
+			args.extend(
+				g.params
+					.iter()
+					.zip(&locals)
+					.map(|(p, l)| quote!($(if p.boxed => *)$l)),
+			);
 			let invoke = layout::call(quote!(__this.$(&g.name)), args);
 			let err = g.error_ty.as_ref().expect("request has error_ty");
 			let map_err = quote!(.map_err($err::__into_wire));
-			let body = match &g.response {
-				Some(r) => {
-					let encode = server_encode_response(r, names);
+			let decode_stmt = match g.stream.as_ref().and_then(|gs| gs.cursor.as_ref()) {
+				Some(cur) => {
+					let record = layout::record(g.request.clone(), fields.clone());
 					quote! {
-						let $(pattern(false, &decode)) = $decode?;
+						let (__after, $record) = __call.decode(|__input| {
+							let __after = ::bifrostlink::pds::decode_opt_cursor(__input, |__input| $(&cur.deserialize)(__input))?;
+							let __req = $deserialize(__input)?;
+							::core::result::Result::Ok((__after, __req))
+						})?;
+					}
+				}
+				None => quote!(let $(pattern(false, &decode)) = $decode?;),
+			};
+			let body = match (&g.stream, &g.response) {
+				(Some(gs), Some(r)) => {
+					let encode = server_stream_encode(gs, r, err);
+					quote! {
+						$decode_stmt
 						let __response = $invoke.await$map_err?;
 						$encode
 					}
 				}
-				None => quote! {
-					let $(pattern(false, &decode)) = $decode?;
+				(None, Some(r)) => {
+					let encode = server_encode_response(r, names);
+					quote! {
+						$decode_stmt
+						let __response = $invoke.await$map_err?;
+						$encode
+					}
+				}
+				(_, None) => quote! {
+					$decode_stmt
 					$invoke.await$map_err?;
 					__call.encode(|_| ::core::result::Result::Ok(()))
 				},
@@ -1160,35 +1464,7 @@ fn registration(g: &Gen, names: &RustNames) -> rust::Tokens {
 				],
 			)
 		}
-		MethodKind::Request { stream: true, .. } => {
-			let args = std::iter::once(quote!(__from))
-				.chain(
-					g.params
-						.iter()
-						.zip(&locals)
-						.map(|(p, l)| quote!($(if p.boxed => *)$l)),
-				)
-				.chain(std::iter::once(quote!(__sink)))
-				.collect();
-			let invoke = layout::call(quote!(__this.$(&g.name)), args);
-			let err = g.error_ty.as_ref().expect("request has error_ty");
-			let resp = g.response.as_ref().expect("stream request has item type");
-			let handler = quote! {
-				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>, __sink: ::bifrostlink::pds::RawSink<C>| {
-					let __this = __this.clone();
-					async move {
-						let $(pattern(false, &decode)) = $decode?;
-						let __sink = ::bifrostlink::pds::into_response_sink(__sink, |__v, __output| $(&resp.serialize)(__v, __output));
-						$invoke.await.map_err($err::__into_wire)
-					}
-				}
-			};
-			layout::call(
-				quote!(rpc.__register_stream),
-				vec![quote!(SERVICE_ID), quote!(method::$constant), handler],
-			)
-		}
-		MethodKind::Notification { blocking } => {
+		MethodKind::Notification { blocking, .. } => {
 			let args = std::iter::once(quote!(__from))
 				.chain(
 					g.params
@@ -1245,27 +1521,49 @@ fn interface_dispatch_request_arm(g: &Gen, names: &RustNames) -> rust::Tokens {
 		.map(|(p, l)| layout::field(&p.name, quote!($l)))
 		.collect();
 	let record = layout::record(g.request.clone(), fields);
-	let args: Vec<rust::Tokens> = g
-		.params
-		.iter()
-		.zip(&locals)
-		.map(|(p, l)| quote!($(if p.boxed => *)$l))
-		.collect();
+	let mut args: Vec<rust::Tokens> = Vec::new();
+	if g.stream.as_ref().and_then(|gs| gs.cursor.as_ref()).is_some() {
+		args.push(quote!(__after));
+	}
+	args.extend(
+		g.params
+			.iter()
+			.zip(&locals)
+			.map(|(p, l)| quote!($(if p.boxed => *)$l)),
+	);
 	let invoke = layout::call(quote!(__this.$(&g.name)), args);
 	let err = g.error_ty.as_ref().expect("request has error_ty");
 	let constant = &g.constant;
 	let deserialize = &g.deserialize;
-	let body = match &g.response {
-		Some(r) => {
-			let encode = server_encode_response(r, names);
+	let decode_stmt = match g.stream.as_ref().and_then(|gs| gs.cursor.as_ref()) {
+		Some(cur) => quote! {
+			let (__after, $record) = __call.decode(|__input| {
+				let __after = ::bifrostlink::pds::decode_opt_cursor(__input, |__input| $(&cur.deserialize)(__input))?;
+				let __req = $deserialize(__input)?;
+				::core::result::Result::Ok((__after, __req))
+			})?;
+		},
+		None => quote!(let $record = __call.decode($deserialize)?;),
+	};
+	let body = match (&g.stream, &g.response) {
+		(Some(gs), Some(r)) => {
+			let encode = server_stream_encode(gs, r, err);
 			quote! {
-				let $record = __call.decode($deserialize)?;
+				$decode_stmt
 				let __response = $invoke.await.map_err($err::__into_wire)?;
 				$encode
 			}
 		}
-		None => quote! {
-			let $record = __call.decode($deserialize)?;
+		(None, Some(r)) => {
+			let encode = server_encode_response(r, names);
+			quote! {
+				$decode_stmt
+				let __response = $invoke.await.map_err($err::__into_wire)?;
+				$encode
+			}
+		}
+		(_, None) => quote! {
+			$decode_stmt
 			$invoke.await.map_err($err::__into_wire)?;
 			__call.encode(|_| ::core::result::Result::Ok(()))
 		},
@@ -1273,39 +1571,6 @@ fn interface_dispatch_request_arm(g: &Gen, names: &RustNames) -> rust::Tokens {
 	quote! {
 		method::$constant => ::std::boxed::Box::pin(async move {
 			$body
-		}),
-	}
-}
-
-fn interface_dispatch_stream_arm(g: &Gen) -> rust::Tokens {
-	let locals: Vec<String> = (0..g.params.len()).map(|i| format!("__{i}")).collect();
-	let fields: Vec<rust::Tokens> = g
-		.params
-		.iter()
-		.zip(&locals)
-		.map(|(p, l)| layout::field(&p.name, quote!($l)))
-		.collect();
-	let record = layout::record(g.request.clone(), fields);
-	let args: Vec<rust::Tokens> = g
-		.params
-		.iter()
-		.zip(&locals)
-		.map(|(p, l)| quote!($(if p.boxed => *)$l))
-		.chain(std::iter::once(quote!(__sink)))
-		.collect();
-	let invoke = layout::call(quote!(__this.$(&g.name)), args);
-	let err = g.error_ty.as_ref().expect("request has error_ty");
-	let resp = g.response.as_ref().expect("stream request has item type");
-	let constant = &g.constant;
-	let deserialize = &g.deserialize;
-	quote! {
-		method::$constant => ::std::boxed::Box::pin(async move {
-			let $record = __call.decode($deserialize)?;
-			let __sink = ::bifrostlink::pds::into_dyn_response_sink(
-				__sink,
-				|__v, __output| $(&resp.serialize)(__v, __output),
-			);
-			$invoke.await.map_err($err::__into_wire)
 		}),
 	}
 }
@@ -1372,15 +1637,244 @@ fn request_build_stmt(g: &Gen) -> rust::Tokens {
 	quote!(let __request = $(layout::record(g.request.clone(), build));)
 }
 
-fn service_call(g: &Gen, names: &RustNames) -> rust::Tokens {
+fn client_stream_call(g: &Gen, gs: &GenStream, is_interface: bool) -> rust::Tokens {
 	let request = request_build_stmt(g);
 	let constant = &g.constant;
 	let serialize = &g.serialize;
 	let name = &g.name;
 	let encode = quote!($serialize(&__request, __output));
 	let params = params(g, vec![quote!(&self)]);
-	match g.kind {
-		MethodKind::Request { stream: false, .. } => {
+	let err = g.error_ty.as_ref().expect("request has error_ty");
+	let resp = g.response.as_ref().expect("stream request has item type");
+	let item_de = client_stream_item_de(gs, resp);
+	let default_window = match gs.window {
+		Some(w) => quote!($(w.to_string())u32),
+		None => {
+			if is_interface {
+				quote!(self.stream_window)
+			} else {
+				quote!(self.remote.stream_window())
+			}
+		}
+	};
+
+	let make_stream_expr = |target: rust::Tokens, win_expr: rust::Tokens, enc_body: rust::Tokens| {
+		if is_interface {
+			quote! {
+				$target.__request_stream_cap(
+					method::$constant,
+					$win_expr,
+					|__output| $enc_body,
+					$item_de,
+					$err::__from_thrown,
+				)
+			}
+		} else {
+			quote! {
+				$target.__request_stream_cap(
+					SERVICE_ID,
+					method::$constant,
+					$win_expr,
+					|__output| $enc_body,
+					$item_de,
+					$err::__from_thrown,
+				)
+			}
+		}
+	};
+
+	match (&gs.kind, &gs.resume) {
+		(StreamKind::Iterator, ResumeSpec::None) => {
+			let sig = layout::signature(
+				quote!(pub fn $name),
+				params,
+				quote!($[' ']-> ::bifrostlink::Stream<$(&resp.ty), $err>),
+				1,
+			);
+			let target = if is_interface {
+				quote!(self.handle)
+			} else {
+				quote!(self.remote)
+			};
+			let call = make_stream_expr(target, default_window, encode);
+			quote! {
+				$sig {
+					$request
+					$call
+				}
+			}
+		}
+		(StreamKind::Iterator, ResumeSpec::Cursor(_)) => {
+			let cur = gs.cursor.as_ref().expect("cursor resume has cursor");
+			let sig = layout::signature(
+				quote!(pub fn $name),
+				params,
+				quote!($[' ']-> ::bifrostlink::ResumableStream<$(&resp.ty), $(&cur.ty), $err>),
+				1,
+			);
+			let (clone_stmt, waiter_stmt, target_var) = if is_interface {
+				(
+					quote!(let __target = self.handle.clone();),
+					quote!(let __waiter = __target.__reconnect_waiter();),
+					quote!(__target),
+				)
+			} else {
+				(
+					quote!(let __target = self.remote.clone();),
+					quote!(let __waiter = __target.__reconnect_waiter();),
+					quote!(__target),
+				)
+			};
+			let enc_body = quote! {
+				{
+					::bifrostlink::pds::encode_opt_cursor(__after, __output, |__c, __o| $(&cur.serialize)(__c, __o))?;
+					$encode
+				}
+			};
+			let call = make_stream_expr(target_var, quote!(__win), enc_body);
+			quote! {
+				$sig {
+					$request
+					$clone_stmt
+					$waiter_stmt
+					::bifrostlink::ResumableStream::__new(
+						__waiter,
+						$default_window,
+						move |__after, __win| $call,
+						|__bytes| ::bifrostlink::pds::decode_cursor(__bytes, |__input| $(&cur.deserialize)(__input)),
+						$err::__from_thrown,
+					)
+				}
+			}
+		}
+		(StreamKind::Watch, ResumeSpec::None) => {
+			let sig = layout::signature(
+				quote!(pub fn $name),
+				params,
+				quote!($[' ']-> ::bifrostlink::WatchStream<$(&resp.ty), $err>),
+				1,
+			);
+			let target = if is_interface {
+				quote!(self.handle)
+			} else {
+				quote!(self.remote)
+			};
+			let call = make_stream_expr(target, default_window, encode);
+			quote! {
+				$sig {
+					$request
+					::bifrostlink::WatchStream::__from_stream($call)
+				}
+			}
+		}
+		(StreamKind::Watch, ResumeSpec::Stateless) => {
+			let sig = layout::signature(
+				quote!(pub fn $name),
+				params,
+				quote!($[' ']-> ::bifrostlink::WatchStream<$(&resp.ty), $err>),
+				1,
+			);
+			let (clone_stmt, waiter_stmt, target_var) = if is_interface {
+				(
+					quote!(let __target = self.handle.clone();),
+					quote!(let __waiter = __target.__reconnect_waiter();),
+					quote!(__target),
+				)
+			} else {
+				(
+					quote!(let __target = self.remote.clone();),
+					quote!(let __waiter = __target.__reconnect_waiter();),
+					quote!(__target),
+				)
+			};
+			let call = make_stream_expr(target_var, quote!(__win), encode);
+			quote! {
+				$sig {
+					$request
+					$clone_stmt
+					$waiter_stmt
+					::bifrostlink::WatchStream::__resumable(
+						__waiter,
+						$default_window,
+						move |__win| $call,
+						$err::__from_thrown,
+					)
+				}
+			}
+		}
+		(StreamKind::Collection { .. }, ResumeSpec::None) => {
+			let key = gs.key.as_ref().expect("collection has key");
+			let sig = layout::signature(
+				quote!(pub fn $name),
+				params,
+				quote!($[' ']-> ::bifrostlink::CollectionStream<$(&key.ty), $(&resp.ty), $err>),
+				1,
+			);
+			let target = if is_interface {
+				quote!(self.handle)
+			} else {
+				quote!(self.remote)
+			};
+			let call = make_stream_expr(target, default_window, encode);
+			quote! {
+				$sig {
+					$request
+					::bifrostlink::CollectionStream::__from_stream($call)
+				}
+			}
+		}
+		(StreamKind::Collection { .. }, ResumeSpec::Stateless) => {
+			let key = gs.key.as_ref().expect("collection has key");
+			let sig = layout::signature(
+				quote!(pub fn $name),
+				params,
+				quote!($[' ']-> ::bifrostlink::CollectionStream<$(&key.ty), $(&resp.ty), $err>),
+				1,
+			);
+			let (clone_stmt, waiter_stmt, target_var) = if is_interface {
+				(
+					quote!(let __target = self.handle.clone();),
+					quote!(let __waiter = __target.__reconnect_waiter();),
+					quote!(__target),
+				)
+			} else {
+				(
+					quote!(let __target = self.remote.clone();),
+					quote!(let __waiter = __target.__reconnect_waiter();),
+					quote!(__target),
+				)
+			};
+			let call = make_stream_expr(target_var, quote!(__win), encode);
+			quote! {
+				$sig {
+					$request
+					$clone_stmt
+					$waiter_stmt
+					::bifrostlink::CollectionStream::__resumable(
+						__waiter,
+						$default_window,
+						move |__win| $call,
+						$err::__from_thrown,
+					)
+				}
+			}
+		}
+		_ => unreachable!("invalid stream/resume combination"),
+	}
+}
+
+fn service_call(g: &Gen, names: &RustNames) -> rust::Tokens {
+	if let Some(gs) = &g.stream {
+		return client_stream_call(g, gs, false);
+	}
+	let request = request_build_stmt(g);
+	let constant = &g.constant;
+	let serialize = &g.serialize;
+	let name = &g.name;
+	let encode = quote!($serialize(&__request, __output));
+	let params = params(g, vec![quote!(&self)]);
+	match &g.kind {
+		MethodKind::Request { bulk, .. } => {
 			let err = g.error_ty.as_ref().expect("request has error_ty");
 			if let (Some(resp), Some(pipe_ty)) = (&g.response, &g.pipeline_ty) {
 				let mod_prefix = g
@@ -1401,10 +1895,15 @@ fn service_call(g: &Gen, names: &RustNames) -> rust::Tokens {
 					quote!($[' ']-> ::bifrostlink::Promised<$(&resp.ty), $err, $pipe_ty>),
 					1,
 				);
+				let req_fn = if *bulk {
+					quote!(__request_pipelined_bulk)
+				} else {
+					quote!(__request_pipelined)
+				};
 				return quote! {
 					$sig {
 						$request
-						self.remote.__request_pipelined(
+						self.remote.$req_fn(
 							SERVICE_ID,
 							method::$constant,
 							|__output| $encode,
@@ -1420,8 +1919,13 @@ fn service_call(g: &Gen, names: &RustNames) -> rust::Tokens {
 				Some(r) => closure_arg(&quote!(__input), quote!($(&r.deserialize)(__input)), 4),
 				None => quote!(|_| ::core::result::Result::Ok(())),
 			};
+			let req_fn = if *bulk {
+				quote!(.__request_bulk)
+			} else {
+				quote!(.__request)
+			};
 			let send = layout::call(
-				quote!(.__request),
+				req_fn,
 				vec![
 					quote!(SERVICE_ID),
 					quote!(method::$constant),
@@ -1443,35 +1947,14 @@ fn service_call(g: &Gen, names: &RustNames) -> rust::Tokens {
 				}
 			}
 		}
-		MethodKind::Request { stream: true, .. } => {
-			let err = g.error_ty.as_ref().expect("request has error_ty");
-			let resp = g.response.as_ref().expect("stream request has item type");
-			let send = layout::call(
-				quote!(.__request_stream),
-				vec![
-					quote!(SERVICE_ID),
-					quote!(method::$constant),
-					closure_arg(&quote!(__output), encode, 4),
-					closure_arg(&quote!(__input), quote!($(&resp.deserialize)(__input)), 4),
-					quote!($err::__from_thrown),
-				],
-			);
-			let sig = layout::signature(
-				quote!(pub fn $name),
-				params,
-				quote!($[' ']-> ::bifrostlink::OutputStream<$(&resp.ty), $err>),
-				1,
-			);
-			quote! {
-				$sig {
-					$request
-					$(layout::chain(quote!(self.remote), vec![send], quote!()))
-				}
-			}
-		}
-		MethodKind::Notification { .. } => {
+		MethodKind::Notification { bulk, .. } => {
+			let notify_fn = if *bulk {
+				quote!(.__notify_bulk)
+			} else {
+				quote!(.__notify)
+			};
 			let send = closure_call(
-				quote!(.__notify),
+				notify_fn,
 				vec![quote!(SERVICE_ID), quote!(method::$constant)],
 				quote!(__output),
 				encode,
@@ -1494,14 +1977,17 @@ fn service_call(g: &Gen, names: &RustNames) -> rust::Tokens {
 }
 
 fn interface_call(g: &Gen, names: &RustNames) -> rust::Tokens {
+	if let Some(gs) = &g.stream {
+		return client_stream_call(g, gs, true);
+	}
 	let request = request_build_stmt(g);
 	let constant = &g.constant;
 	let serialize = &g.serialize;
 	let name = &g.name;
 	let encode = quote!($serialize(&__request, __output));
 	let params = params(g, vec![quote!(&self)]);
-	match g.kind {
-		MethodKind::Request { stream: false, .. } => {
+	match &g.kind {
+		MethodKind::Request { bulk, .. } => {
 			let err = g.error_ty.as_ref().expect("request has error_ty");
 			if let (Some(resp), Some(pipe_ty)) = (&g.response, &g.pipeline_ty) {
 				let mod_prefix = g
@@ -1522,10 +2008,15 @@ fn interface_call(g: &Gen, names: &RustNames) -> rust::Tokens {
 					quote!($[' ']-> ::bifrostlink::Promised<$(&resp.ty), $err, $pipe_ty>),
 					1,
 				);
+				let req_fn = if *bulk {
+					quote!(__request_pipelined_bulk)
+				} else {
+					quote!(__request_pipelined)
+				};
 				return quote! {
 					$sig {
 						$request
-						self.handle.__request_pipelined(
+						self.handle.$req_fn(
 							method::$constant,
 							|__output| $encode,
 							|__input| $(&resp.deserialize)(__input),
@@ -1546,10 +2037,15 @@ fn interface_call(g: &Gen, names: &RustNames) -> rust::Tokens {
 				quote!($[' ']-> ::bifrostlink::Promised<$(response_ty(g)), $err>),
 				1,
 			);
+			let req_fn = if *bulk {
+				quote!(__request_bulk)
+			} else {
+				quote!(__request)
+			};
 			quote! {
 				$sig {
 					$request
-					self.handle.__request(
+					self.handle.$req_fn(
 						method::$constant,
 						|__output| $encode,
 						$decode,
@@ -1558,39 +2054,22 @@ fn interface_call(g: &Gen, names: &RustNames) -> rust::Tokens {
 				}
 			}
 		}
-		MethodKind::Request { stream: true, .. } => {
-			let err = g.error_ty.as_ref().expect("request has error_ty");
-			let resp = g.response.as_ref().expect("stream request has item type");
-			let sig = layout::signature(
-				quote!(pub fn $name),
-				params,
-				quote!($[' ']-> ::bifrostlink::OutputStream<$(&resp.ty), $err>),
-				1,
-			);
-			quote! {
-				$sig {
-					$request
-					self.handle.__request_stream(
-						method::$constant,
-						self.stream_window,
-						|__output| $encode,
-						|__input| $(&resp.deserialize)(__input),
-						$err::__from_thrown,
-					)
-				}
-			}
-		}
-		MethodKind::Notification { .. } => {
+		MethodKind::Notification { bulk, .. } => {
 			let sig = layout::signature(
 				quote!(pub fn $name),
 				params,
 				quote!($[' ']-> ::core::result::Result<(), ::bifrostlink::RpcError>),
 				1,
 			);
+			let notify_fn = if *bulk {
+				quote!(__notify_bulk)
+			} else {
+				quote!(__notify)
+			};
 			quote! {
 				$sig {
 					$request
-					self.handle.__notify(method::$constant, |__output| $encode)
+					self.handle.$notify_fn(method::$constant, |__output| $encode)
 				}
 			}
 		}

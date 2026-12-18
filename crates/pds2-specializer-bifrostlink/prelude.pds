@@ -6,10 +6,27 @@ def_native(resource) {
 };
 
 @specializer pipe
-def_native(pipe);
+def_native(pipe) {
+	variant(duplex) {
+		default;
+	};
+	variant(read);
+	variant(write);
+};
 
 @specializer iterator
 def_native(iterator) {
+	type(Value);
+};
+
+@specializer watch
+def_native(watch) {
+	type(Value);
+};
+
+@specializer collection
+def_native(collection) {
+	type(Key);
 	type(Value);
 };
 

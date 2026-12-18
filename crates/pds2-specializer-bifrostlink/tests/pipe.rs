@@ -123,3 +123,83 @@ fn typescript_pipes_go_through_the_runtime() {
 		assert!(pipe.contains(expected), "{expected:?} missing from {pipe}");
 	}
 }
+
+#[test]
+fn directional_pipes_in_rust_and_typescript() {
+	let schema = r#"
+import("specializer:bytes", u8);
+import("specializer:protodef", container);
+import("specializer:bifrostlink", pipe);
+
+output() {
+	repr(rust::default) { codec(bytes) { def(Transfer); }; };
+	repr(ts::default) { codec(bytes) { def(Transfer); }; };
+};
+
+def(Transfer) => container {
+	field(duplex) => pipe;
+	field(explicit_duplex) => pipe(duplex);
+	field(reader) => pipe(read);
+	field(writer) => pipe(write);
+	field(tag) => u8;
+};
+"#;
+	let reg = registry();
+	let hir = hir::parse_ast(ast::parse(schema).unwrap(), &reg).unwrap();
+	let mir = mir::from_hir(&hir, &reg).unwrap();
+
+	let mut rs_out = Default::default();
+	rust::generate(&mir, &mut rs_out, &reg, None, None, &[]).unwrap();
+	let transfer_rs = &rs_out[&PathBuf::from("transfer.rs")];
+	assert!(transfer_rs.contains("pub duplex: ::bifrostlink::Pipe,"), "{transfer_rs}");
+	assert!(
+		transfer_rs.contains("pub explicit_duplex: ::bifrostlink::Pipe,"),
+		"{transfer_rs}"
+	);
+	assert!(
+		transfer_rs.contains("pub reader: ::bifrostlink::PipeReader,"),
+		"{transfer_rs}"
+	);
+	assert!(
+		transfer_rs.contains("pub writer: ::bifrostlink::PipeWriter,"),
+		"{transfer_rs}"
+	);
+	move_only(transfer_rs);
+	assert!(
+		rs_out[&PathBuf::from("pipe/duplex.rs")].contains("::bifrostlink::pds::pipe::serialize")
+	);
+	assert!(
+		rs_out[&PathBuf::from("pipe/read.rs")]
+			.contains("::bifrostlink::pds::pipe_reader::serialize")
+	);
+	assert!(
+		rs_out[&PathBuf::from("pipe/write.rs")]
+			.contains("::bifrostlink::pds::pipe_writer::serialize")
+	);
+
+	let mut ts_out = Default::default();
+	pds2_core::generator::typescript::generator(&mir, &mut ts_out, &reg).unwrap();
+	let transfer_ts = &ts_out[&PathBuf::from("Transfer.ts")];
+	assert!(transfer_ts.contains("duplex: Pipe;"), "{transfer_ts}");
+	assert!(transfer_ts.contains("explicit_duplex: Pipe;"), "{transfer_ts}");
+	assert!(transfer_ts.contains("reader: PipeReader;"), "{transfer_ts}");
+	assert!(transfer_ts.contains("writer: PipeWriter;"), "{transfer_ts}");
+	assert!(ts_out[&PathBuf::from("pipe/duplex.ts")].contains("pipe.serialize(_0, output);"));
+	assert!(ts_out[&PathBuf::from("pipe/read.ts")].contains("pipeReader.serialize(_0, output);"));
+	assert!(ts_out[&PathBuf::from("pipe/write.ts")].contains("pipeWriter.serialize(_0, output);"));
+}
+
+#[test]
+fn invalid_pipe_variant_is_rejected() {
+	let schema = r#"
+import("specializer:protodef", container);
+import("specializer:bifrostlink", pipe);
+
+def(Bad) => container {
+	field(x) => pipe(bogus);
+};
+"#;
+	let reg = registry();
+	let err = hir::parse_ast(ast::parse(schema).unwrap(), &reg).unwrap_err();
+	assert!(format!("{err:#}").contains("unknown variant"), "{err:#}");
+}

@@ -7,7 +7,7 @@ use pds2_core::generator::GeneratorOutput;
 use pds2_core::generator::rust::DefinitionRustCtx;
 use pds2_core::hir::TypeId;
 use pds2_core::mir::{self, TypeKind, TypeMap};
-use pds2_core::specializer::Registry;
+use pds2_core::specializer::{Registry, VALUE, specialization_use};
 use pds2_specializer_protodef::container;
 use sha3::{Digest, Sha3_256};
 
@@ -26,6 +26,7 @@ pub struct ServiceData {
 	pub namespace: Vec<Ident>,
 	pub full_name: String,
 	pub is_interface: bool,
+	pub resumable: bool,
 	pub rpc_ns_ident: Ident,
 	pub cap_type: Option<Path>,
 	pub throws: Vec<ThrowsEntry>,
@@ -48,10 +49,48 @@ pub struct Method {
 	pub throws: Vec<ThrowsEntry>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverflowSpec {
+	Block,
+	Lag(Option<u32>),
+	Conflate,
+	Compact(Option<u32>),
+	Coalesce(Option<u32>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamKind {
+	Iterator,
+	Watch,
+	Collection { key: Path },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeSpec {
+	None,
+	Stateless,
+	Cursor(Path),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamMeta {
+	pub kind: StreamKind,
+	pub window: Option<u32>,
+	pub overflow: OverflowSpec,
+	pub resume: ResumeSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MethodKind {
-	Request { cancel: bool, stream: bool },
-	Notification { blocking: bool },
+	Request {
+		cancel: bool,
+		bulk: bool,
+		stream: Option<StreamMeta>,
+	},
+	Notification {
+		blocking: bool,
+		bulk: bool,
+	},
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +98,9 @@ pub(crate) enum PipelineShape {
 	None,
 	Direct {
 		cap_type: TypeId,
+	},
+	DirectStream {
+		item_type: TypeId,
 	},
 	Struct {
 		struct_type: TypeId,
@@ -77,12 +119,30 @@ impl PipelineShape {
 	pub(crate) fn is_none(&self) -> bool {
 		matches!(self, PipelineShape::None)
 	}
+	pub(crate) fn contains_stream(&self) -> bool {
+		match self {
+			PipelineShape::None | PipelineShape::Direct { .. } => false,
+			PipelineShape::DirectStream { .. } => true,
+			PipelineShape::Struct { fields, .. } => {
+				fields.iter().any(|f| f.shape.contains_stream())
+			}
+		}
+	}
 }
 
 pub(crate) fn is_cap_native(n: &mir::NativeType) -> bool {
 	n.specializer
 		.as_ref()
 		.is_some_and(|(s, _)| s.as_str() == "cap")
+		&& n.library
+			.as_ref()
+			.is_none_or(|l| l.as_str() == "bifrostlink")
+}
+
+pub(crate) fn is_iterator_native(n: &mir::NativeType) -> bool {
+	n.specializer
+		.as_ref()
+		.is_some_and(|(s, _)| s.as_str() == "iterator")
 		&& n.library
 			.as_ref()
 			.is_none_or(|l| l.as_str() == "bifrostlink")
@@ -98,6 +158,13 @@ pub(crate) fn analyze_pipeline(types: &TypeMap, id: TypeId) -> PipelineShape {
 			TypeKind::Native(n) => {
 				if is_cap_native(n) {
 					PipelineShape::Direct { cap_type: id }
+				} else if is_iterator_native(n) {
+					match specialization_use(n, VALUE) {
+						Some(u) => PipelineShape::DirectStream {
+							item_type: u.target,
+						},
+						None => PipelineShape::None,
+					}
 				} else if let Some(fields) = container::view(n) {
 					let mut pfields = Vec::new();
 					for (idx, f) in fields.iter().filter(|f| f.load_from.is_none()).enumerate() {
@@ -236,6 +303,16 @@ pub(crate) fn resolve_plan(
 			ensure!(
 				!contains_native(types, tid, "iterator"),
 				"error {} cannot contain `iterator`",
+				data.full_name
+			);
+			ensure!(
+				!contains_native(types, tid, "watch"),
+				"error {} cannot contain `watch`",
+				data.full_name
+			);
+			ensure!(
+				!contains_native(types, tid, "collection"),
+				"error {} cannot contain `collection`",
 				data.full_name
 			);
 			ensure!(

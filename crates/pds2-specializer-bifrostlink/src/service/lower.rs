@@ -6,7 +6,7 @@ use pds2_core::definition::{LowerCtx, Lowered};
 use pds2_core::specializer::{RustShared, TsDefault, output_root};
 use pds2_specializer_bytes::Bytes;
 
-use super::{Method, MethodKind, ServiceData};
+use super::{Method, MethodKind, OverflowSpec, ResumeSpec, ServiceData, StreamKind, StreamMeta};
 use crate::error::{ThrowsEntry, parse_throws_args};
 
 const LOWERED: &[&str] = &["Request", "Response", "Error"];
@@ -54,34 +54,257 @@ fn check_shadowing(value: &Value) -> Result<()> {
 	}
 }
 
-/// Detects top-level `=> iterator => T` (or `=> iterator(Value: T)`) on a request's response chain.
-/// Returns `(is_stream, item_chain)`.
-fn split_response_iterator(mut chain: Vec<Value>) -> Result<(bool, Vec<Value>)> {
-	let Some(Value::Item(head)) = chain.first() else {
-		return Ok((false, chain));
-	};
-	let is_iter = head.name.item.as_str() == "iterator"
-		&& (head.name.path.is_empty()
-			|| head.name.path.last().map(Ident::as_str) == Some("bifrostlink"));
-	if !is_iter {
-		return Ok((false, chain));
+fn parse_positive_u32(val: Option<i128>, label: &str) -> Result<Option<u32>> {
+	match val {
+		None => Ok(None),
+		Some(v) => {
+			let n = u32::try_from(v)
+				.map_err(|_| anyhow!("`{label}` value {v} is not a positive u32"))?;
+			ensure!(n > 0, "`{label}` must be greater than 0");
+			Ok(Some(n))
+		}
 	}
-	let Value::Item(iter_item) = chain.remove(0) else {
+}
+
+fn parse_opt_u32_policy_arg(args: &ItemArgs, named_key: &str, policy: &str) -> Result<Option<u32>> {
+	let pos = if args.positional_count() > 0 {
+		parse_positive_u32(args.arg::<Option<i128>>(0, policy)?, policy)?
+	} else {
+		None
+	};
+	let named = parse_positive_u32(args.named::<Option<i128>>(named_key)?, named_key)?;
+	let named_max = if named_key != "max" {
+		parse_positive_u32(args.named::<Option<i128>>("max")?, "max")?
+	} else {
+		None
+	};
+	let count = usize::from(pos.is_some())
+		+ usize::from(named.is_some())
+		+ usize::from(named_max.is_some());
+	ensure!(count <= 1, "`{policy}` limit specified more than once");
+	args.verify_unused()
+		.with_context(|| format!("in overflow policy `{policy}`"))?;
+	Ok(pos.or(named).or(named_max))
+}
+
+fn parse_overflow(val: Value) -> Result<OverflowSpec> {
+	let item = val.into_item().ok_or_else(|| {
+		anyhow!("expected overflow policy (`block`, `lag`, `conflate`, `compact`, or `coalesce`)")
+	})?;
+	ensure!(
+		item.block.statements.is_empty(),
+		"overflow policy takes no block"
+	);
+	let name = item
+		.head_name()
+		.ok_or_else(|| anyhow!("expected overflow policy name"))?;
+	match name {
+		"block" => {
+			item.args.verify_unused()?;
+			Ok(OverflowSpec::Block)
+		}
+		"conflate" => {
+			item.args.verify_unused()?;
+			Ok(OverflowSpec::Conflate)
+		}
+		"lag" => Ok(OverflowSpec::Lag(parse_opt_u32_policy_arg(
+			&item.args, "max", "lag",
+		)?)),
+		"compact" => Ok(OverflowSpec::Compact(parse_opt_u32_policy_arg(
+			&item.args, "max", "compact",
+		)?)),
+		"coalesce" => Ok(OverflowSpec::Coalesce(parse_opt_u32_policy_arg(
+			&item.args,
+			"max_bytes",
+			"coalesce",
+		)?)),
+		other => bail!(
+			"unknown overflow policy `{other}`, expected `block`, `lag`, `conflate`, `compact`, or `coalesce`"
+		),
+	}
+}
+
+fn parse_resume_flag(args: &ItemArgs, label: &str) -> Result<bool> {
+	let mut resumable = false;
+	if args.positional_count() > 0 {
+		let flag: Ident = args.arg(0, "flag")?;
+		ensure!(
+			flag.as_str() == "resume",
+			"unknown flag `{flag}` on `{label}`, expected `resume`"
+		);
+		resumable = true;
+	}
+	if let Some(r) = args.named::<Option<bool>>("resume")? {
+		resumable |= r;
+	}
+	Ok(resumable)
+}
+
+struct ParsedStream {
+	meta: StreamMeta,
+	key_value: Option<Value>,
+	cursor_value: Option<Value>,
+}
+
+/// Detects top-level `=> iterator(...) => T`, `=> watch(...) => T`, or `=> collection(Key: K, ...) => V`
+/// on a request's response chain.
+fn split_response_stream(
+	mut chain: Vec<Value>,
+	method_ns: &[Ident],
+) -> Result<(Option<ParsedStream>, Vec<Value>)> {
+	let Some(Value::Item(head)) = chain.first() else {
+		return Ok((None, chain));
+	};
+	let head_name = head.name.item.as_str();
+	let is_bifrost = head.name.path.is_empty()
+		|| head.name.path.last().map(Ident::as_str) == Some("bifrostlink");
+	if !is_bifrost || !matches!(head_name, "iterator" | "watch" | "collection") {
+		return Ok((None, chain));
+	}
+	let Value::Item(stream_item) = chain.remove(0) else {
 		unreachable!()
 	};
+	let kind_name = stream_item.name.item.as_str();
 	ensure!(
-		iter_item.block.statements.is_empty(),
-		"`iterator` takes no block"
+		stream_item.block.statements.is_empty(),
+		"`{kind_name}` takes no block"
 	);
-	if !chain.is_empty() {
-		iter_item.args.verify_unused()?;
-		return Ok((true, chain));
+	let path_in_method = |item_name: &str| Path {
+		absolute: true,
+		path: method_ns.to_vec(),
+		item: Ident::new(item_name),
+	};
+
+	let extract_value = |chain: Vec<Value>, args: &ItemArgs, label: &str| -> Result<Vec<Value>> {
+		if !chain.is_empty() {
+			Ok(chain)
+		} else if let Some(val) = args.named::<Option<Value>>("Value")? {
+			Ok(vec![val])
+		} else {
+			bail!("`{label}` response needs an item type (`=> {label} => T`)")
+		}
+	};
+
+	match kind_name {
+		"iterator" => {
+			if stream_item.args.positional_count() > 0 {
+				let flag: Ident = stream_item.args.arg(0, "iterator argument")?;
+				if flag.as_str() == "resume" {
+					bail!(
+						"`iterator` requires a cursor type: `iterator(resume: CursorType)` (use `watch(resume)` or `collection(..., resume)` for cursorless resume)"
+					);
+				}
+				bail!("unexpected positional argument `{flag}` on `iterator`");
+			}
+			let window = parse_positive_u32(
+				stream_item.args.named::<Option<i128>>("window")?,
+				"window",
+			)?;
+			let overflow = match stream_item.args.named::<Option<Value>>("overflow")? {
+				Some(v) => parse_overflow(v)?,
+				None => OverflowSpec::Block,
+			};
+			let cursor_value = stream_item.args.named::<Option<Value>>("resume")?;
+			let resume = if cursor_value.is_some() {
+				ResumeSpec::Cursor(path_in_method("StreamCursor"))
+			} else {
+				ResumeSpec::None
+			};
+			let resp_chain = extract_value(chain, &stream_item.args, "iterator")?;
+			stream_item.args.verify_unused()?;
+			Ok((
+				Some(ParsedStream {
+					meta: StreamMeta {
+						kind: StreamKind::Iterator,
+						window,
+						overflow,
+						resume,
+					},
+					key_value: None,
+					cursor_value,
+				}),
+				resp_chain,
+			))
+		}
+		"watch" => {
+			let resumable = parse_resume_flag(&stream_item.args, "watch")?;
+			let window = parse_positive_u32(
+				stream_item.args.named::<Option<i128>>("window")?,
+				"window",
+			)?
+			.or(Some(1));
+			let resp_chain = extract_value(chain, &stream_item.args, "watch")?;
+			stream_item.args.verify_unused()?;
+			Ok((
+				Some(ParsedStream {
+					meta: StreamMeta {
+						kind: StreamKind::Watch,
+						window,
+						overflow: OverflowSpec::Conflate,
+						resume: if resumable {
+							ResumeSpec::Stateless
+						} else {
+							ResumeSpec::None
+						},
+					},
+					key_value: None,
+					cursor_value: None,
+				}),
+				resp_chain,
+			))
+		}
+		"collection" => {
+			let key_value = stream_item
+				.args
+				.named::<Option<Value>>("Key")?
+				.ok_or_else(|| {
+					anyhow!("`collection` requires a `Key` type (`=> collection(Key: K) => V`)")
+				})?;
+			let resumable = parse_resume_flag(&stream_item.args, "collection")?;
+			let window = parse_positive_u32(
+				stream_item.args.named::<Option<i128>>("window")?,
+				"window",
+			)?;
+			let max = parse_positive_u32(stream_item.args.named::<Option<i128>>("max")?, "max")?;
+			let overflow = match stream_item.args.named::<Option<Value>>("overflow")? {
+				Some(v) => {
+					ensure!(
+						max.is_none(),
+						"`collection` cannot specify both `max` and `overflow`"
+					);
+					let spec = parse_overflow(v)?;
+					ensure!(
+						matches!(spec, OverflowSpec::Compact(_)),
+						"`collection` only supports `overflow: compact(...)`"
+					);
+					spec
+				}
+				None => OverflowSpec::Compact(max),
+			};
+			let resp_chain = extract_value(chain, &stream_item.args, "collection")?;
+			stream_item.args.verify_unused()?;
+			Ok((
+				Some(ParsedStream {
+					meta: StreamMeta {
+						kind: StreamKind::Collection {
+							key: path_in_method("StreamKey"),
+						},
+						window,
+						overflow,
+						resume: if resumable {
+							ResumeSpec::Stateless
+						} else {
+							ResumeSpec::None
+						},
+					},
+					key_value: Some(key_value),
+					cursor_value: None,
+				}),
+				resp_chain,
+			))
+		}
+		_ => unreachable!(),
 	}
-	if let Some(val) = iter_item.args.named::<Option<Value>>("Value")? {
-		iter_item.args.verify_unused()?;
-		return Ok((true, vec![val]));
-	}
-	bail!("`iterator` response needs an item type (`=> iterator => T`)")
 }
 
 pub fn lower(
@@ -94,6 +317,26 @@ pub fn lower(
 	let kind_label = if is_interface { "interface" } else { "service" };
 	let Item { args, block, .. } = service;
 	let name: Ident = args.arg(0, &format!("{kind_label} name"))?;
+	let mut resumable = false;
+	if args.positional_count() > 1 {
+		let flag: Ident = args.arg(1, &format!("{kind_label} flag"))?;
+		ensure!(
+			flag.as_str() == "resume",
+			"unknown {kind_label} flag `{flag}`, expected `resume`"
+		);
+		ensure!(
+			is_interface,
+			"`resume` is only valid on an `interface`, not a `service`"
+		);
+		resumable = true;
+	}
+	if let Some(r) = args.named::<Option<bool>>("resume")? {
+		ensure!(
+			is_interface,
+			"`resume` is only valid on an `interface`, not a `service`"
+		);
+		resumable |= r;
+	}
 	args.verify_unused()?;
 	ensure!(chain.is_empty(), "{kind_label} takes no `=> type`");
 	let Block {
@@ -144,34 +387,68 @@ pub fn lower(
 			service_throws.extend(parse_throws_args(method_item.args)?);
 			continue;
 		}
+		if kind_name == "resume" {
+			ensure!(
+				is_interface,
+				"`resume` is only valid inside an `interface`, not a `service`"
+			);
+			ensure!(attrs.is_empty(), "`resume` takes no attributes");
+			ensure!(chain.is_empty(), "`resume` takes no `=> type`");
+			ensure!(
+				method_item.block.statements.is_empty(),
+				"`resume` takes no block"
+			);
+			method_item.args.verify_unused()?;
+			resumable = true;
+			continue;
+		}
 		let Item { args, block, .. } = method_item;
 		let method: Ident = args.arg(0, "method name")?;
 		let label = format!("{kind_name} {method}");
-		let (kind, response_chain) = match kind_name.as_str() {
+		let method_ns: Vec<Ident> = rpc_ns.iter().cloned().chain([method.clone()]).collect();
+		let (kind, response_chain, extra_key, extra_cursor) = match kind_name.as_str() {
 			"request" => {
-				let (stream, resp_chain) = split_response_iterator(chain)
+				let (parsed_stream, resp_chain) = split_response_stream(chain, &method_ns)
 					.with_context(|| format!("in the response of `{label}`"))?;
 				let cancel_arg = args.named::<Option<bool>>("cancel")?;
-				if stream {
+				let is_stream = parsed_stream.is_some();
+				if is_stream {
 					ensure!(
 						cancel_arg != Some(false),
 						"`{label}`: streaming response requests are always cancellable"
 					);
 				}
-				let cancel = if stream {
+				let cancel = if is_stream {
 					true
 				} else {
 					cancel_arg.unwrap_or(false)
 				};
-				(MethodKind::Request { cancel, stream }, resp_chain)
+				let bulk = args.named::<Option<bool>>("bulk")?.unwrap_or(false);
+				let (stream_meta, key_val, cursor_val) = match parsed_stream {
+					Some(ps) => (Some(ps.meta), ps.key_value, ps.cursor_value),
+					None => (None, None, None),
+				};
+				(
+					MethodKind::Request {
+						cancel,
+						bulk,
+						stream: stream_meta,
+					},
+					resp_chain,
+					key_val,
+					cursor_val,
+				)
 			}
 			"notification" => {
 				ensure!(chain.is_empty(), "notification {method} has no response");
 				(
 					MethodKind::Notification {
 						blocking: args.named::<Option<bool>>("blocking")?.unwrap_or(false),
+						bulk: args.named::<Option<bool>>("bulk")?.unwrap_or(false),
 					},
 					vec![],
+					None,
+					None,
 				)
 			}
 			other => bail!(
@@ -219,13 +496,18 @@ pub fn lower(
 		for v in &response_chain {
 			check_shadowing(v).with_context(|| format!("in the response of `{label}`"))?;
 		}
+		if let Some(k) = &extra_key {
+			check_shadowing(k).with_context(|| format!("in the Key type of `{label}`"))?;
+		}
+		if let Some(c) = &extra_cursor {
+			check_shadowing(c).with_context(|| format!("in the resume cursor of `{label}`"))?;
+		}
 		let field_block = Block {
 			attributes: block.attributes,
 			statements: field_statements,
 			root: block.root,
 		};
 
-		let method_ns: Vec<Ident> = rpc_ns.iter().cloned().chain([method.clone()]).collect();
 		let path = |item: &str| Path {
 			absolute: true,
 			path: method_ns.clone(),
@@ -246,6 +528,20 @@ pub fn lower(
 			messages.push(path("Response"));
 			Some(path("Response"))
 		};
+		if let Some(key_val) = extra_key {
+			defs.push(Statement::simple(vec![
+				Value::Item(item("def", "StreamKey", Block::default())),
+				key_val,
+			]));
+			messages.push(path("StreamKey"));
+		}
+		if let Some(cursor_val) = extra_cursor {
+			defs.push(Statement::simple(vec![
+				Value::Item(item("def", "StreamCursor", Block::default())),
+				cursor_val,
+			]));
+			messages.push(path("StreamCursor"));
+		}
 		messages.push(path("Request"));
 		methods.push(Method {
 			name: method.clone(),
@@ -332,6 +628,7 @@ pub fn lower(
 			namespace: ctx.namespace.to_vec(),
 			full_name,
 			is_interface,
+			resumable,
 			rpc_ns_ident,
 			cap_type,
 			throws: service_throws,

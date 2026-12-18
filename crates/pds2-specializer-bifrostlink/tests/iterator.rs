@@ -77,7 +77,7 @@ fn iterator_holders_are_move_only() {
 	let out = generated();
 	let holder = &out[&PathBuf::from("holder.rs")];
 	assert!(
-		holder.contains("pub chunks: ::bifrostlink::InputStream<super::U8>"),
+		holder.contains("pub chunks: ::bifrostlink::Stream<super::U8>"),
 		"{holder}"
 	);
 	move_only(holder);
@@ -100,10 +100,10 @@ fn typescript_iterators_go_through_the_runtime() {
 	let mut out = Default::default();
 	pds2_core::generator::typescript::generator(&types(&reg), &mut out, &reg).unwrap();
 	let holder = &out[&PathBuf::from("Holder.ts")];
-	assert!(holder.contains("chunks: InputStream<pds$u8.Ty>;"), "{holder}");
+	assert!(holder.contains("chunks: Stream<pds$u8.Ty>;"), "{holder}");
 	let choice = &out[&PathBuf::from("Choice.ts")];
 	assert!(
-		choice.contains("{ kind: \"stream\"; value: InputStream<pds$u8.Ty> }"),
+		choice.contains("{ kind: \"stream\"; value: Stream<pds$u8.Ty> }"),
 		"{choice}"
 	);
 }

@@ -11,7 +11,9 @@ mod result;
 mod service;
 
 pub use error::{ErrorData, ThrowsData, ThrowsEntry, error_id};
-pub use service::{Method, MethodKind, ServiceData, service_id};
+pub use service::{
+	Method, MethodKind, OverflowSpec, ResumeSpec, ServiceData, StreamKind, StreamMeta, service_id,
+};
 
 fn register_facets(reg: &mut Facets) {
 	reg.register_layout("resource", resource::ResourceNative);
@@ -44,6 +46,19 @@ fn register_facets(reg: &mut Facets) {
 	reg.register_codegen::<pds2_core::specializer::TsDefault>("iterator", iterator::IteratorNative);
 	reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::TsDefault>("iterator", iterator::IteratorNative);
 	register_encoder(reg, "iterator", iterator::IteratorNative);
+	for name in ["watch", "collection"] {
+		let facet = iterator::ResponseOnlyNative(name);
+		reg.register_layout(name, facet);
+		reg.register_codegen::<pds2_core::specializer::RustDefault>(name, facet);
+		reg.register_codegen::<pds2_core::specializer::RustShared>(name, facet);
+		reg.register_codegen::<pds2_core::specializer::RustView>(name, facet);
+		reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::RustDefault>(name, facet);
+		reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::RustShared>(name, facet);
+		reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::RustView>(name, facet);
+		reg.register_codegen::<pds2_core::specializer::TsDefault>(name, facet);
+		reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::TsDefault>(name, facet);
+		register_encoder(reg, name, facet);
+	}
 	reg.register_layout("cap", cap::CapNative);
 	reg.register_codegen::<pds2_core::specializer::RustDefault>("cap", cap::CapNative);
 	reg.register_codegen::<pds2_core::specializer::RustShared>("cap", cap::CapNative);
