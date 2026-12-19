@@ -1,12 +1,95 @@
-import("specializer:bytes", u8);
+import("specializer:bytes", Error, u8);
+
+def_native(CodecFailure) {
+	error;
+};
+
+def_native(WireError) {
+	error;
+};
+
+def_native(TrailingBytes) {
+	error;
+};
+
+def_native(InvalidCursorTag) {
+	error;
+};
+
+def_native(UnknownMethod) {
+	error;
+};
+
+def_native(CapNotSerializable) {
+	error;
+};
+
+def_native(UnknownCap) {
+	error;
+};
+
+def_native(CheckpointFailed) {
+	error;
+};
+
+def_native(CursorTypeMismatch) {
+	error;
+};
+
+def_native(StreamNotSerializable) {
+	error;
+};
+
+def_native(InvalidResource) {
+	error;
+};
+
+def_native(PipeNotSerializable) {
+	error;
+};
+
+def_native(InvalidPipe) {
+	error;
+};
+
+def_native(InvalidRendezvous) {
+	error;
+};
+
+def_native(FrameTooLarge) {
+	error;
+};
+
+def_native(LinkError) {
+	error {
+		nested(Error);
+		nested(CodecFailure);
+		nested(WireError);
+		nested(TrailingBytes);
+		nested(InvalidCursorTag);
+		nested(UnknownMethod);
+		nested(CapNotSerializable);
+		nested(UnknownCap);
+		nested(CheckpointFailed);
+		nested(CursorTypeMismatch);
+		nested(StreamNotSerializable);
+		nested(InvalidResource);
+		nested(PipeNotSerializable);
+		nested(InvalidPipe);
+		nested(InvalidRendezvous);
+		nested(FrameTooLarge);
+	};
+};
 
 @specializer resource
 def_native(resource) {
 	type(Value);
+	throws(LinkError);
 };
 
 @specializer pipe
 def_native(pipe) {
+	throws(LinkError);
 	variant(duplex) {
 		default;
 	};
@@ -17,6 +100,7 @@ def_native(pipe) {
 @specializer iterator
 def_native(iterator) {
 	type(Value);
+	throws(LinkError);
 };
 
 @specializer watch
@@ -31,7 +115,9 @@ def_native(collection) {
 };
 
 @specializer cap
-def_native(cap);
+def_native(cap) {
+	throws(LinkError);
+};
 
 @specializer result
 def_native(bifrostlink_result) {

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use pds2_core::ast::{Attributes, Ident, Item, Path, Value};
 use pds2_core::definition::{Definition, DefinitionUse, ExtraModule, LowerCtx, Lowered};
 use pds2_core::generator::GeneratorOutput;
@@ -297,9 +297,9 @@ pub(crate) fn resolve_plan(
 	for u in all {
 		if u.definition.as_str() == "error" {
 			let data = u.data::<crate::error::ErrorData>()?;
-			let tid = *type_by_path
-				.get(&u.paths[0])
-				.ok_or_else(|| anyhow!("no generated type for error {}", data.full_name))?;
+			let Some(tid) = type_by_path.get(&u.paths[0]).copied() else {
+				continue;
+			};
 			ensure!(
 				!contains_native(types, tid, "iterator"),
 				"error {} cannot contain `iterator`",

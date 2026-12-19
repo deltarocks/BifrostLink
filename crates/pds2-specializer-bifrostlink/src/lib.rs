@@ -104,7 +104,7 @@ fn register_facets(reg: &mut Facets) {
 pub fn register(reg: &mut Registry) {
 	reg.register_definition("service", service::Service);
 	reg.register_definition("interface", service::Interface);
-	reg.register_definition("error", error::ErrorDef);
+	reg.override_definition("error", error::ErrorDef);
 	reg.register_definition("throws", error::ThrowsDef);
 	let library = reg.library("bifrostlink");
 	library.set_prelude(include_str!("../prelude.pds"));

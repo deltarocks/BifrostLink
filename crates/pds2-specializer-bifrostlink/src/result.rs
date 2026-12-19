@@ -92,7 +92,7 @@ impl ResultNative {
 			layout::arm(
 				quote!(_),
 				vec![],
-				quote!(::core::result::Result::Err($(ctx.core.runtime("Error"))::InvalidValue)),
+				quote!(::core::result::Result::Err($(rust::import("crate::pds", "Error"))::from($(rust::import("crate::pds", "NoArmMatched")) {}).into())),
 				2,
 			),
 		];
@@ -190,7 +190,7 @@ impl ResultNative {
 		let (ok, err) = (ok_use.target, err_use.target);
 		let tag = ctx.core.specialization("Tag")?;
 		let (pinput, poutput) = (&ctx.input(), &ctx.output());
-		let perror = &ctx.core.runtime("PdsError");
+		let perror = &ctx.core.runtime("errors");
 		let names = ctx.core.names;
 		let value = |kind: &str, read: js::Tokens| {
 			layout::record_within(
@@ -227,7 +227,7 @@ impl ResultNative {
 					case 1:
 						return $(value("err", ctx.deserialize_call(err_use)));
 					default:
-						throw new $perror("InvalidValue", "result tag");
+						throw new $perror.NoArmMatched.Error();
 				}
 			}
 

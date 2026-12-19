@@ -565,6 +565,12 @@ pub fn lower(
 	}
 	ensure!(!methods.is_empty(), "{kind_label} {name} has no methods");
 	lowered.push(Statement::implied_output(&message_reprs(), &messages));
+	let thrown: Vec<ThrowsEntry> = service_throws
+		.iter()
+		.chain(methods.iter().flat_map(|m| m.throws.iter()))
+		.cloned()
+		.collect();
+	lowered.extend(crate::error::thrown_output(&thrown));
 
 	let full_name = logical_ns
 		.iter()

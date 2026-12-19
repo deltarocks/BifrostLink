@@ -189,7 +189,7 @@ fn client_decodes_a_generic_native_response_through_a_closure() {
 	let module = &out[&PathBuf::from("s/mod.rs")];
 	assert!(
 		squash(module).contains(&squash(
-			"|__input| self::a::response::deserialize_bytes(__input),"
+			"self::a::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)"
 		)),
 		"{module}"
 	);
@@ -435,7 +435,7 @@ fn three_level_errors_and_throws_in_rust_and_ts() {
 	// Rust checks
 	let out = compile(&schema).unwrap();
 	let proto = squash(&out[&PathBuf::from("app/mod.rs")]);
-	assert!(proto.contains(&squash("pub enum Error { AuthDenied(self::AuthDenied), Rpc(::bifrostlink::RpcError), }")), "{}", out[&PathBuf::from("app/mod.rs")]);
+	assert!(proto.contains(&squash("pub enum Error { AuthDenied(self::AuthDenied), Codec(super::BytesError), Rpc(::bifrostlink::RpcError), }")), "{}", out[&PathBuf::from("app/mod.rs")]);
 	assert!(proto.contains(&squash("impl self::AuthDenied { pub const ERROR_ID: u32 =")), "{}", out[&PathBuf::from("app/mod.rs")]);
 	assert!(proto.contains(&squash("f.write_str(\"auth denied\")")), "{}", out[&PathBuf::from("app/mod.rs")]);
 	assert!(proto.contains(&squash("write!(f, \"missing code {}\", &self.code)")), "{}", out[&PathBuf::from("app/mod.rs")]);
@@ -448,7 +448,7 @@ fn three_level_errors_and_throws_in_rust_and_ts() {
 
 	// Files service gets its own enum with AuthDenied + RateLimited + Rpc and From<super::Error>
 	let files = squash(&out[&PathBuf::from("app/files/mod.rs")]);
-	assert!(files.contains(&squash("pub enum Error { AuthDenied(super::AuthDenied), RateLimited(super::RateLimited), Rpc(::bifrostlink::RpcError), }")), "{}", out[&PathBuf::from("app/files/mod.rs")]);
+	assert!(files.contains(&squash("pub enum Error { AuthDenied(super::AuthDenied), RateLimited(super::RateLimited), Codec(super::super::BytesError), Rpc(::bifrostlink::RpcError), }")), "{}", out[&PathBuf::from("app/files/mod.rs")]);
 	assert!(files.contains(&squash("impl ::core::convert::From<super::Error> for Error")), "{}", out[&PathBuf::from("app/files/mod.rs")]);
 
 	// Files::stat inherits Files::Error
@@ -457,7 +457,7 @@ fn three_level_errors_and_throws_in_rust_and_ts() {
 
 	// Files::read gets its own enum with AuthDenied + RateLimited + Missing + Rpc and From<super::Error> + From<super::super::Error>
 	let read = squash(&out[&PathBuf::from("app/files/read/mod.rs")]);
-	assert!(read.contains(&squash("pub enum Error { AuthDenied(super::super::AuthDenied), RateLimited(super::super::RateLimited), Missing(super::super::Missing), Rpc(::bifrostlink::RpcError), }")), "{}", out[&PathBuf::from("app/files/read/mod.rs")]);
+	assert!(read.contains(&squash("pub enum Error { AuthDenied(super::super::AuthDenied), RateLimited(super::super::RateLimited), Missing(super::super::Missing), Codec(super::super::super::BytesError), Rpc(::bifrostlink::RpcError), }")), "{}", out[&PathBuf::from("app/files/read/mod.rs")]);
 	assert!(read.contains(&squash("impl ::core::convert::From<super::Error> for Error")), "{}", out[&PathBuf::from("app/files/read/mod.rs")]);
 	assert!(read.contains(&squash("impl ::core::convert::From<super::super::Error> for Error")), "{}", out[&PathBuf::from("app/files/read/mod.rs")]);
 

@@ -63,6 +63,46 @@ like `resource`.
 (0 for `Ok`, 1 for `Err`) and the value, so a method can answer with an error of
 its own besides the transport error of `Client` calls. It needs the `u8` native.
 
+[#errors]
+== Errors
+
+`error(Name) { ... }`, a definition of `pds2-specializer-bytes`, declares an
+error: a `container` of the fields in its block, which the schema declares or
+imports, that is also a Rust `std::error::Error` and, in TypeScript, has a
+class `Name.Error` to throw and catch. `@display("text {field}")` gives its
+message, `{field:?}` formatting a field with `Debug`; without it the message
+is the name and the fields. It needs no other library: `bifrostlink` adds to
+it what follows.
+
+An error whose block lists other errors, `error(Failure) { nested(Denied);
+nested(Missing); };`, is a parent: it has no fields of its own and is one of
+its nested errors, an `enum Failure { Denied(Denied), Missing(Missing) }`
+converting from each in Rust, and in TypeScript a class the classes of its
+nested errors extend, so `instanceof Failure.Error` catches them all. A nested
+error may itself be a parent. In a `def_native` the same is written
+`error { nested(Denied); nested(Missing); };`, which is what
+`pds2 compile <schema> import-library` writes for a schema's errors: natives
+bound to the types generated for that schema, for other schemas to import.
+
+`throws(A, B as C)` at the top level, in a service or in a request lists the
+errors a request may answer with. A listed error is sent: it is a root like the
+messages, and its TypeScript class extends `BifrostError`. Every error has an
+`ERROR_ID` and an `ERROR_NAME` in Rust.
+
+The `Error` of a protocol, service or request has, besides its listed errors
+and `Rpc`, a `Codec` variant holding the codec error of the schema,
+`BytesError`: what a message of the call failed to encode or decode with.
+The runtime carries it as its own `LinkError`, which generated code converts
+to and from, and the codec error of a schema using `resource`, `pipe`,
+`iterator` or a capability has a `LinkError` variant for the failures of the
+runtime's own encoding.
+
+An error no `throws` lists is thrown by `throw`, see
+xref:generic.adoc[Generic]: its TypeScript class extends `ThrownError` of the
+bytes runtime, and it becomes a variant of the error of every codec that
+reaches the `throw`. With `--crates` such an error is declared outside
+packages, where the codec errors are.
+
 == TypeScript
 
 A service also generates `service.ts` next to its method namespaces, re-exported

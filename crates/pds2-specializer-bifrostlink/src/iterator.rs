@@ -70,11 +70,15 @@ impl IteratorNative {
 		let (pinput, poutput, presult) = (&pinput, &poutput, &presult);
 		Ok(quote! {
 			pub fn $(ctx.func("serialize"))$(ctx.ser_generics())(_0: &Ty, output: &mut $poutput) -> $presult<()>$(ctx.ser_where()) {
-				::bifrostlink::pds::stream::serialize(_0, output, |v, output| $item_ser(v, output))
+				Ok(::bifrostlink::pds::stream::serialize(_0, output, |v, output| {
+					$item_ser(v, output).map_err(::bifrostlink::pds::LinkError::codec)
+				})?)
 			}
 
 			pub fn $(ctx.func("deserialize"))$(ctx.de_generics())$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty>$(ctx.de_where()) {
-				::bifrostlink::pds::stream::deserialize(input, |input| $item_de)
+				Ok(::bifrostlink::pds::stream::deserialize(input, |input| {
+					$item_de.map_err(::bifrostlink::pds::LinkError::codec)
+				})?)
 			}
 
 			pub fn $(ctx.func("size_of"))$(ctx.size_generics())(_0: &Ty$(ctx.size_context())) -> usize$(ctx.size_where()) {

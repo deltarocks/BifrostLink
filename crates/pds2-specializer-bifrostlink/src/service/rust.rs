@@ -96,7 +96,12 @@ pub fn generate(
 		let proto_names = ctx.names_in(&plan.protocol_ns)?;
 		out.push(ExtraModule {
 			namespace: plan.protocol_ns.clone(),
-			tokens: error_enum_tokens(&plan.protocol_errors, &proto_names, &[]),
+			tokens: error_enum_tokens(
+				&plan.protocol_errors,
+				&proto_names,
+				&[],
+				&ctx.item_in(&plan.protocol_ns, &[], "BytesError")?,
+			),
 			file: None,
 		});
 	}
@@ -140,10 +145,19 @@ pub fn generate(
 	Ok(out)
 }
 
+fn ser_fn(serialize: rust::Tokens) -> rust::Tokens {
+	quote!((|__v, __o| $serialize(__v, __o).map_err(::bifrostlink::pds::LinkError::codec)))
+}
+
+fn de_fn(deserialize: rust::Tokens) -> rust::Tokens {
+	quote!((|__i| $deserialize(__i).map_err(::bifrostlink::pds::LinkError::codec)))
+}
+
 fn error_enum_tokens(
 	errors: &[ResolvedError],
 	names: &RustNames,
 	parents: &[(rust::Tokens, &[ResolvedError])],
+	codec: &rust::Tokens,
 ) -> rust::Tokens {
 	let variant_defs: Vec<rust::Tokens> = errors
 		.iter()
@@ -200,6 +214,7 @@ fn error_enum_tokens(
 					fn from(__e: $parent_ty) -> Self {
 						match __e {
 							$(for a in arms join ($['\r']) => $a)
+							$parent_ty::Codec(__e) => Self::Codec(__e),
 							$parent_ty::Rpc(__e) => Self::Rpc(__e),
 						}
 					}
@@ -213,7 +228,7 @@ fn error_enum_tokens(
 		.map(|e| {
 			let var = e.variant.as_str();
 			let ty = names.ty(e.type_id);
-			let ser = names.serialize(e.type_id);
+			let ser = ser_fn(names.serialize(e.type_id));
 			quote! {
 				Self::$var(__e) => ::bifrostlink::pds::HandlerError::thrown(
 					$(&ty)::ERROR_ID,
@@ -240,7 +255,7 @@ fn error_enum_tokens(
 			.map(|e| {
 				let var = e.variant.as_str();
 				let ty = names.ty(e.type_id);
-				let de = names.deserialize(e.type_id);
+				let de = de_fn(names.deserialize(e.type_id));
 				quote! {
 					$ty::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| $de(__input)) {
 						::core::result::Result::Ok(__e) => Self::$var(__e),
@@ -269,6 +284,7 @@ fn error_enum_tokens(
 			#[derive(Debug)]
 			pub enum Error {
 				$(for v in variant_defs join ($['\r']) => $v)
+				Codec($codec),
 				Rpc(::bifrostlink::RpcError),
 			}
 		},
@@ -277,6 +293,7 @@ fn error_enum_tokens(
 				fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
 					match self {
 						$(for a in display_arms join ($['\r']) => $a)
+						Self::Codec(__e) => ::core::fmt::Display::fmt(__e, f),
 						Self::Rpc(__e) => ::core::fmt::Display::fmt(__e, f),
 					}
 				}
@@ -287,6 +304,7 @@ fn error_enum_tokens(
 				fn source(&self) -> ::core::option::Option<&(dyn ::core::error::Error + 'static)> {
 					match self {
 						$(for a in source_arms join ($['\r']) => $a)
+						Self::Codec(__e) => ::core::option::Option::Some(__e),
 						Self::Rpc(__e) => ::core::error::Error::source(__e),
 					}
 				}
@@ -297,7 +315,16 @@ fn error_enum_tokens(
 	blocks.push(quote! {
 		impl ::core::convert::From<::bifrostlink::RpcError> for Error {
 			fn from(__e: ::bifrostlink::RpcError) -> Self {
-				Self::Rpc(__e)
+				match ::bifrostlink::pds::codec_error::<$codec>(__e) {
+					::core::result::Result::Ok(__e) => Self::Codec(__e),
+					::core::result::Result::Err(__e) => Self::Rpc(__e),
+				}
+			}
+		}
+
+		impl ::core::convert::From<$codec> for Error {
+			fn from(__e: $codec) -> Self {
+				Self::Codec(__e)
 			}
 		}
 	});
@@ -308,6 +335,9 @@ fn error_enum_tokens(
 			pub fn __into_wire(self) -> ::bifrostlink::pds::HandlerError {
 				match self {
 					$(for a in into_wire_arms join ($['\r']) => $a)
+					Self::Codec(__e) => ::bifrostlink::pds::HandlerError::Rpc(::bifrostlink::RpcError::Encode(
+						::bifrostlink::pds::LinkError::codec(__e),
+					)),
 					Self::Rpc(__e) => ::bifrostlink::pds::HandlerError::Rpc(__e),
 				}
 			}
@@ -389,7 +419,7 @@ fn pipeline_build_expr(
 			}
 		}
 		PipelineShape::DirectStream { item_type } => {
-			let de = names.deserialize(*item_type);
+			let de = de_fn(names.deserialize(*item_type));
 			let elems: Vec<rust::Tokens> = path.iter().map(|i| quote!($(i.to_string())u32)).collect();
 			quote! {
 				::bifrostlink::Stream::__from_promised_handle(
@@ -518,8 +548,8 @@ fn method(
 					);
 					Some(TypeCodec {
 						ty: names.ty(id),
-						serialize: names.serialize(id),
-						deserialize: names.deserialize(id),
+						serialize: ser_fn(names.serialize(id)),
+						deserialize: de_fn(names.deserialize(id)),
 					})
 				}
 				_ => None,
@@ -534,8 +564,8 @@ fn method(
 					);
 					Some(TypeCodec {
 						ty: names.ty(id),
-						serialize: names.serialize(id),
-						deserialize: names.deserialize(id),
+						serialize: ser_fn(names.serialize(id)),
+						deserialize: de_fn(names.deserialize(id)),
 					})
 				}
 				_ => None,
@@ -568,8 +598,8 @@ fn method(
 			};
 			Ok(Response {
 				ty: names.ty(id),
-				serialize: names.serialize(id),
-				deserialize: names.deserialize(id),
+				serialize: ser_fn(names.serialize(id)),
+				deserialize: de_fn(names.deserialize(id)),
 				pipeline,
 			})
 		})
@@ -625,8 +655,8 @@ fn method(
 		kind: m.kind.clone(),
 		stream: gen_stream,
 		request: names.ty(request),
-		serialize: names.serialize(request),
-		deserialize: names.deserialize(request),
+		serialize: ser_fn(names.serialize(request)),
+		deserialize: de_fn(names.deserialize(request)),
 		params,
 		response,
 		error_ty,
@@ -661,8 +691,14 @@ fn service(
 
 	// Service-level Error enum or type alias to protocol::Error.
 	let proto_error_ty = ctx.item_in(service_ns, protocol_ns, "Error")?;
+	let codec_error = ctx.item_in(service_ns, &[], "BytesError")?;
 	let service_error = if rs.own_enum {
-		error_enum_tokens(&rs.errors, &names, &[(proto_error_ty, protocol_errors)])
+		error_enum_tokens(
+			&rs.errors,
+			&names,
+			&[(proto_error_ty, protocol_errors)],
+			&codec_error,
+		)
 	} else {
 		quote!(pub type Error = $proto_error_ty;)
 	};
@@ -798,8 +834,14 @@ fn interface(
 
 	// Interface-level Error enum or type alias to protocol::Error.
 	let proto_error_ty = ctx.item_in(iface_ns, protocol_ns, "Error")?;
+	let codec_error = ctx.item_in(iface_ns, &[], "BytesError")?;
 	let iface_error = if rs.own_enum {
-		error_enum_tokens(&rs.errors, &names, &[(proto_error_ty, protocol_errors)])
+		error_enum_tokens(
+			&rs.errors,
+			&names,
+			&[(proto_error_ty, protocol_errors)],
+			&codec_error,
+		)
 	} else {
 		quote!(pub type Error = $proto_error_ty;)
 	};
@@ -1106,7 +1148,12 @@ fn method_error_tokens(
 		let proto_ty = ctx.item_in(method_ns, protocol_ns, "Error")?;
 		parents.push((proto_ty, protocol_errors));
 	}
-	Ok(error_enum_tokens(&rm.errors, &m_names, &parents))
+	Ok(error_enum_tokens(
+		&rm.errors,
+		&m_names,
+		&parents,
+		&ctx.item_in(method_ns, &[], "BytesError")?,
+	))
 }
 
 fn params(g: &Gen, receiver: Vec<rust::Tokens>) -> Vec<rust::Tokens> {
@@ -1417,7 +1464,7 @@ fn registration(g: &Gen, names: &RustNames) -> rust::Tokens {
 						let (__after, $record) = __call.decode(|__input| {
 							let __after = ::bifrostlink::pds::decode_opt_cursor(__input, |__input| $(&cur.deserialize)(__input))?;
 							let __req = $deserialize(__input)?;
-							::core::result::Result::Ok((__after, __req))
+							::bifrostlink::pds::LinkResult::<_>::Ok((__after, __req))
 						})?;
 					}
 				}
@@ -1540,7 +1587,7 @@ fn interface_dispatch_request_arm(g: &Gen, names: &RustNames) -> rust::Tokens {
 			let (__after, $record) = __call.decode(|__input| {
 				let __after = ::bifrostlink::pds::decode_opt_cursor(__input, |__input| $(&cur.deserialize)(__input))?;
 				let __req = $deserialize(__input)?;
-				::core::result::Result::Ok((__after, __req))
+				::bifrostlink::pds::LinkResult::<_>::Ok((__after, __req))
 			})?;
 		},
 		None => quote!(let $record = __call.decode($deserialize)?;),

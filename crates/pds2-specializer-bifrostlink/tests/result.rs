@@ -53,7 +53,7 @@ fn result_is_a_std_result() {
 		.find(|(path, _)| path.to_string_lossy().starts_with("result"))
 		.map(|(_, v)| v)
 		.expect("result module");
-	assert!(result.contains("InvalidValue"), "{result}");
+	assert!(result.contains("NoArmMatched"), "{result}");
 }
 
 #[test]

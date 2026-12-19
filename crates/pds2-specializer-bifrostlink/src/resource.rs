@@ -89,7 +89,7 @@ impl ResourceNative {
 			pub fn $(ctx.func("deserialize"))$(ctx.de_generics())$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty>$(ctx.de_where()) {
 				let id = ::bifrostlink::pds::resource::read_id(input)?;
 				let payload = $read;
-				::bifrostlink::pds::resource::adopt(input, id, payload)
+				Ok(::bifrostlink::pds::resource::adopt(input, id, payload)?)
 			}
 
 			pub fn $(ctx.func("size_of"))$(ctx.size_generics())(_0: &Ty$(ctx.size_context())) -> usize$(ctx.size_where()) {

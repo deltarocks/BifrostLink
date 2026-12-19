@@ -104,11 +104,11 @@ impl PipeNative {
 		let (pinput, poutput, presult) = (&pinput, &poutput, &presult);
 		Ok(quote! {
 			pub fn $(ctx.func("serialize"))$(ctx.ser_generics())(_0: &Ty, output: &mut $poutput) -> $presult<()>$(ctx.ser_where()) {
-				::bifrostlink::pds::$module::serialize(_0, output)
+				Ok(::bifrostlink::pds::$module::serialize(_0, output)?)
 			}
 
 			pub fn $(ctx.func("deserialize"))$(ctx.de_generics())$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty>$(ctx.de_where()) {
-				::bifrostlink::pds::$module::deserialize(input)
+				Ok(::bifrostlink::pds::$module::deserialize(input)?)
 			}
 
 			pub fn $(ctx.func("size_of"))$(ctx.size_generics())(_0: &Ty$(ctx.size_context())) -> usize$(ctx.size_where()) {
