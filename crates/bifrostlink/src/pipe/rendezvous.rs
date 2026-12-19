@@ -10,8 +10,8 @@ pub(crate) type Token = [u8; 16];
 
 const LOST_GRANT_GRACE: Duration = Duration::from_secs(120);
 
-pub(crate) fn token(bytes: &[u8]) -> pds::Result<Token> {
-	bytes.try_into().map_err(|_| pds::Error::InvalidValue)
+pub(crate) fn token(bytes: &[u8]) -> pds::LinkResult<Token> {
+	bytes.try_into().map_err(|_| pds::LinkError::from(crate::pds::InvalidRendezvous {}))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,12 +30,12 @@ impl<A: AddressT> Ticket<A> {
 		out
 	}
 
-	pub(crate) fn decode(bytes: &[u8]) -> pds::Result<Self> {
-		let (head, rendezvous) = bytes.split_at_checked(17).ok_or(pds::Error::InvalidValue)?;
+	pub(crate) fn decode(bytes: &[u8]) -> pds::LinkResult<Self> {
+		let (head, rendezvous) = bytes.split_at_checked(17).ok_or(pds::LinkError::from(crate::pds::InvalidRendezvous {}))?;
 		let offerer = match head[0] {
 			0 => false,
 			1 => true,
-			_ => return Err(pds::Error::InvalidValue),
+			_ => return Err(pds::LinkError::from(crate::pds::InvalidRendezvous {})),
 		};
 		Ok(Self {
 			rendezvous: decode_address(rendezvous)?,

@@ -1,4 +1,6 @@
-import { Input, Output, PdsError } from '@deltarocks/pds-bytes-runtime';
+import * as linkErrors from './errors/mod.ts';
+import { errors } from '@deltarocks/pds-bytes-runtime';
+import { Input, Output } from '@deltarocks/pds-bytes-runtime';
 import * as CarrierFrame from './generated/CarrierFrame.ts';
 
 const EMPTY = new Uint8Array(0);
@@ -162,7 +164,7 @@ export class ByteReader {
 				this.#chunk = this.#chunk.subarray(firstInput.offset);
 				return decoded;
 			} catch (e) {
-				if (!(e instanceof PdsError) || e.kind !== 'NotEnoughData') {
+				if (!(e instanceof errors.NotEnoughData.Error)) {
 					throw e;
 				}
 				const needed = inputNeeded(firstInput);
@@ -170,7 +172,7 @@ export class ByteReader {
 					needed - firstInput.offset > maxBytes ||
 					this.#chunk.length >= maxBytes + 16
 				) {
-					throw new PdsError('InvalidValue', 'frame too large');
+					throw new linkErrors.FrameTooLarge.Error();
 				}
 				// Frame straddles chunk boundaries: accumulate into a fresh growable
 				// buffer so previously yielded subarrays are never mutated.
@@ -206,8 +208,7 @@ export class ByteReader {
 						return decoded;
 					} catch (inner) {
 						if (
-							!(inner instanceof PdsError) ||
-							inner.kind !== 'NotEnoughData'
+							!(inner instanceof errors.NotEnoughData.Error)
 						) {
 							throw inner;
 						}
@@ -216,7 +217,7 @@ export class ByteReader {
 							innerNeeded - input.offset > maxBytes ||
 							len >= maxBytes + 16
 						) {
-							throw new PdsError('InvalidValue', 'frame too large');
+							throw new linkErrors.FrameTooLarge.Error();
 						}
 					}
 				}
@@ -255,10 +256,10 @@ export async function readFrame(
 			MAX_FRAME_BYTES,
 		);
 	} catch (e) {
-		if (e instanceof PdsError && e.kind === 'TooLargeInteger') {
+		if (e instanceof errors.IntegerOverflow.Error) {
 			throw new Error('frame length overflow');
 		}
-		if (e instanceof PdsError && e.message.includes('frame too large')) {
+		if (e instanceof linkErrors.FrameTooLarge.Error) {
 			throw new Error('frame too large');
 		}
 		throw e;

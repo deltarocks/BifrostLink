@@ -85,23 +85,23 @@ impl EncodeContext {
 		self.owner_cap
 	}
 
-	pub(crate) fn encode(
+	pub(crate) fn encode<X: Into<pds::LinkError>>(
 		self,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
-	) -> (pds::Result<Vec<u8>>, Collected) {
+		serialize: impl FnOnce(&mut EncodeOutput) -> Result<(), X>,
+	) -> (pds::LinkResult<Vec<u8>>, Collected) {
 		let mut output = pds::Output::with_sink(self);
-		let result = serialize(&mut output);
+		let result = serialize(&mut output).map_err(Into::into);
 		let collected = output.sink_mut().collect();
 		(result.map(|()| output.into_inner()), collected)
 	}
 
-	pub(crate) fn sub_encode(
+	pub(crate) fn sub_encode<X: Into<pds::LinkError>>(
 		&mut self,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
-	) -> pds::Result<Vec<u8>> {
+		serialize: impl FnOnce(&mut EncodeOutput) -> Result<(), X>,
+	) -> pds::LinkResult<Vec<u8>> {
 		let owned = std::mem::replace(self, Self::local());
 		let mut sub = pds::Output::with_sink(owned);
-		let res = serialize(&mut sub);
+		let res = serialize(&mut sub).map_err(Into::into);
 		*self = std::mem::replace(sub.sink_mut(), Self::local());
 		res.map(|()| sub.into_inner())
 	}
@@ -189,18 +189,18 @@ impl DecodeContext {
 		Self(DecodeMode::Local(caps.into()))
 	}
 
-	pub(crate) fn decode<T>(
+	pub(crate) fn decode<T, X: Into<pds::LinkError>>(
 		self,
 		body: &Bytes,
-		decode: impl FnOnce(&mut DecodeInput) -> pds::Result<T>,
-	) -> pds::Result<T> {
+		decode: impl FnOnce(&mut DecodeInput) -> Result<T, X>,
+	) -> pds::LinkResult<T> {
 		let mut input = pds::Input::over(DecodeBytes {
 			bytes: body.clone(),
 			context: self,
 		});
-		let value = decode(&mut input)?;
+		let value = decode(&mut input).map_err(Into::into)?;
 		if input.remaining() != 0 {
-			return Err(pds::Error::InvalidValue);
+			return Err(pds::LinkError::from(crate::pds::TrailingBytes {}));
 		}
 		Ok(value)
 	}

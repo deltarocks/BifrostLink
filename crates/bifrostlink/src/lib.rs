@@ -1,5 +1,8 @@
 extern crate self as bifrostlink;
 
+#[allow(unused, clippy::all)]
+mod errors;
+mod link_error;
 mod port;
 use std::{fmt, hash::Hash, sync::Arc};
 
@@ -60,6 +63,14 @@ pub mod pds {
 	pub use pds_bytes_runtime::*;
 
 	pub use bytes::Bytes;
+
+	pub use crate::errors::{
+		CapNotSerializable, CheckpointFailed, CursorTypeMismatch, InvalidCursorTag, InvalidPipe,
+		FrameTooLarge, InvalidRendezvous, InvalidResource, LinkError, PipeNotSerializable,
+		StreamNotSerializable,
+		TrailingBytes, UnknownCap, UnknownMethod,
+	};
+	pub use crate::link_error::{AnyCodecError, CodecFailure, LinkResult, WireError, codec_error};
 	pub use futures::future::BoxFuture;
 
 	pub use crate::cap::{
@@ -86,6 +97,7 @@ pub mod pds_native;
 	dead_code,
 	non_camel_case_types,
 	non_snake_case,
+	unreachable_patterns,
 	unused_imports,
 	unused_parens,
 	unused_variables,
@@ -157,30 +169,30 @@ pub(crate) fn encode_address<A: AddressT>(address: &A) -> Vec<u8> {
 	output.into_inner()
 }
 
-pub(crate) fn decode_body<'i, T>(
+pub(crate) fn decode_body<'i, T, X: Into<pds::LinkError>>(
 	body: &'i [u8],
-	decode: impl FnOnce(&mut pds::Input<'i>) -> pds::Result<T>,
-) -> pds::Result<T> {
+	decode: impl FnOnce(&mut pds::Input<'i>) -> Result<T, X>,
+) -> pds::LinkResult<T> {
 	let mut input = pds::Input::new(body);
-	let value = decode(&mut input)?;
+	let value = decode(&mut input).map_err(Into::into)?;
 	if input.remaining() != 0 {
-		return Err(pds::Error::InvalidValue);
+		return Err(pds::LinkError::from(crate::pds::TrailingBytes {}));
 	}
 	Ok(value)
 }
 
-pub(crate) fn decode_shared<T>(
+pub(crate) fn decode_shared<T, X: Into<pds::LinkError>>(
 	body: &bytes::Bytes,
-	decode: impl FnOnce(&mut pds::BytesInput) -> pds::Result<T>,
-) -> pds::Result<T> {
+	decode: impl FnOnce(&mut pds::BytesInput) -> Result<T, X>,
+) -> pds::LinkResult<T> {
 	let mut input = pds::BytesInput::over(body.clone());
-	let value = decode(&mut input)?;
+	let value = decode(&mut input).map_err(Into::into)?;
 	if input.remaining() != 0 {
-		return Err(pds::Error::InvalidValue);
+		return Err(pds::LinkError::from(crate::pds::TrailingBytes {}));
 	}
 	Ok(value)
 }
 
-pub(crate) fn decode_address<A: AddressT>(bytes: &[u8]) -> pds::Result<A> {
+pub(crate) fn decode_address<A: AddressT>(bytes: &[u8]) -> pds::LinkResult<A> {
 	decode_body(bytes, A::decode)
 }

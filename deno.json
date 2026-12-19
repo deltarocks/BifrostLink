@@ -15,6 +15,7 @@
 		"useTabs": true,
 		"singleQuote": true,
 		"exclude": [
+			"ts/bifrostlink/errors",
 			"ts/bifrostlink/generated",
 			"ts/bifrostlink/testing/generated",
 			"ts/bifrostlink/examples/workoholic/generated"
@@ -22,6 +23,7 @@
 	},
 	"lint": {
 		"exclude": [
+			"ts/bifrostlink/errors",
 			"ts/bifrostlink/generated",
 			"ts/bifrostlink/testing/generated",
 			"ts/bifrostlink/examples/workoholic/generated"

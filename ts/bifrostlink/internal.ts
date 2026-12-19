@@ -1,4 +1,5 @@
-import { Input, Output, PdsError } from '@deltarocks/pds-bytes-runtime';
+import * as linkErrors from './errors/mod.ts';
+import { Input, Output } from '@deltarocks/pds-bytes-runtime';
 import * as add_forwarded from './generated/bifrostlink/Internal/add_forwarded/Request.ts';
 import * as cancel_request from './generated/bifrostlink/Internal/cancel_request/Request.ts';
 import * as cap_release from './generated/bifrostlink/Internal/cap_release/Request.ts';
@@ -51,7 +52,7 @@ export function decodeBody<T>(
 	const input = new Input(body);
 	const value = deserialize(input);
 	if (input.remaining() !== 0) {
-		throw new PdsError('InvalidValue', 'trailing bytes');
+		throw new linkErrors.TrailingBytes.Error();
 	}
 	return value;
 }
@@ -618,6 +619,6 @@ export function decode(m: number, body: Uint8Array): Incoming {
 			return { kind: 'finish_promise', rid: r.rid };
 		}
 		default:
-			throw new PdsError('InvalidValue', `unknown internal method ${m}`);
+			throw new linkErrors.UnknownMethod.Error();
 	}
 }

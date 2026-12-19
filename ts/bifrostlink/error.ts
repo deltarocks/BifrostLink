@@ -1,4 +1,5 @@
-import { Input, Output, PdsError } from '@deltarocks/pds-bytes-runtime';
+import * as linkErrors from './errors/mod.ts';
+import { Input, Output } from '@deltarocks/pds-bytes-runtime';
 import type * as RpcFailure from './generated/RpcFailure.ts';
 import type * as WireError from './generated/WireError.ts';
 
@@ -240,7 +241,7 @@ export function wireErrorToError(
 			const input = new Input(body);
 			const err = decoder(input);
 			if (input.remaining() !== 0) {
-				throw new PdsError('InvalidValue', 'trailing bytes');
+				throw new linkErrors.TrailingBytes.Error();
 			}
 			return err;
 		} catch (cause) {

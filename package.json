@@ -10,5 +10,9 @@
 	},
 	"devDependencies": {
 		"@deltarocks/raphus": "^0.1.1"
+	},
+	"dependencies": {
+		"@deltarocks/pds-bits-runtime": "link:../../Projects/deltarocks/pds2/ts/pds-bits-runtime",
+		"@deltarocks/pds-bytes-runtime": "link:../../Projects/deltarocks/pds2/ts/pds-bytes-runtime"
 	}
 }

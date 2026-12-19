@@ -48,10 +48,10 @@ pub enum RpcError {
 	Expired,
 	/// Local serialization of the request failed.
 	#[error("encode error: {0}")]
-	Encode(#[source] pds::Error),
+	Encode(#[source] pds::LinkError),
 	/// Local deserialization of the response failed.
 	#[error("decode error: {0}")]
-	Decode(#[source] pds::Error),
+	Decode(#[source] pds::LinkError),
 	/// The remote peer threw a typed error whose ID is not known to this client's schema.
 	#[error("unknown remote error {name} ({id:#010x}): {message}")]
 	UnknownError {
@@ -115,7 +115,7 @@ impl HandlerError {
 		id: u32,
 		name: &'static str,
 		err: &T,
-		encode: impl FnOnce(&T, &mut pds::Output) -> pds::Result<()>,
+		encode: impl FnOnce(&T, &mut pds::Output) -> pds::LinkResult<()>,
 	) -> Self {
 		let mut output = pds::Output::new();
 		match encode(err, &mut output) {
@@ -286,7 +286,7 @@ pub(crate) fn wire_error_revoked(reason: impl Into<String>) -> generated::WireEr
 #[doc(hidden)]
 pub fn decode_error<T>(
 	body: &[u8],
-	decode: impl FnOnce(&mut pds::BytesInput) -> pds::Result<T>,
+	decode: impl FnOnce(&mut pds::BytesInput) -> pds::LinkResult<T>,
 ) -> Result<T, ()> {
 	crate::decode_shared(&bytes::Bytes::copy_from_slice(body), decode).map_err(|_| ())
 }

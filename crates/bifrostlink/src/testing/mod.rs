@@ -24,6 +24,7 @@ use crate::{PipeCarrier, WeakRpc};
 	dead_code,
 	non_camel_case_types,
 	non_snake_case,
+	unreachable_patterns,
 	unused_imports,
 	unused_parens,
 	unused_variables,
@@ -43,7 +44,7 @@ impl AddressT for u32 {
 		Ok(())
 	}
 	fn decode(input: &mut pds::Input<'_>) -> pds::Result<Self> {
-		u32::try_from(read_varint(input)?).map_err(|_| pds::Error::TooLargeInteger)
+		u32::try_from(read_varint(input)?).map_err(|_| pds::Error::from(pds::IntegerOverflow {}))
 	}
 }
 

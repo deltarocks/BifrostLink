@@ -1,4 +1,4 @@
-import { PdsError } from '@deltarocks/pds-bytes-runtime';
+import * as linkErrors from '../errors/mod.ts';
 import type * as PipeHandle from '../generated/PipeHandle.ts';
 import type { Ty as ResourceId } from '../generated/ResourceId.ts';
 import { type Key, keyOf } from '../key.ts';
@@ -23,7 +23,7 @@ export function encodeTicket(ticket: Ticket): Uint8Array {
 
 export function decodeTicket(bytes: Uint8Array): Ticket {
 	if (bytes.length < 1 + TOKEN_BYTES || bytes[0] > 1) {
-		throw new PdsError('InvalidValue', 'malformed pipe end ticket');
+		throw new linkErrors.InvalidRendezvous.Error();
 	}
 	return {
 		offerer: bytes[0] === 1,
@@ -34,7 +34,7 @@ export function decodeTicket(bytes: Uint8Array): Ticket {
 
 export function checkToken(token: Uint8Array): Uint8Array {
 	if (token.length !== TOKEN_BYTES) {
-		throw new PdsError('InvalidValue', 'malformed pipe end token');
+		throw new linkErrors.InvalidRendezvous.Error();
 	}
 	return token;
 }

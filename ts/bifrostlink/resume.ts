@@ -1,4 +1,5 @@
-import { Input, type Output, PdsError } from '@deltarocks/pds-bytes-runtime';
+import * as linkErrors from './errors/mod.ts';
+import { Input, type Output } from '@deltarocks/pds-bytes-runtime';
 import * as pdsU8 from './generated/u8.ts';
 import { type ErrorDecoder, RpcError } from './error.ts';
 import type { Stream, StreamOptions } from './stream_cap.ts';
@@ -45,7 +46,7 @@ export function decodeOptCursor<C>(
 	if (tag === 1) {
 		return deserialize(input);
 	}
-	throw new PdsError('InvalidValue', `invalid optional cursor tag ${tag}`);
+	throw new linkErrors.InvalidCursorTag.Error();
 }
 
 export function decodeCursor<C>(
@@ -55,7 +56,7 @@ export function decodeCursor<C>(
 	const input = new Input(bytes);
 	const value = deserialize(input);
 	if (input.remaining() !== 0) {
-		throw new PdsError('InvalidValue', 'trailing bytes in cursor');
+		throw new linkErrors.TrailingBytes.Error();
 	}
 	return value;
 }

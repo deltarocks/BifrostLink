@@ -1,4 +1,4 @@
-import { PdsError } from '@deltarocks/pds-bytes-runtime';
+import * as linkErrors from '../errors/mod.ts';
 import * as PipeHandle from '../generated/PipeHandle.ts';
 import { log } from '../log.ts';
 import type { DecodeInput, EncodeOutput, ResourceId } from '../resource.ts';
@@ -258,21 +258,15 @@ export class Pipe {
 	static serialize(pipe: Pipe, output: EncodeOutput): void {
 		const state = pipe.#state;
 		if (state.kind === 'received') {
-			throw new PdsError('InvalidValue', 'a received pipe can not be sent on');
+			throw new linkErrors.PipeNotSerializable.Error();
 		}
 		const destination = output.destination;
 		if (destination === null) {
-			throw new PdsError(
-				'InvalidValue',
-				'a pipe can only be serialized inside a bifrostlink message',
-			);
+			throw new linkErrors.PipeNotSerializable.Error();
 		}
 		if (state.kind === 'end') {
 			if (!state.armed) {
-				throw new PdsError(
-					'InvalidValue',
-					'pipe end already sent or connected',
-				);
+				throw new linkErrors.PipeNotSerializable.Error();
 			}
 			state.armed = false;
 			pipe.#rearm();
@@ -281,13 +275,10 @@ export class Pipe {
 			return;
 		}
 		if (!sameBytes(destination, state.to)) {
-			throw new PdsError(
-				'InvalidValue',
-				'a pipe can only be sent to the peer it was offered to',
-			);
+			throw new linkErrors.PipeNotSerializable.Error();
 		}
 		if (state.forget === null) {
-			throw new PdsError('InvalidValue', 'pipe already sent');
+			throw new linkErrors.PipeNotSerializable.Error();
 		}
 		state.forget = null;
 		pipe.#rearm();

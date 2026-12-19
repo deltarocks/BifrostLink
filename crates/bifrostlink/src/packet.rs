@@ -179,7 +179,7 @@ pub(crate) fn response_lane(
 	}
 }
 
-pub(crate) fn decode(message: &[u8]) -> pds::Result<HeaderBody<'_>> {
+pub(crate) fn decode(message: &[u8]) -> pds::LinkResult<HeaderBody<'_>> {
 	decode_body(message, |input| header::deserialize(input)).map(|h| h.body)
 }
 
@@ -197,7 +197,7 @@ pub(crate) struct Slots {
 	receiver: usize,
 }
 
-pub(crate) fn slots(message: &[u8]) -> pds::Result<Slots> {
+pub(crate) fn slots(message: &[u8]) -> pds::LinkResult<Slots> {
 	let (sender, receiver) = match decode(message)? {
 		HeaderBody::Request(request) => (request.sender, request.receiver),
 		HeaderBody::Response(response) => (response.from, response.to),

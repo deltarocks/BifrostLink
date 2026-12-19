@@ -51,10 +51,10 @@ impl ReconnectWaiter {
 pub fn encode_opt_cursor<C>(
 	cursor: Option<&C>,
 	output: &mut EncodeOutput,
-	encode: impl FnOnce(&C, &mut EncodeOutput) -> pds::Result<()>,
-) -> pds::Result<()> {
+	encode: impl FnOnce(&C, &mut EncodeOutput) -> pds::LinkResult<()>,
+) -> pds::LinkResult<()> {
 	match cursor {
-		None => crate::generated::u8::serialize(&0u8, output),
+		None => crate::generated::u8::serialize(&0u8, output).map_err(Into::into),
 		Some(c) => {
 			crate::generated::u8::serialize(&1u8, output)?;
 			encode(c, output)
@@ -65,21 +65,21 @@ pub fn encode_opt_cursor<C>(
 #[doc(hidden)]
 pub fn decode_opt_cursor<C>(
 	input: &mut DecodeInput,
-	decode: impl FnOnce(&mut DecodeInput) -> pds::Result<C>,
-) -> pds::Result<Option<C>> {
+	decode: impl FnOnce(&mut DecodeInput) -> pds::LinkResult<C>,
+) -> pds::LinkResult<Option<C>> {
 	let tag = crate::generated::u8::deserialize(input)?;
 	match tag {
 		0 => Ok(None),
 		1 => Ok(Some(decode(input)?)),
-		_ => Err(pds::Error::InvalidValue),
+		_ => Err(pds::LinkError::from(crate::pds::InvalidCursorTag {})),
 	}
 }
 
 #[doc(hidden)]
 pub fn decode_cursor<C>(
 	bytes: &Bytes,
-	decode: impl FnOnce(&mut DecodeInput) -> pds::Result<C>,
-) -> pds::Result<C> {
+	decode: impl FnOnce(&mut DecodeInput) -> pds::LinkResult<C>,
+) -> pds::LinkResult<C> {
 	crate::context::DecodeContext::local(&[]).decode(bytes, decode)
 }
 
@@ -88,7 +88,7 @@ pub fn decode_cursor<C>(
 // ---------------------------------------------------------------------------
 
 type CursorOpenFn<T, C, E> = Box<dyn Fn(Option<&C>, u32) -> Stream<(C, T), E> + Send>;
-type CursorDecodeFn<C> = fn(&Bytes) -> pds::Result<C>;
+type CursorDecodeFn<C> = fn(&Bytes) -> pds::LinkResult<C>;
 type ResyncCallback = Box<dyn FnMut() + Send>;
 
 /// Auto-resuming cursor stream generated for `=> iterator(resume: C) => T`.

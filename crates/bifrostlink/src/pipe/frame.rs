@@ -9,7 +9,7 @@ pub(crate) fn encode(frame: &PipeFrame) -> Bytes {
 	output.into_inner().into()
 }
 
-pub(crate) fn decode(bytes: &Bytes) -> pds::Result<PipeFrame> {
+pub(crate) fn decode(bytes: &Bytes) -> pds::LinkResult<PipeFrame> {
 	crate::decode_shared(bytes, pipe_frame::deserialize)
 }
 

@@ -429,7 +429,7 @@ pub mod wire {
 		CollectionEntry as WireEntry, CollectionFrame as WireFrame,
 		collection_frame as wire_frame,
 	};
-	use crate::pds::Result;
+	use crate::pds::LinkResult as Result;
 
 	pub fn serialize_frame<K, V>(
 		frame: &CollectionFrame<K, V>,
@@ -468,7 +468,7 @@ pub mod wire {
 				WireFrame::Remove(key)
 			}
 		};
-		wire_frame::serialize_bytes(&wire, output)
+		wire_frame::serialize_bytes(&wire, output).map_err(Into::into)
 	}
 
 	pub fn deserialize_frame<K, V>(

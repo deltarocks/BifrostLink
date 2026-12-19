@@ -792,7 +792,7 @@ impl Encoded {
 
 fn encode_with_peer(
 	peer: &Arc<dyn DynPeer>,
-	serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+	serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
 ) -> Result<Encoded, RpcError> {
 	let (body, collected) = EncodeContext::peer(peer.clone()).encode(serialize);
 	match body {
@@ -828,9 +828,9 @@ pub struct Call<C: Config> {
 	track_promise: TrackPromise,
 }
 impl<C: Config> Call<C> {
-	pub fn decode<T>(
+	pub fn decode<T, X: Into<pds::LinkError>>(
 		&self,
-		deserialize: impl FnOnce(&mut DecodeInput) -> pds::Result<T>,
+		deserialize: impl FnOnce(&mut DecodeInput) -> Result<T, X>,
 	) -> Result<T, HandlerError> {
 		DecodeContext::peer(self.peer.clone())
 			.decode(&self.body, deserialize)
@@ -841,13 +841,13 @@ impl<C: Config> Call<C> {
 	}
 	pub fn encode(
 		&self,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
 	) -> Result<Encoded, HandlerError> {
 		encode_with_peer(&self.peer, serialize).map_err(HandlerError::Rpc)
 	}
 	pub fn encode_promise(
 		&self,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
 		collect: impl FnOnce(&mut Vec<(Vec<u32>, CapHandle)>),
 	) -> Result<Encoded, HandlerError> {
 		let mut encoded = self.encode(serialize)?;
@@ -3716,8 +3716,8 @@ impl<C: Config> Remote<C> {
 		service: u32,
 		method: u32,
 		bulk: bool,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
-		deserialize: impl FnOnce(&mut DecodeInput) -> pds::Result<T>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
+		deserialize: impl FnOnce(&mut DecodeInput) -> pds::LinkResult<T>,
 		decode_err: impl FnOnce(u32, String, String, Bytes) -> E,
 	) -> Result<T, E> {
 		let peer = self.peer_dyn();
@@ -3748,8 +3748,8 @@ impl<C: Config> Remote<C> {
 		&self,
 		service: u32,
 		method: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
-		deserialize: impl FnOnce(&mut DecodeInput) -> pds::Result<T>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
+		deserialize: impl FnOnce(&mut DecodeInput) -> pds::LinkResult<T>,
 		decode_err: impl FnOnce(u32, String, String, Bytes) -> E,
 	) -> Result<T, E> {
 		self.request_inner(service, method, false, serialize, deserialize, decode_err)
@@ -3761,8 +3761,8 @@ impl<C: Config> Remote<C> {
 		&self,
 		service: u32,
 		method: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
-		deserialize: impl FnOnce(&mut DecodeInput) -> pds::Result<T>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
+		deserialize: impl FnOnce(&mut DecodeInput) -> pds::LinkResult<T>,
 		decode_err: impl FnOnce(u32, String, String, Bytes) -> E,
 	) -> Result<T, E> {
 		self.request_inner(service, method, true, serialize, deserialize, decode_err)
@@ -3775,8 +3775,8 @@ impl<C: Config> Remote<C> {
 		&self,
 		service: u32,
 		method: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
-		decode: fn(&mut DecodeInput) -> pds::Result<T>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
+		decode: fn(&mut DecodeInput) -> pds::LinkResult<T>,
 		decode_err: fn(u32, String, String, Bytes) -> E,
 		build_pipeline: impl FnOnce(PromiseCtx) -> P,
 		resolve: fn(&T, &mut PromiseResolver),
@@ -3806,8 +3806,8 @@ impl<C: Config> Remote<C> {
 		&self,
 		service: u32,
 		method: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
-		decode: fn(&mut DecodeInput) -> pds::Result<T>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
+		decode: fn(&mut DecodeInput) -> pds::LinkResult<T>,
 		decode_err: fn(u32, String, String, Bytes) -> E,
 		build_pipeline: impl FnOnce(PromiseCtx) -> P,
 		resolve: fn(&T, &mut PromiseResolver),
@@ -3837,8 +3837,8 @@ impl<C: Config> Remote<C> {
 		service: u32,
 		method: u32,
 		window: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
-		deserialize: impl Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync + 'static,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
+		deserialize: impl Fn(&mut DecodeInput) -> pds::LinkResult<T> + Send + Sync + 'static,
 		decode_err: fn(u32, String, String, Bytes) -> E,
 	) -> Stream<T, E>
 	where
@@ -3868,7 +3868,7 @@ impl<C: Config> Remote<C> {
 		&self,
 		service: u32,
 		method: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
 	) -> Result<(), RpcError> {
 		let peer = self.peer_dyn();
 		let encoded = encode_with_peer(&peer, serialize)?;
@@ -3888,7 +3888,7 @@ impl<C: Config> Remote<C> {
 		&self,
 		service: u32,
 		method: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
 	) -> Result<(), RpcError> {
 		let peer = self.peer_dyn();
 		let encoded = encode_with_peer(&peer, serialize)?;

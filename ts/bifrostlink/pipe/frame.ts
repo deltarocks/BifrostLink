@@ -1,4 +1,5 @@
-import { Input, Output, PdsError } from '@deltarocks/pds-bytes-runtime';
+import * as linkErrors from '../errors/mod.ts';
+import { Input, Output } from '@deltarocks/pds-bytes-runtime';
 import * as PipeFrame from '../generated/PipeFrame.ts';
 import type { Frame } from './session.ts';
 
@@ -17,7 +18,7 @@ export function decode(bytes: Uint8Array): Frame {
 	const input = new Input(bytes);
 	const frame = PipeFrame.deserialize(input);
 	if (input.remaining() !== 0) {
-		throw new PdsError('InvalidValue', 'trailing bytes after a pipe frame');
+		throw new linkErrors.TrailingBytes.Error();
 	}
 	return frame;
 }

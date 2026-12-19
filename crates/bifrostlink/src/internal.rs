@@ -21,11 +21,11 @@ use crate::{AddressT, decode_address, decode_body, encode_address, pds};
 
 pub(crate) use crate::generated::bifrostlink::internal::{SERVICE_ID as ID, SERVICE_NAME as NAME};
 
-fn message<A: AddressT, T>(
+fn message<A: AddressT, T, X: std::fmt::Debug>(
 	to: &A,
 	method: u32,
 	value: &T,
-	serialize: fn(&T, &mut pds::Output) -> pds::Result<()>,
+	serialize: fn(&T, &mut pds::Output) -> Result<(), X>,
 ) -> OutgoingMessage<A> {
 	let mut output = pds::Output::new();
 	serialize(value, &mut output).expect("internal message should be encodable");
@@ -161,7 +161,7 @@ pub(crate) fn encode_cap_sync_response(statuses: &[CapSyncStatus]) -> Vec<u8> {
 	output.into_inner()
 }
 
-pub(crate) fn decode_cap_sync_response(body: &Bytes) -> pds::Result<Vec<CapSyncStatus>> {
+pub(crate) fn decode_cap_sync_response(body: &Bytes) -> pds::LinkResult<Vec<CapSyncStatus>> {
 	crate::decode_shared(body, cap_sync::response::deserialize)
 }
 
@@ -414,11 +414,11 @@ fn rtt(value: u32) -> Rtt {
 	Rtt(value)
 }
 
-fn path<A: AddressT>(path: &[Vec<u8>]) -> pds::Result<Vec<A>> {
+fn path<A: AddressT>(path: &[Vec<u8>]) -> pds::LinkResult<Vec<A>> {
 	path.iter().map(|a| decode_address(a)).collect()
 }
 
-pub(crate) fn decode<A: AddressT>(method: u32, body: &Bytes) -> pds::Result<Incoming<A>> {
+pub(crate) fn decode<A: AddressT>(method: u32, body: &Bytes) -> pds::LinkResult<Incoming<A>> {
 	Ok(match method {
 		method::ADD_FORWARDED => {
 			let r = crate::decode_shared(body, add_forwarded::request::deserialize)?;
@@ -548,6 +548,6 @@ pub(crate) fn decode<A: AddressT>(method: u32, body: &Bytes) -> pds::Result<Inco
 			let r = crate::decode_shared(body, finish_promise::request::deserialize)?;
 			Incoming::FinishPromise { rid: r.rid }
 		}
-		_ => return Err(pds::Error::InvalidValue),
+		_ => return Err(pds::LinkError::from(crate::pds::UnknownMethod {})),
 	})
 }

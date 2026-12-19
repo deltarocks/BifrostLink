@@ -20,6 +20,7 @@ mod pds_native {
 	dead_code,
 	non_camel_case_types,
 	non_snake_case,
+	unreachable_patterns,
 	unused_imports,
 	unused_parens,
 	unused_variables,
@@ -44,7 +45,7 @@ impl AddressT for Address {
 	fn decode(input: &mut pds::Input<'_>) -> pds::Result<Self> {
 		u32::try_from(read_varint(input)?)
 			.map(Address)
-			.map_err(|_| pds::Error::TooLargeInteger)
+			.map_err(|_| pds::Error::from(pds::IntegerOverflow {}))
 	}
 }
 
@@ -337,6 +338,7 @@ fn map_counter_err(e: counter::Error) -> factory::Error {
 	match e {
 		counter::Error::Denied(d) => factory::Error::Denied(d),
 		counter::Error::IoFailed(i) => factory::Error::IoFailed(i),
+		counter::Error::Codec(c) => factory::Error::Codec(c),
 		counter::Error::Rpc(r) => factory::Error::Rpc(r),
 	}
 }

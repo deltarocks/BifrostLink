@@ -45,3 +45,12 @@ sim seeds="500" seed="1":
 
 sim-determinism seed="1":
 	MADSIM_TEST_SEED={{seed}} MADSIM_TEST_CHECK_DETERMINISM=1 RUSTFLAGS="--cfg madsim" CARGO_TARGET_DIR=target/madsim cargo test -p bifrostlink --lib
+
+errors:
+	rm -rf target/errors
+	{{pds2}} compile crates/bifrostlink/schema/errors.pds rust --to target/errors/rust
+	{{pds2}} compile crates/bifrostlink/schema/errors.pds import-library --to target/errors/import
+	{{pds2}} compile crates/bifrostlink/schema/errors.pds typescript --to target/errors/ts
+	rm -rf crates/bifrostlink/src/errors ts/bifrostlink/errors
+	mv target/errors/rust crates/bifrostlink/src/errors
+	mv target/errors/ts ts/bifrostlink/errors

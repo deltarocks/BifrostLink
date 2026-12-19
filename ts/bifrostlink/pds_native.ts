@@ -1,8 +1,5 @@
-import {
-	type Input,
-	type Output,
-	PdsError,
-} from '@deltarocks/pds-bytes-runtime';
+import { errors } from '@deltarocks/pds-bytes-runtime';
+import type { Input, Output } from '@deltarocks/pds-bytes-runtime';
 
 export {
 	pds_bool,
@@ -24,14 +21,14 @@ export {
 export const pds_varu53 = {
 	serialize(value: number, output: Output): void {
 		if (!Number.isSafeInteger(value) || value < 0) {
-			throw new PdsError('TooLargeInteger');
+			throw new errors.IntegerOverflow.Error();
 		}
 		writeVarint(output, BigInt(value));
 	},
 	deserialize(input: Input): number {
 		const value = readVarint(input);
 		if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
-			throw new PdsError('TooLargeInteger');
+			throw new errors.IntegerOverflow.Error();
 		}
 		return Number(value);
 	},
@@ -72,7 +69,7 @@ export const pds_varu32 = {
 		}
 		b = input.read();
 		if (b >= 0x10) {
-			throw new PdsError('TooLargeInteger');
+			throw new errors.IntegerOverflow.Error();
 		}
 		return (out | (b << 28)) >>> 0;
 	},

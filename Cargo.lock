@@ -89,6 +89,7 @@ dependencies = [
  "bytes",
  "futures",
  "serde_json",
+ "thiserror",
  "tokio",
  "tracing",
 ]
@@ -548,21 +549,22 @@ checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
 
 [[package]]
 name = "pds-bits-runtime"
-version = "0.2.5"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fc17a0cf271440950e8e4477d2300fd20ff6110812c9ccb19368a99a1eba1fe"
+checksum = "c28f0dc6d2b60d0fa4354f6ad3dae727b2f64e2581ca434ccc66e7b09b4c12e7"
 dependencies = [
  "pds-bytes-runtime",
 ]
 
 [[package]]
 name = "pds-bytes-runtime"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe48bcc153ad7c5d53a9641c3aef0f8a5d42dd455e25f681fda304dfa1a395cd"
+checksum = "3d326dce967c8cfa2796d5ca90432d3a981b7f1ac1f18696d721cd19e15f8a62"
 dependencies = [
  "bytes",
  "psm",
+ "thiserror",
 ]
 
 [[package]]

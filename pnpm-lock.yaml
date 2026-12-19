@@ -7,11 +7,11 @@ settings:
 catalogs:
   default:
     '@deltarocks/pds-bits-runtime':
-      specifier: ^0.2.3
-      version: 0.2.3
+      specifier: ^0.2.4
+      version: 0.2.4
     '@deltarocks/pds-bytes-runtime':
-      specifier: ^0.2.3
-      version: 0.2.3
+      specifier: ^0.2.4
+      version: 0.2.4
     '@std/assert':
       specifier: jsr:^1.0.19
       version: 1.0.19
@@ -22,6 +22,13 @@ catalogs:
 importers:
 
   .:
+    dependencies:
+      '@deltarocks/pds-bits-runtime':
+        specifier: link:../../Projects/deltarocks/pds2/ts/pds-bits-runtime
+        version: link:../../Projects/deltarocks/pds2/ts/pds-bits-runtime
+      '@deltarocks/pds-bytes-runtime':
+        specifier: link:../../Projects/deltarocks/pds2/ts/pds-bytes-runtime
+        version: link:../../Projects/deltarocks/pds2/ts/pds-bytes-runtime
     devDependencies:
       '@deltarocks/raphus':
         specifier: ^0.1.1
@@ -31,10 +38,10 @@ importers:
     dependencies:
       '@deltarocks/pds-bits-runtime':
         specifier: 'catalog:'
-        version: 0.2.3
+        version: 0.2.4
       '@deltarocks/pds-bytes-runtime':
         specifier: 'catalog:'
-        version: 0.2.3
+        version: 0.2.4
     devDependencies:
       '@std/assert':
         specifier: 'catalog:'
@@ -196,11 +203,11 @@ packages:
     resolution: {integrity: sha512-w3mTVpalNxUkJYefGAdlRZv+58cxy/DbyR1/78a98hZosWRkGxWGy4Kj4kuMxB0N25vOrKo26G1TU4N+43Loqw==}
     engines: {node: ^22.18.0 || >=24.11.0}
 
-  '@deltarocks/pds-bits-runtime@0.2.3':
-    resolution: {integrity: sha512-r4S529hUVkzZ44D0qwKRIKg5G2h3X30zHAo/4++FA3Jcm7rBcDnAcfBoSHJFuaaUFKcKAHxqJLXPm0/vkvpJWQ==, tarball: https://registry.npmjs.org/@deltarocks/pds-bits-runtime/-/pds-bits-runtime-0.2.3.tgz}
+  '@deltarocks/pds-bits-runtime@0.2.4':
+    resolution: {integrity: sha512-t6giyeNpZOJySu/NbUqmY7r/OB32dv+0OBlwRIXdc1CgkaM8nNFsoQ5IY/9M0CKMN/jQMSqAjSyATVDmvYjDGA==, tarball: https://registry.npmjs.org/@deltarocks/pds-bits-runtime/-/pds-bits-runtime-0.2.4.tgz}
 
-  '@deltarocks/pds-bytes-runtime@0.2.3':
-    resolution: {integrity: sha512-xNg/MrXgcbC93CE+5UoaW4T7Cxa92OwIR9bN69nJ7O7gahtGVqCYLFgarK3coBSmpvqJ21hwAqUq3rLaLFZvUg==, tarball: https://registry.npmjs.org/@deltarocks/pds-bytes-runtime/-/pds-bytes-runtime-0.2.3.tgz}
+  '@deltarocks/pds-bytes-runtime@0.2.4':
+    resolution: {integrity: sha512-QvBN4kXV+v9vrhXC013CnXY++5jzjxEm8kt1CxykU+enGnbkCiIaDguEeDi5U3g9AJ1pdpzt1+2PbuIqfDbvog==, tarball: https://registry.npmjs.org/@deltarocks/pds-bytes-runtime/-/pds-bytes-runtime-0.2.4.tgz}
 
   '@deltarocks/raphus@0.1.1':
     resolution: {integrity: sha512-TwP/a6PLKVBCFsmZOu6NBTk/lTJOn4JCHLvzIhVrQ2Q0ezf3xmcAM0FZOb3W/jq31jzxuPZVturijBT6maPUaQ==, tarball: https://registry.npmjs.org/@deltarocks/raphus/-/raphus-0.1.1.tgz}
@@ -515,11 +522,11 @@ snapshots:
       '@babel/helper-string-parser': 8.1.8
       '@babel/helper-validator-identifier': 8.1.8
 
-  '@deltarocks/pds-bits-runtime@0.2.3':
+  '@deltarocks/pds-bits-runtime@0.2.4':
     dependencies:
-      '@deltarocks/pds-bytes-runtime': 0.2.3
+      '@deltarocks/pds-bytes-runtime': 0.2.4
 
-  '@deltarocks/pds-bytes-runtime@0.2.3': {}
+  '@deltarocks/pds-bytes-runtime@0.2.4': {}
 
   '@deltarocks/raphus@0.1.1':
     dependencies:

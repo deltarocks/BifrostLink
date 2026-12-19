@@ -165,7 +165,7 @@ pub(crate) enum CompactAction {
 }
 
 type KeyExtractor<T> = Arc<dyn Fn(&T) -> CompactAction + Send + Sync>;
-type CursorEncoder = Arc<dyn Fn(&dyn Any, &mut pds::Output) -> pds::Result<()> + Send + Sync>;
+type CursorEncoder = Arc<dyn Fn(&dyn Any, &mut pds::Output) -> pds::LinkResult<()> + Send + Sync>;
 
 // ---------------------------------------------------------------------------
 // Unified Policy Queue (`StreamBuffer<T, E>`)
@@ -958,7 +958,7 @@ where
 	buf: Arc<StreamBuffer<T, E>>,
 	pull_lock: Arc<FifoLock>,
 	sticky_terminal: Arc<Mutex<Option<Result<(), WireError>>>>,
-	encode_item: Arc<dyn Fn(&T, &mut EncodeOutput) -> pds::Result<()> + Send + Sync>,
+	encode_item: Arc<dyn Fn(&T, &mut EncodeOutput) -> pds::LinkResult<()> + Send + Sync>,
 	encode_err: fn(E) -> HandlerError,
 }
 
@@ -969,7 +969,7 @@ where
 {
 	fn new(
 		buf: Arc<StreamBuffer<T, E>>,
-		encode_item: Arc<dyn Fn(&T, &mut EncodeOutput) -> pds::Result<()> + Send + Sync>,
+		encode_item: Arc<dyn Fn(&T, &mut EncodeOutput) -> pds::LinkResult<()> + Send + Sync>,
 		encode_err: fn(E) -> HandlerError,
 	) -> Self {
 		Self {
@@ -1056,7 +1056,7 @@ where
 						let batch = StreamBatch {
 							steps: vec![StreamStep::End],
 						};
-						call.encode(|out| stream_batch::serialize_bytes(&batch, out))
+						call.encode(|out| stream_batch::serialize_bytes(&batch, out).map_err(Into::into))
 					}
 					Err(w) => Err(wire_error_to_handler_error(w.clone())),
 				};
@@ -1069,7 +1069,7 @@ where
 					let batch = StreamBatch {
 						steps: vec![StreamStep::End],
 					};
-					return call.encode(|out| stream_batch::serialize_bytes(&batch, out));
+					return call.encode(|out| stream_batch::serialize_bytes(&batch, out).map_err(Into::into));
 				}
 				Err(TerminalOutcome::Lagged) => {
 					let err = HandlerError::Rpc(RpcError::Lagged);
@@ -1101,7 +1101,7 @@ where
 				                  item_count: &mut u32,
 				                  total_bytes: &mut usize,
 				                  err_slot: &mut Option<HandlerError>|
-				 -> pds::Result<()> {
+				 -> pds::LinkResult<()> {
 					match entry {
 						BufferEntry::Item(item) => {
 							let bytes = out.sink_mut().sub_encode(|o| encode_item(&item, o))?;
@@ -1116,7 +1116,7 @@ where
 							}
 							Err(e) => {
 								*err_slot = Some(e);
-								return Err(pds::Error::InvalidValue);
+								return Err(pds::LinkError::from(crate::pds::CheckpointFailed {}));
 							}
 						},
 					}
@@ -1154,7 +1154,7 @@ where
 				}
 
 				let batch = StreamBatch { steps };
-				stream_batch::serialize_bytes(&batch, out)
+				stream_batch::serialize_bytes(&batch, out).map_err(Into::into)
 			});
 
 			if let Some(e) = encode_err_slot {
@@ -1207,7 +1207,7 @@ impl<E: From<RpcError>> From<RpcError> for StreamPullErr<E> {
 struct ActiveCapStream<T: Send + 'static, E: From<RpcError> + Send + 'static> {
 	handle: CapHandle,
 	window: u32,
-	decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync>,
+	decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::LinkResult<T> + Send + Sync>,
 	decode_err: Arc<dyn Fn(u32, String, String, Bytes) -> E + Send + Sync>,
 	buffered: VecDeque<DecodedStep<T>>,
 	in_flight: VecDeque<(u32, Promised<Vec<DecodedStep<T>>, StreamPullErr<E>>)>,
@@ -1223,7 +1223,7 @@ where
 	fn new(
 		handle: CapHandle,
 		window: u32,
-		decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync>,
+		decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::LinkResult<T> + Send + Sync>,
 		decode_err: Arc<dyn Fn(u32, String, String, Bytes) -> E + Send + Sync>,
 		eager_start: bool,
 	) -> Self {
@@ -1257,7 +1257,7 @@ where
 		let decode_err = self.decode_err.clone();
 		let fut = self.handle.__request_bulk_dyn(
 			wire_stream::method::PULL,
-			move |out| wire_pull::request::serialize_bytes(&req, out),
+			move |out| wire_pull::request::serialize_bytes(&req, out).map_err(Into::into),
 			move |input| {
 				let batch = stream_batch::deserialize_bytes(input)?;
 				let ctx = input.backing().decode_context().clone();
@@ -1378,7 +1378,7 @@ enum StreamInner<T: Send + 'static, E: From<RpcError> + Send + 'static> {
 	LazyCap {
 		handle: CapHandle,
 		window: u32,
-		decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync>,
+		decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::LinkResult<T> + Send + Sync>,
 		decode_err: Arc<dyn Fn(u32, String, String, Bytes) -> E + Send + Sync>,
 	},
 	Local {
@@ -1595,7 +1595,7 @@ where
 	pub(crate) fn from_active_cap(
 		handle: CapHandle,
 		window: u32,
-		decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync>,
+		decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::LinkResult<T> + Send + Sync>,
 		decode_err: Arc<dyn Fn(u32, String, String, Bytes) -> E + Send + Sync>,
 	) -> Self {
 		Self {
@@ -1615,7 +1615,7 @@ where
 	pub(crate) fn from_lazy_cap(
 		handle: CapHandle,
 		window: u32,
-		decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync>,
+		decode_item: Arc<dyn Fn(&mut DecodeInput) -> pds::LinkResult<T> + Send + Sync>,
 		decode_err: Arc<dyn Fn(u32, String, String, Bytes) -> E + Send + Sync>,
 	) -> Self {
 		Self {
@@ -1634,7 +1634,7 @@ where
 	#[doc(hidden)]
 	pub fn __from_handle(
 		handle: CapHandle,
-		decode: impl Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync + 'static,
+		decode: impl Fn(&mut DecodeInput) -> pds::LinkResult<T> + Send + Sync + 'static,
 	) -> Self
 	where
 		E: From<RpcError>,
@@ -1658,7 +1658,7 @@ where
 	#[doc(hidden)]
 	pub fn __from_promised_handle(
 		handle: CapHandle,
-		decode: impl Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync + 'static,
+		decode: impl Fn(&mut DecodeInput) -> pds::LinkResult<T> + Send + Sync + 'static,
 	) -> Self
 	where
 		E: From<RpcError>,
@@ -1692,12 +1692,12 @@ where
 	#[doc(hidden)]
 	pub fn __with_cursor_encoder<C: Send + Sync + 'static>(
 		self,
-		encode: fn(&C, &mut pds::Output) -> pds::Result<()>,
+		encode: fn(&C, &mut pds::Output) -> pds::LinkResult<()>,
 	) -> Self {
 		if let StreamInner::Local { buf, .. } = &self.inner {
 			let mut st = buf.state.lock().expect("stream buffer lock");
 			st.cursor_encoder = Some(Arc::new(move |val: &(dyn Any + 'static), out: &mut pds::Output| {
-				let cursor = val.downcast_ref::<C>().ok_or(pds::Error::InvalidValue)?;
+				let cursor = val.downcast_ref::<C>().ok_or(pds::LinkError::from(crate::pds::CursorTypeMismatch {}))?;
 				encode(cursor, out)
 			}));
 		}
@@ -1722,7 +1722,7 @@ where
 	#[doc(hidden)]
 	pub fn __into_server_handle(
 		mut self,
-		encode_item: impl Fn(&T, &mut EncodeOutput) -> pds::Result<()> + Send + Sync + 'static,
+		encode_item: impl Fn(&T, &mut EncodeOutput) -> pds::LinkResult<()> + Send + Sync + 'static,
 		encode_err: fn(E) -> HandlerError,
 	) -> CapHandle {
 		match std::mem::replace(&mut self.inner, StreamInner::Done) {
@@ -2040,7 +2040,7 @@ pub mod wire {
 	use crate::cap::{self, CapHandle, DynCapServer};
 	use crate::context::{DecodeBacking, DecodeInput, EncodeOutput, EncodeSink};
 	use crate::error::{HandlerError, RpcError};
-	use crate::pds::{Backing, Error, Input, Output, Result};
+	use crate::pds::{Backing, LinkError as Error, Input, Output, LinkResult as Result};
 
 	pub fn serialize<T, S>(
 		stream: &Stream<T, RpcError>,
@@ -2072,7 +2072,7 @@ pub mod wire {
 			}
 			StreamInner::LazyCap { handle, .. } => handle.clone(),
 			StreamInner::Done | StreamInner::Failed(_) | StreamInner::Active(_) => {
-				return Err(Error::InvalidValue);
+				return Err(Error::from(crate::pds::StreamNotSerializable {}));
 			}
 		};
 		cap::wire::serialize(&handle, output)

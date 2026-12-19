@@ -41,7 +41,7 @@ impl AddressT for Address {
 		match input.read()? {
 			0 => Ok(Address::User),
 			1 => Ok(Address::Agent),
-			_ => Err(bifrostlink::pds::Error::InvalidValue),
+			_ => Err(bifrostlink::pds::Error::from(bifrostlink::pds::NoArmMatched {})),
 		}
 	}
 }

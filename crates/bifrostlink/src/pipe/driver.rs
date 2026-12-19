@@ -600,7 +600,7 @@ async fn read_frame<R: AsyncRead + Unpin>(
 					let frame = buf.split_to(consumed).freeze();
 					return Ok(Some(frame.slice(payload_start..consumed)));
 				}
-				Err(pds::Error::NotEnoughData) => {
+				Err(e) if pds::CodecError::is_not_enough_data(&e) => {
 					let needed = input.needed();
 					if needed.saturating_sub(input.offset()) > MAX_FRAME_BYTES {
 						return Err(io::Error::new(

@@ -1,4 +1,5 @@
-import { Output, PdsError } from '@deltarocks/pds-bytes-runtime';
+import * as linkErrors from './errors/mod.ts';
+import { Output } from '@deltarocks/pds-bytes-runtime';
 import {
 	CapHandle,
 	type CapMethodFlags,
@@ -1852,10 +1853,7 @@ export function serialize<T>(
 	encode: (value: T, output: Output) => void,
 ): void {
 	if (output.capHost === null) {
-		throw new PdsError(
-			'InvalidValue',
-			'a Stream can only be serialized inside a bifrostlink message',
-		);
+		throw new linkErrors.StreamNotSerializable.Error();
 	}
 	const handle = stream.__intoServerHandle(
 		(item, out) => encode(item as T, out),

@@ -52,7 +52,7 @@ pub mod pds_varu32 {
 		Ok(())
 	}
 	pub fn deserialize<'i, B: Backing<'i>>(input: &mut Input<'i, B>) -> Result<Ty> {
-		u32::try_from(read_varint(input)?).map_err(|_| Error::TooLargeInteger)
+		u32::try_from(read_varint(input)?).map_err(|_| Error::from(pds_bytes_runtime::IntegerOverflow {}))
 	}
 	pub fn size_of(value: &Ty) -> usize {
 		varint_size(u64::from(*value))
@@ -68,7 +68,7 @@ pub mod pds_varu53 {
 	pub type Ty = u64;
 	pub fn serialize<S>(value: &Ty, output: &mut Output<S>) -> Result<()> {
 		if *value > MAX {
-			return Err(Error::TooLargeInteger);
+			return Err(Error::from(pds_bytes_runtime::IntegerOverflow {}));
 		}
 		write_varint(output, *value);
 		Ok(())
@@ -76,7 +76,7 @@ pub mod pds_varu53 {
 	pub fn deserialize<'i, B: Backing<'i>>(input: &mut Input<'i, B>) -> Result<Ty> {
 		let value = read_varint(input)?;
 		if value > MAX {
-			return Err(Error::TooLargeInteger);
+			return Err(Error::from(pds_bytes_runtime::IntegerOverflow {}));
 		}
 		Ok(value)
 	}

@@ -1,4 +1,5 @@
-import { Output, PdsError } from '@deltarocks/pds-bytes-runtime';
+import * as linkErrors from './errors/mod.ts';
+import { Output } from '@deltarocks/pds-bytes-runtime';
 import {
 	BifrostError,
 	brokenWireError,
@@ -661,7 +662,7 @@ function localEncode(
 		rpcId: 0,
 		peerKey: '',
 		exportCap: () => {
-			throw new PdsError('InvalidValue', 'unexpected exportCap in local mode');
+			throw new linkErrors.CapNotSerializable.Error();
 		},
 		localCaps,
 	};
@@ -1628,10 +1629,7 @@ export class ProxyCapServer implements DynCapServer {
 export function serialize(handle: CapHandle, output: EncodeOutput): void {
 	const host = output.capHost;
 	if (host === null) {
-		throw new PdsError(
-			'InvalidValue',
-			'a capability can only be serialized inside a bifrostlink message',
-		);
+		throw new linkErrors.CapNotSerializable.Error();
 	}
 	if (host.localCaps !== undefined) {
 		const idx = host.localCaps.length;

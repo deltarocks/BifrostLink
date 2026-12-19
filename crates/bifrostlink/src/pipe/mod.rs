@@ -578,7 +578,7 @@ pub mod wire {
 	use super::{Pipe, State};
 	use crate::context::{DecodeBacking, EncodeSink};
 	use crate::generated;
-	use crate::pds::{Error, Output, Result};
+	use crate::pds::{LinkError as Error, Output, LinkResult as Result};
 
 	pub fn serialize<S: EncodeSink>(pipe: &Pipe, output: &mut Output<S>) -> Result<()> {
 		let ctx = output.sink_mut().encode_context();
@@ -593,14 +593,14 @@ pub mod wire {
 		{
 			let Some(destination) = destination else {
 				warn!("Pipe can only be serialized inside a bifrostlink message");
-				return Err(Error::InvalidValue);
+				return Err(Error::from(crate::pds::PipeNotSerializable {}));
 			};
 			if !armed.swap(false, Ordering::Relaxed) {
 				warn!("pipe end already sent or connected");
-				return Err(Error::InvalidValue);
+				return Err(Error::from(crate::pds::PipeNotSerializable {}));
 			}
 			host.pipe_sent(&handle.candidates[0].ticket, &destination);
-			return generated::pipe_handle::serialize(handle, output);
+			return generated::pipe_handle::serialize(handle, output).map_err(Into::into);
 		}
 		let State::Offered {
 			handle,
@@ -609,29 +609,29 @@ pub mod wire {
 		} = &pipe.state
 		else {
 			warn!("a received pipe can't be sent on");
-			return Err(Error::InvalidValue);
+			return Err(Error::from(crate::pds::PipeNotSerializable {}));
 		};
 		match destination.as_deref().map(|dest| dest == to.as_slice()) {
 			None => {
 				warn!("Pipe can only be serialized inside a bifrostlink message");
-				return Err(Error::InvalidValue);
+				return Err(Error::from(crate::pds::PipeNotSerializable {}));
 			}
 			Some(false) => {
 				warn!("a pipe can only be sent to the peer it was offered to");
-				return Err(Error::InvalidValue);
+				return Err(Error::from(crate::pds::PipeNotSerializable {}));
 			}
 			Some(true) => {}
 		}
 		if forget.lock().ok().and_then(|mut f| f.take()).is_none() {
 			warn!("pipe already sent");
-			return Err(Error::InvalidValue);
+			return Err(Error::from(crate::pds::PipeNotSerializable {}));
 		}
 		if !pipe.detached
 			&& let (Some(peer), Some(cap_id)) = (encode_peer, owner_cap)
 		{
 			peer.pipe_register_owner_cap(handle.id, cap_id);
 		}
-		generated::pipe_handle::serialize(pipe.handle(), output)
+		generated::pipe_handle::serialize(pipe.handle(), output).map_err(Into::into)
 	}
 
 	pub fn size_of(pipe: &Pipe) -> usize {
@@ -644,7 +644,7 @@ pub mod wire {
 		let handle = generated::pipe_handle::deserialize(input)?;
 		let Some(host) = input.backing().decode_context().decode_peer().cloned() else {
 			warn!("Pipe can only be deserialized inside a bifrostlink message");
-			return Err(Error::InvalidValue);
+			return Err(Error::from(crate::pds::InvalidPipe {}));
 		};
 		if let [candidate] = handle.candidates.as_slice()
 			&& candidate.provider == RENDEZVOUS
@@ -736,7 +736,7 @@ impl PipeWriteAccept {
 pub mod wire_reader {
 	use super::{PipeReader, wire};
 	use crate::context::{DecodeBacking, EncodeSink};
-	use crate::pds::{Input, Output, Result};
+	use crate::pds::{Input, Output, LinkResult as Result};
 
 	pub fn serialize<S: EncodeSink>(pipe: &PipeReader, output: &mut Output<S>) -> Result<()> {
 		wire::serialize(&pipe.0, output)
@@ -756,7 +756,7 @@ pub mod wire_reader {
 pub mod wire_writer {
 	use super::{PipeWriter, wire};
 	use crate::context::{DecodeBacking, EncodeSink};
-	use crate::pds::{Input, Output, Result};
+	use crate::pds::{Input, Output, LinkResult as Result};
 
 	pub fn serialize<S: EncodeSink>(pipe: &PipeWriter, output: &mut Output<S>) -> Result<()> {
 		wire::serialize(&pipe.0, output)

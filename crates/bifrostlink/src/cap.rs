@@ -102,9 +102,9 @@ impl DynCall {
 		self.bulk
 	}
 
-	pub fn decode<T>(
+	pub fn decode<T, X: Into<pds::LinkError>>(
 		&self,
-		decode: impl FnOnce(&mut DecodeInput) -> pds::Result<T>,
+		decode: impl FnOnce(&mut DecodeInput) -> Result<T, X>,
 	) -> Result<T, HandlerError> {
 		let res = match &self.peer {
 			Some(peer) => DecodeContext::peer(peer.clone()).decode(&self.body, decode),
@@ -115,7 +115,7 @@ impl DynCall {
 
 	pub fn encode(
 		&self,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
 	) -> Result<Encoded, HandlerError> {
 		encode_for_peer_scoped(self.peer.as_ref(), self.owner_cap, serialize)
 			.map_err(HandlerError::Rpc)
@@ -123,7 +123,7 @@ impl DynCall {
 
 	pub fn encode_promise(
 		&self,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
 		collect: impl FnOnce(&mut Vec<(Vec<u32>, CapHandle)>),
 	) -> Result<Encoded, HandlerError> {
 		let mut encoded = self.encode(serialize)?;
@@ -169,7 +169,7 @@ pub trait DynCapServer: Send + Sync + 'static {
 
 /// Helper used by generated code for void/unit responses.
 #[doc(hidden)]
-pub fn decode_unit(_input: &mut DecodeInput) -> pds::Result<()> {
+pub fn decode_unit(_input: &mut DecodeInput) -> pds::LinkResult<()> {
 	Ok(())
 }
 
@@ -937,8 +937,8 @@ impl CapHandle {
 	pub fn __request<T, E>(
 		&self,
 		method: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
-		decode: fn(&mut DecodeInput) -> pds::Result<T>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
+		decode: fn(&mut DecodeInput) -> pds::LinkResult<T>,
 		decode_err: fn(u32, String, String, Bytes) -> E,
 	) -> Promised<T, E, ()>
 	where
@@ -961,8 +961,8 @@ impl CapHandle {
 	pub fn __request_bulk<T, E>(
 		&self,
 		method: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
-		decode: fn(&mut DecodeInput) -> pds::Result<T>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
+		decode: fn(&mut DecodeInput) -> pds::LinkResult<T>,
 		decode_err: fn(u32, String, String, Bytes) -> E,
 	) -> Promised<T, E, ()>
 	where
@@ -984,8 +984,8 @@ impl CapHandle {
 	pub(crate) fn __request_bulk_dyn<T, E>(
 		&self,
 		method: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
-		decode: impl FnOnce(&mut DecodeInput) -> pds::Result<T> + Send + 'static,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
+		decode: impl FnOnce(&mut DecodeInput) -> pds::LinkResult<T> + Send + 'static,
 		decode_err: impl FnOnce(u32, String, String, Bytes) -> E + Send + 'static,
 	) -> Promised<T, E, ()>
 	where
@@ -1008,8 +1008,8 @@ impl CapHandle {
 	pub fn __request_pipelined<T, E, P>(
 		&self,
 		method: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
-		decode: fn(&mut DecodeInput) -> pds::Result<T>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
+		decode: fn(&mut DecodeInput) -> pds::LinkResult<T>,
 		decode_err: fn(u32, String, String, Bytes) -> E,
 		build_pipeline: impl FnOnce(PromiseCtx) -> P,
 		resolve: fn(&T, &mut PromiseResolver),
@@ -1034,8 +1034,8 @@ impl CapHandle {
 	pub fn __request_pipelined_bulk<T, E, P>(
 		&self,
 		method: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
-		decode: fn(&mut DecodeInput) -> pds::Result<T>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
+		decode: fn(&mut DecodeInput) -> pds::LinkResult<T>,
 		decode_err: fn(u32, String, String, Bytes) -> E,
 		build_pipeline: impl FnOnce(PromiseCtx) -> P,
 		resolve: fn(&T, &mut PromiseResolver),
@@ -1064,8 +1064,8 @@ impl CapHandle {
 		&self,
 		method: u32,
 		window: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
-		decode: impl Fn(&mut DecodeInput) -> pds::Result<T> + Send + Sync + 'static,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
+		decode: impl Fn(&mut DecodeInput) -> pds::LinkResult<T> + Send + Sync + 'static,
 		decode_err: fn(u32, String, String, Bytes) -> E,
 	) -> Stream<T, E>
 	where
@@ -1088,7 +1088,7 @@ impl CapHandle {
 	pub fn __notify(
 		&self,
 		method: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
 	) -> Result<(), RpcError> {
 		self.notify_inner(method, false, serialize)
 	}
@@ -1097,7 +1097,7 @@ impl CapHandle {
 	pub fn __notify_bulk(
 		&self,
 		method: u32,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
 	) -> Result<(), RpcError> {
 		self.notify_inner(method, true, serialize)
 	}
@@ -1106,7 +1106,7 @@ impl CapHandle {
 		&self,
 		method: u32,
 		bulk: bool,
-		serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+		serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
 	) -> Result<(), RpcError> {
 		match self.0.as_ref() {
 			CapInner::Remote { state, .. } => match state.lifecycle() {
@@ -1514,7 +1514,7 @@ impl DynCapServer for ProxyCapServer {
 
 pub(crate) fn encode_for_peer(
 	peer: Option<&Arc<dyn DynPeer>>,
-	serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+	serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
 ) -> Result<Encoded, RpcError> {
 	encode_for_peer_scoped(peer, None, serialize)
 }
@@ -1522,7 +1522,7 @@ pub(crate) fn encode_for_peer(
 pub(crate) fn encode_for_peer_scoped(
 	peer: Option<&Arc<dyn DynPeer>>,
 	owner_cap: Option<CapId>,
-	serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+	serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
 ) -> Result<Encoded, RpcError> {
 	let context = match peer {
 		Some(peer) => EncodeContext::peer_scoped(peer.clone(), owner_cap),
@@ -1539,7 +1539,7 @@ pub(crate) fn encode_for_peer_scoped(
 	})
 }
 
-type BoxDecode<T> = Box<dyn FnOnce(&mut DecodeInput) -> pds::Result<T> + Send>;
+type BoxDecode<T> = Box<dyn FnOnce(&mut DecodeInput) -> pds::LinkResult<T> + Send>;
 type BoxDecodeErr<E> = Box<dyn FnOnce(u32, String, String, Bytes) -> E + Send>;
 
 #[allow(clippy::too_many_arguments)]
@@ -1762,7 +1762,7 @@ pub(crate) fn send_remote_promised<T, E, P>(
 	target: CallTarget,
 	method: u32,
 	bulk: bool,
-	serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+	serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
 	decode: BoxDecode<T>,
 	decode_err: BoxDecodeErr<E>,
 	upstream_anchor: Option<Arc<PromiseAnchor>>,
@@ -1851,7 +1851,7 @@ fn start_request<T, E, P>(
 	cap: &CapHandle,
 	method: u32,
 	bulk: bool,
-	serialize: impl FnOnce(&mut EncodeOutput) -> pds::Result<()>,
+	serialize: impl FnOnce(&mut EncodeOutput) -> pds::LinkResult<()>,
 	decode: BoxDecode<T>,
 	decode_err: BoxDecodeErr<E>,
 	build_pipeline: Option<impl FnOnce(PromiseCtx) -> P>,
@@ -2445,16 +2445,16 @@ pub mod wire {
 	};
 	use crate::context::{DecodeBacking, DecodeMode, EncodeSink};
 	use crate::generated::{CapRef, PromiseRef, ResumableCapRef, cap_ref};
-	use crate::pds::{Error, Output, Result};
+	use crate::pds::{LinkError as Error, Output, LinkResult as Result};
 
 	pub fn serialize<S: EncodeSink>(handle: &CapHandle, output: &mut Output<S>) -> Result<()> {
 		let context = output.sink_mut().encode_context();
 		if let Some(idx) = context.push_local_cap(handle.clone()) {
-			return cap_ref::serialize(&CapRef::SenderHosted(CapId(idx)), output);
+			return cap_ref::serialize(&CapRef::SenderHosted(CapId(idx)), output).map_err(Into::into);
 		}
 		let Some(peer) = context.encode_peer().cloned() else {
 			warn!("Capability can only be serialized inside a bifrostlink message");
-			return Err(Error::InvalidValue);
+			return Err(Error::from(crate::pds::CapNotSerializable {}));
 		};
 		let owner_cap = context.owner_cap();
 		serialize_to_peer(handle, &peer, owner_cap, output)
@@ -2477,8 +2477,8 @@ pub mod wire {
 		}
 		let info = peer
 			.export_cap(proxy, concrete, Some(ctrl), owner_cap)
-			.map_err(|_| Error::InvalidValue)?;
-		cap_ref::serialize(&CapRef::SenderHosted(info.id), output)
+			.map_err(|_| Error::from(crate::pds::CapNotSerializable {}))?;
+		cap_ref::serialize(&CapRef::SenderHosted(info.id), output).map_err(Into::into)
 	}
 
 	fn serialize_to_peer<S: EncodeSink>(
@@ -2495,7 +2495,7 @@ pub mod wire {
 			} => {
 				let info = peer
 					.export_cap(server.clone(), concrete.clone(), control.clone(), owner_cap)
-					.map_err(|_| Error::InvalidValue)?;
+					.map_err(|_| Error::from(crate::pds::CapNotSerializable {}))?;
 				if let Some((interface_id, resume_id)) = info.resumable {
 					cap_ref::serialize(
 						&CapRef::Resumable(ResumableCapRef {
@@ -2504,9 +2504,9 @@ pub mod wire {
 							resume_id,
 						}),
 						output,
-					)
+					).map_err(Into::into)
 				} else {
-					cap_ref::serialize(&CapRef::SenderHosted(info.id), output)
+					cap_ref::serialize(&CapRef::SenderHosted(info.id), output).map_err(Into::into)
 				}
 			}
 			CapInner::Remote { state, .. } => {
@@ -2514,7 +2514,7 @@ pub mod wire {
 					&& state.peer.peer_bytes() == peer.peer_bytes()
 					&& let RemoteCapLifecycle::Active(id) = state.lifecycle()
 				{
-					cap_ref::serialize(&CapRef::ReceiverHosted(id), output)
+					cap_ref::serialize(&CapRef::ReceiverHosted(id), output).map_err(Into::into)
 				} else {
 					export_proxy(handle, peer, owner_cap, output)
 				}
@@ -2548,7 +2548,7 @@ pub mod wire {
 									path: path.clone(),
 								}),
 								output,
-							);
+							).map_err(Into::into);
 						}
 						AnchorState::Resolved { caps, .. } => {
 							if let Some(h) = caps.get(path).cloned() {
@@ -2579,9 +2579,9 @@ pub mod wire {
 			DecodeMode::Local(caps) => {
 				return match wire {
 					CapRef::SenderHosted(idx) => {
-						caps.get(idx.0 as usize).cloned().ok_or(Error::InvalidValue)
+						caps.get(idx.0 as usize).cloned().ok_or(Error::from(crate::pds::UnknownCap {}))
 					}
-					_ => Err(Error::InvalidValue),
+					_ => Err(Error::from(crate::pds::UnknownCap {})),
 				};
 			}
 			DecodeMode::Peer(peer) => peer.clone(),
@@ -2751,11 +2751,13 @@ mod tests {
 			let va = a.get().await.map_err(|e| match e {
 				counter::Error::Denied(d) => factory::Error::Denied(d),
 				counter::Error::IoFailed(i) => factory::Error::IoFailed(i),
+				counter::Error::Codec(c) => factory::Error::Codec(c),
 				counter::Error::Rpc(r) => factory::Error::Rpc(r),
 			})?;
 			let vb = b.get().await.map_err(|e| match e {
 				counter::Error::Denied(d) => factory::Error::Denied(d),
 				counter::Error::IoFailed(i) => factory::Error::IoFailed(i),
+				counter::Error::Codec(c) => factory::Error::Codec(c),
 				counter::Error::Rpc(r) => factory::Error::Rpc(r),
 			})?;
 			Ok(va + vb)
@@ -2774,6 +2776,7 @@ mod tests {
 			cb.inc(delta).await.map_err(|e| match e {
 				counter::Error::Denied(d) => factory::Error::Denied(d),
 				counter::Error::IoFailed(i) => factory::Error::IoFailed(i),
+				counter::Error::Codec(c) => factory::Error::Codec(c),
 				counter::Error::Rpc(r) => factory::Error::Rpc(r),
 			})
 		}

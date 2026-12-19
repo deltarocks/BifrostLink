@@ -1,4 +1,5 @@
-import { Input, Output, PdsError } from '@deltarocks/pds-bytes-runtime';
+import * as linkErrors from './errors/mod.ts';
+import { Input, Output } from '@deltarocks/pds-bytes-runtime';
 import {
 	readVarint,
 	varintSize,
@@ -186,7 +187,7 @@ export class DecodeInput extends Input {
 	decode<T>(deserialize: (input: DecodeInput) => T): T {
 		const value = deserialize(this);
 		if (this.remaining() !== 0) {
-			throw new PdsError('InvalidValue', 'trailing bytes');
+			throw new linkErrors.TrailingBytes.Error();
 		}
 		return value;
 	}
@@ -260,18 +261,12 @@ export function serialize<T>(
 	output: EncodeOutput,
 ): void {
 	if (output.destination === null) {
-		throw new PdsError(
-			'InvalidValue',
-			'a resource can only be serialized inside a bifrostlink message',
-		);
+		throw new linkErrors.InvalidResource.Error();
 	}
 	const id = resource.idIn(output.resourceIds);
 	const cleanup = Resource.park(resource);
 	if (cleanup === null) {
-		throw new PdsError(
-			'InvalidValue',
-			'resource already serialized or dropped',
-		);
+		throw new linkErrors.InvalidResource.Error();
 	}
 	output.parked.push([id, cleanup]);
 	writeVarint(output, id);

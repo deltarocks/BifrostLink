@@ -1,4 +1,5 @@
-import { Input, Output, PdsError } from '@deltarocks/pds-bytes-runtime';
+import * as linkErrors from '../errors/mod.ts';
+import { Input, Output } from '@deltarocks/pds-bytes-runtime';
 import * as PipeCarrierHello from '../generated/PipeCarrierHello.ts';
 import { log } from '../log.ts';
 import { CONTROL, type Outbox } from '../outbox.ts';
@@ -462,7 +463,7 @@ export async function readHello(
 	const input = new Input(bytes);
 	const hello = PipeCarrierHello.deserialize(input);
 	if (input.remaining() !== 0) {
-		throw new PdsError('InvalidValue', 'trailing bytes after a carrier hello');
+		throw new linkErrors.TrailingBytes.Error();
 	}
 	return hello;
 }

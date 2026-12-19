@@ -101,7 +101,7 @@ pub mod wire {
 
 	use super::{Resource, ResourceId};
 	use crate::context::{DecodeBacking, EncodeSink};
-	use crate::pds::{Backing, Error, Input, Output, Result};
+	use crate::pds::{Backing, LinkError as Error, Input, Output, LinkResult as Result};
 
 	pub fn serialize<T, S: EncodeSink>(
 		resource: &Resource<T>,
@@ -111,7 +111,7 @@ pub mod wire {
 		let id = resource.id_in(context.resource_ids());
 		let Some(cleanup) = resource.on_drop.lock().ok().and_then(|mut c| c.take()) else {
 			warn!("Resource already serialized or dropped");
-			return Err(Error::InvalidValue);
+			return Err(Error::from(crate::pds::InvalidResource {}));
 		};
 		context.park(id, cleanup);
 		write_varint(output, id.0);
@@ -140,7 +140,7 @@ pub mod wire {
 			.map(|peer| peer.resource_drop(id));
 		let Some(on_drop) = on_drop else {
 			warn!("Resource can only be deserialized inside a bifrostlink message");
-			return Err(Error::InvalidValue);
+			return Err(Error::from(crate::pds::InvalidResource {}));
 		};
 		Ok(Resource {
 			payload,

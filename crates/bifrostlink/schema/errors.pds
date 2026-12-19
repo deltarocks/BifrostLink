@@ -1,0 +1,67 @@
+import("specializer:bytes", Error);
+
+def_native(CodecFailure) {
+	error;
+};
+
+def_native(WireError) {
+	error;
+};
+
+@display("message has trailing bytes")
+error(TrailingBytes) {};
+
+@display("invalid cursor tag")
+error(InvalidCursorTag) {};
+
+@display("unknown internal method")
+error(UnknownMethod) {};
+
+@display("capability can not be sent in this message")
+error(CapNotSerializable) {};
+
+@display("message refers to a capability it does not carry")
+error(UnknownCap) {};
+
+@display("stream checkpoint could not be encoded")
+error(CheckpointFailed) {};
+
+@display("stream cursor is of another type")
+error(CursorTypeMismatch) {};
+
+@display("stream can not be sent in its state")
+error(StreamNotSerializable) {};
+
+@display("resource can not be sent or adopted here")
+error(InvalidResource) {};
+
+@display("pipe can not be sent in its state")
+error(PipeNotSerializable) {};
+
+@display("pipe can not be adopted here")
+error(InvalidPipe) {};
+
+@display("invalid pipe rendezvous")
+error(InvalidRendezvous) {};
+
+@display("frame is too large")
+error(FrameTooLarge) {};
+
+error(LinkError) {
+	nested(Error);
+	nested(CodecFailure);
+	nested(WireError);
+	nested(TrailingBytes);
+	nested(InvalidCursorTag);
+	nested(UnknownMethod);
+	nested(CapNotSerializable);
+	nested(UnknownCap);
+	nested(CheckpointFailed);
+	nested(CursorTypeMismatch);
+	nested(StreamNotSerializable);
+	nested(InvalidResource);
+	nested(PipeNotSerializable);
+	nested(InvalidPipe);
+	nested(InvalidRendezvous);
+	nested(FrameTooLarge);
+};

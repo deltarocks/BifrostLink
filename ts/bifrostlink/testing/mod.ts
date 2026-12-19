@@ -1,9 +1,9 @@
+import { errors } from '@deltarocks/pds-bytes-runtime';
 import type { Input, Output } from '@deltarocks/pds-bytes-runtime';
 import {
 	readVarint,
 	writeVarint,
 } from '@deltarocks/pds-bytes-runtime/protobuf';
-import { PdsError } from '@deltarocks/pds-bytes-runtime';
 import type { PipeStream } from '../pipe/host.ts';
 import type { Pipe } from '../pipe/mod.ts';
 import type { Resource } from '../resource.ts';
@@ -20,7 +20,7 @@ export const codec: AddressCodec<number> = {
 	decode(input: Input): number {
 		const value = readVarint(input);
 		if (value > 0xffffffffn) {
-			throw new PdsError('TooLargeInteger');
+			throw new errors.IntegerOverflow.Error();
 		}
 		return Number(value);
 	},
