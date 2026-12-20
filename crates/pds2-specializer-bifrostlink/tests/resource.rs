@@ -44,19 +44,22 @@ fn registry() -> Registry {
 fn holders_are_move_only() {
 	let reg = registry();
 	let mut out = Default::default();
-	rust::generate(&types(&reg), &mut out, &reg, None, None, &[]).unwrap();
-	let holder = &out[&PathBuf::from("holder.rs")];
-	assert!(holder.contains("::bifrostlink::Resource<"), "{holder}");
-	assert!(holder.contains("#[derive(Debug)]"), "{holder}");
-	assert!(!holder.contains("Clone"), "{holder}");
+	rust::generate(&types(&reg), &mut out, &reg, None, &[]).unwrap();
+	insta::assert_snapshot!(out[&PathBuf::from("holder.rs")]);
 }
 
 #[test]
 fn views_reject_resources() {
 	let reg = registry();
+	let schema = format!("{SCHEMA}\noutput(view) {{ repr(rust::view) {{ codec(bytes) {{ def(Holder); }}; }}; }};");
+	let types = mir::from_hir(
+		&hir::parse_ast(ast::parse(&schema).unwrap(), &reg).unwrap(),
+		&reg,
+	)
+	.unwrap();
 	let mut out = Default::default();
-	let e = rust::generate(&types(&reg), &mut out, &reg, Some(""), None, &[]).unwrap_err();
-	assert!(format!("{e:#}").contains("move-only"), "{e:#}");
+	let e = rust::generate(&types, &mut out, &reg, None, &[]).unwrap_err();
+	insta::assert_snapshot!(format!("{e:#}"));
 }
 
 #[test]
@@ -65,17 +68,8 @@ fn typescript_resources_go_through_the_runtime() {
 	let mut out = Default::default();
 	pds2_core::generator::typescript::generator(&types(&reg), &mut out, &reg).unwrap();
 	let holder = &out[&PathBuf::from("Holder.ts")];
-	assert!(holder.contains("handle: Resource<pds$u8.Ty>;"), "{holder}");
 	let resource = &out[&PathBuf::from("u8_resource.ts")];
-	for expected in [
-		"import { type DecodeInput, type EncodeOutput, type Input, type Output, type Resource, resource } from \"../pds.ts\";",
-		"resource.serialize(_0, output);",
-		"return resource.adopt(input, id, payload);",
-		"return resource.id_size(_0, context) + pds$u8.size_of_bytes(_0.value);",
-	] {
-		assert!(
-			resource.contains(expected),
-			"{expected:?} missing from {resource}"
-		);
-	}
+	insta::assert_snapshot!(format!(
+		"=== Holder.ts ===\n{holder}\n=== u8_resource.ts ===\n{resource}"
+	));
 }

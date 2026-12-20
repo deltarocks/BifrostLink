@@ -1,0 +1,40 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/resource.rs
+expression: "out[&PathBuf::from(\"holder.rs\")]"
+---
+use crate::pds::{Input, Output};
+
+#[derive(Debug)]
+pub struct Holder {
+	pub handle: ::bifrostlink::Resource<super::U8>,
+	pub tag: super::U8,
+}
+
+#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
+pub fn serialize_bytes(_0: &Ty, output: &mut Output) -> super::BytesResult<()> {
+	super::u8_resource::serialize_bytes(&_0.handle, output)?;
+	super::u8::serialize_bytes(&_0.tag, output)?;
+	Ok(())
+}
+
+#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
+pub fn deserialize_bytes(input: &mut Input) -> super::BytesResult<Ty> {
+	let __v0_handle = super::u8_resource::deserialize_bytes(input)?;
+	let __v1_tag = super::u8::deserialize_bytes(input)?;
+	Ok(super::Holder { handle: __v0_handle, tag: __v1_tag })
+}
+
+#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
+pub fn size_of_bytes(_0: &Ty) -> usize {
+	let mut __size: usize = 0;
+	__size += super::u8_resource::size_of_bytes(&_0.handle);
+	__size += super::u8::size_of_bytes(&_0.tag);
+	__size
+}
+
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
+
+pub type Ty = Holder;

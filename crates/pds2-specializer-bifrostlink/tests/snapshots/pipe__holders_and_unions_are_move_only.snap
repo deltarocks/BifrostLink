@@ -1,0 +1,103 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/pipe.rs
+expression: "snapshot_files(&out,\n&[\"holder.rs\", \"pipe.rs\", \"stdio.rs\", \"spec.rs\", \"plain.rs\"])"
+---
+=== holder.rs ===
+use crate::pds::{Input, Output};
+
+#[derive(Debug)]
+pub struct Holder {
+	pub io: ::bifrostlink::Pipe,
+	pub tag: super::U8,
+}
+
+#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
+pub fn serialize_bytes(_0: &Ty, output: &mut Output) -> super::BytesResult<()> {
+	super::pipe::serialize_bytes(&_0.io, output)?;
+	super::u8::serialize_bytes(&_0.tag, output)?;
+	Ok(())
+}
+
+#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
+pub fn deserialize_bytes(input: &mut Input) -> super::BytesResult<Ty> {
+	let __v0_io = super::pipe::deserialize_bytes(input)?;
+	let __v1_tag = super::u8::deserialize_bytes(input)?;
+	Ok(super::Holder { io: __v0_io, tag: __v1_tag })
+}
+
+#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
+pub fn size_of_bytes(_0: &Ty) -> usize {
+	let mut __size: usize = 0;
+	__size += super::pipe::size_of_bytes(&_0.io);
+	__size += super::u8::size_of_bytes(&_0.tag);
+	__size
+}
+
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
+
+pub type Ty = Holder;
+
+=== pipe.rs ===
+use crate::pds::{Input, Output};
+
+pub type Ty = ::bifrostlink::Pipe;
+
+pub fn serialize_bytes(_0: &Ty, output: &mut Output) -> super::BytesResult<()> {
+	Ok(::bifrostlink::pds::pipe::serialize(_0, output)?)
+}
+
+pub fn deserialize_bytes(input: &mut Input) -> super::BytesResult<Ty> {
+	Ok(::bifrostlink::pds::pipe::deserialize(input)?)
+}
+
+pub fn size_of_bytes(_0: &Ty) -> usize {
+	::bifrostlink::pds::pipe::size_of(_0)
+}
+
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
+
+=== stdio.rs ===
+#[derive(Debug)]
+pub enum Stdio {
+	Null,
+	Pipe(::bifrostlink::Pipe),
+}
+
+pub fn name(_0: &Ty) -> &'static str {
+	match _0 {
+		Ty::Null => "null",
+		Ty::Pipe(_) => "pipe",
+	}
+}
+
+pub fn virtual_tag(_0: &Ty) -> super::U8 {
+	match _0 {
+		Ty::Null => 0_u8,
+		Ty::Pipe(_) => 1_u8,
+	}
+}
+
+pub type Ty = Stdio;
+
+=== spec.rs ===
+#[derive(Debug)]
+pub struct Spec {
+	pub stdin: super::Stdio,
+	pub tag: super::U8,
+}
+
+pub type Ty = Spec;
+
+=== plain.rs ===
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plain {
+	pub tag: super::U8,
+}
+
+pub type Ty = Plain;

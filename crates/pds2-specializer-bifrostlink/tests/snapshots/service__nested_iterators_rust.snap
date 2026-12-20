@@ -1,0 +1,205 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: "snapshot_files(&nested,\n&[\"nested.rs\", \"s/mod.rs\", \"s/a/mod.rs\", \"s/b/mod.rs\"])"
+---
+=== nested.rs ===
+use crate::pds::{Backing, Input, Output};
+
+#[derive(Debug)]
+pub struct Nested {
+	pub xs: ::bifrostlink::Stream<super::U8>,
+}
+
+#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
+pub fn serialize_bytes<S>(_0: &Ty, output: &mut Output<S>) -> super::BytesResult<()> where S: ::bifrostlink::pds::EncodeSink {
+	super::u8_iterator::serialize_bytes(&_0.xs, output)?;
+	Ok(())
+}
+
+#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
+pub fn deserialize_bytes<B>(input: &mut Input<'static, B>) -> super::BytesResult<Ty> where B: Backing<'static> + ::bifrostlink::pds::DecodeBacking {
+	let __v0_xs = super::u8_iterator::deserialize_bytes(input)?;
+	Ok(super::Nested { xs: __v0_xs })
+}
+
+#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
+pub fn size_of_bytes(_0: &Ty) -> usize {
+	let mut __size: usize = 0;
+	__size += super::u8_iterator::size_of_bytes(&_0.xs);
+	__size
+}
+
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
+
+pub type Ty = Nested;
+
+=== s/mod.rs ===
+pub mod a;
+pub mod b;
+
+pub const SERVICE_NAME: &str = "S";
+pub const SERVICE_ID: u32 = 0x164a93c6;
+
+pub type Error = super::Error;
+
+pub mod method {
+	pub const A: u32 = 1;
+	pub const B: u32 = 2;
+}
+
+pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
+	fn a(
+		&self,
+		from: C::Address,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<self::a::Response, self::a::Error>,
+	> + Send;
+	fn b(
+		&self,
+		from: C::Address,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<::bifrostlink::Stream<self::b::Response, self::b::Error>, self::b::Error>,
+	> + Send;
+
+	fn register_endpoints(self, rpc: &::bifrostlink::Rpc<C>)
+	where
+		Self: Sized,
+	{
+		let __this = ::std::sync::Arc::new(self);
+		rpc.__register_service(SERVICE_ID, SERVICE_NAME);
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::A,
+				false,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::a::Request {} = __call.decode((|__i| self::a::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						let __response = __this.a(__from).await.map_err(self::a::Error::__into_wire)?;
+						__call.encode_promise(
+							|__output| (|__v, __o| self::a::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__response, __output),
+							|__caps| {
+								__caps.push((::std::vec![0u32], __response.xs.__handle().clone()));
+							},
+						)
+					}
+				},
+			);
+		}
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::B,
+				true,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::b::Request {} = __call.decode((|__i| self::b::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						let __response = __this.b(__from).await.map_err(self::b::Error::__into_wire)?;
+						let __response = __response.__with_default_overflow(::bifrostlink::Overflow::Block);
+						let __stream_handle = __response.__into_server_handle(|__v, __output| (|__v, __o| self::b::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__v, __output), self::b::Error::__into_wire);
+						__call.encode_promise(
+							|__output| ::bifrostlink::pds::cap::serialize(&__stream_handle, __output),
+							|__caps| {
+								__caps.push((::std::vec![], __stream_handle.clone()));
+							},
+						)
+					}
+				},
+			);
+		}
+	}
+}
+
+pub struct Client<C: ::bifrostlink::Config> {
+	remote: ::bifrostlink::Remote<C>,
+}
+
+impl<C: ::bifrostlink::Config> ::core::clone::Clone for Client<C> {
+	fn clone(&self) -> Self {
+		Self {
+			remote: self.remote.clone(),
+		}
+	}
+}
+
+impl<C: ::bifrostlink::Config> ::core::convert::From<::bifrostlink::Remote<C>> for Client<C> {
+	fn from(remote: ::bifrostlink::Remote<C>) -> Self {
+		Self { remote }
+	}
+}
+
+impl<C: ::bifrostlink::Config> Client<C> {
+	pub fn new(remote: ::bifrostlink::Remote<C>) -> Self {
+		Self { remote }
+	}
+
+	pub fn with_stream_window(self, window: u32) -> Self {
+		Self {
+			remote: self.remote.with_stream_window(window),
+		}
+	}
+
+	pub fn a(
+		&self,
+	) -> ::bifrostlink::Promised<self::a::Response, self::a::Error, self::a::Pipeline> {
+		let __request = self::a::Request {};
+		self.remote.__request_pipelined(
+			SERVICE_ID,
+			method::A,
+			|__output| (|__v, __o| self::a::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output),
+			|__input| (|__i| self::a::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+			self::a::Error::__from_thrown,
+			|__ctx| self::a::Pipeline {
+				xs: ::bifrostlink::Stream::__from_promised_handle(
+					__ctx.cap_at(&[0u32]),
+					|__input| (|__i| super::u8::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+				),
+			},
+			|__resp, __anchor| {
+				__anchor.resolve_path(&[0u32], __resp.xs.__handle().clone());
+			},
+		)
+	}
+
+	pub fn b(&self) -> ::bifrostlink::Stream<self::b::Response, self::b::Error> {
+		let __request = self::b::Request {};
+		self.remote.__request_stream_cap(
+			SERVICE_ID,
+			method::B,
+			self.remote.stream_window(),
+			|__output| (|__v, __o| self::b::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output),
+			|__input| (|__i| self::b::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+			self::b::Error::__from_thrown,
+		)
+	}
+}
+
+=== s/a/mod.rs ===
+pub mod request;
+
+pub use self::request::Request;
+pub use self::response::Ty as Response;
+pub use super::super::nested as response;
+
+pub type Error = super::Error;
+
+#[derive(Debug)]
+pub struct Pipeline {
+	pub xs: ::bifrostlink::Stream<super::super::U8>,
+}
+
+=== s/b/mod.rs ===
+pub mod request;
+
+pub use self::request::Request;
+pub use self::response::Ty as Response;
+pub use super::super::u8_iterator as response;
+
+pub type Error = super::Error;

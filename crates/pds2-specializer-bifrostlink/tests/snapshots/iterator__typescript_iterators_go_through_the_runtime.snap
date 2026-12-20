@@ -1,0 +1,29 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/iterator.rs
+expression: "[\"Holder.ts\",\n\"Choice.ts\"].into_iter().map(|name|\nformat!(\"=== {name} ===\\n{}\",\nout[&PathBuf::from(name)])).collect::<Vec<_>>().join(\"\\n\")"
+---
+=== Holder.ts ===
+import type * as pds$u8 from "./u8.ts";
+import type { Stream } from "../pds.ts";
+
+export type Ty = {
+	chunks: Stream<pds$u8.Ty>;
+	tag: pds$u8.Ty;
+};
+
+=== Choice.ts ===
+import type * as pds$u8 from "./u8.ts";
+import type { Stream } from "../pds.ts";
+
+export type Ty =
+	| { kind: "none" }
+	| { kind: "stream"; value: Stream<pds$u8.Ty> };
+
+export function virtual_tag(_0: Ty): pds$u8.Ty {
+	switch (_0.kind) {
+		case "none":
+			return 0;
+		case "stream":
+			return 1;
+	}
+}

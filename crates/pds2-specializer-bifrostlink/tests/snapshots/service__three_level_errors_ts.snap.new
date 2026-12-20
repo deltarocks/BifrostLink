@@ -1,0 +1,193 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+assertion_line: 338
+expression: "snapshot_files(&ts,\n&[\"app/error.ts\", \"app/Files/service.ts\", \"app/Files/read/error.ts\",\n\"app/Missing.ts\",])"
+---
+=== app/error.ts ===
+import * as pds$app$AuthDenied from "./AuthDenied.ts";
+import { type ErrorDecoder, type ErrorEncoder, RpcError } from "../../pds.ts";
+
+export type Error = pds$app$AuthDenied.Error | RpcError;
+
+export const ERROR_DECODERS: ReadonlyMap<number, ErrorDecoder> = new Map<number, ErrorDecoder>([
+	[pds$app$AuthDenied.ERROR_ID, (input) => new pds$app$AuthDenied.Error(pds$app$AuthDenied.deserialize(input))],
+]);
+
+export const ERROR_ENCODERS: ReadonlyMap<number, ErrorEncoder> = new Map<number, ErrorEncoder>([
+	[pds$app$AuthDenied.ERROR_ID, (data, output) => pds$app$AuthDenied.serialize(data as pds$app$AuthDenied.Ty, output)],
+]);
+
+export function isError(e: unknown): e is Error {
+	return e instanceof pds$app$AuthDenied.Error || e instanceof RpcError;
+}
+
+=== app/Files/service.ts ===
+import * as pds$app$AuthDenied from "../AuthDenied.ts";
+import * as pds$app$RateLimited from "../RateLimited.ts";
+import * as pds$app$Files$read$Request from "./read/Request.ts";
+import * as pds$app$Files$read$Response from "./read/Response.ts";
+import * as pds$err$read from "./read/error.ts";
+import * as pds$app$Files$stat$Request from "./stat/Request.ts";
+import * as pds$app$Files$stat$Response from "./stat/Response.ts";
+import { type Call, type ErrorDecoder, type ErrorEncoder, type Remote, type Rpc, RpcError } from "../../../pds.ts";
+
+export const SERVICE_NAME = "app::Files";
+export const SERVICE_ID = 0x3c2f5459;
+
+export type Error = pds$app$AuthDenied.Error | pds$app$RateLimited.Error | RpcError;
+
+export const ERROR_DECODERS: ReadonlyMap<number, ErrorDecoder> = new Map<number, ErrorDecoder>([
+	[pds$app$AuthDenied.ERROR_ID, (input) => new pds$app$AuthDenied.Error(pds$app$AuthDenied.deserialize(input))],
+	[pds$app$RateLimited.ERROR_ID, (input) => new pds$app$RateLimited.Error(pds$app$RateLimited.deserialize(input))],
+]);
+
+export const ERROR_ENCODERS: ReadonlyMap<number, ErrorEncoder> = new Map<number, ErrorEncoder>([
+	[pds$app$AuthDenied.ERROR_ID, (data, output) => pds$app$AuthDenied.serialize(data as pds$app$AuthDenied.Ty, output)],
+	[pds$app$RateLimited.ERROR_ID, (data, output) => pds$app$RateLimited.serialize(data as pds$app$RateLimited.Ty, output)],
+]);
+
+export function isError(e: unknown): e is Error {
+	return e instanceof pds$app$AuthDenied.Error || e instanceof pds$app$RateLimited.Error || e instanceof RpcError;
+}
+
+export const method = {
+	stat: 1,
+	read: 2,
+} as const;
+
+export interface Server<A> {
+	stat(
+		from: A,
+		request: pds$app$Files$stat$Request.Ty,
+		signal: AbortSignal,
+	): Promise<pds$app$Files$stat$Response.Ty> | pds$app$Files$stat$Response.Ty;
+	read(
+		from: A,
+		request: pds$app$Files$read$Request.Ty,
+		signal: AbortSignal,
+	): Promise<pds$app$Files$read$Response.Ty> | pds$app$Files$read$Response.Ty;
+}
+
+export function register_endpoints<A>(server: Server<A>, rpc: Rpc<A>): void {
+	rpc.registerService(SERVICE_ID, SERVICE_NAME);
+	rpc.registerRequest(
+		SERVICE_ID,
+		method.stat,
+		false,
+		ERROR_ENCODERS,
+		async (from: A, call: Call<A>, signal: AbortSignal) => {
+			const request = call.decode(pds$app$Files$stat$Request.deserialize);
+			const response = await server.stat(from, request, signal);
+			return call.encode((output) =>
+				pds$app$Files$stat$Response.serialize(response, output)
+			);
+		},
+	);
+	rpc.registerRequest(
+		SERVICE_ID,
+		method.read,
+		false,
+		pds$err$read.ERROR_ENCODERS,
+		async (from: A, call: Call<A>, signal: AbortSignal) => {
+			const request = call.decode(pds$app$Files$read$Request.deserialize);
+			const response = await server.read(from, request, signal);
+			return call.encode((output) =>
+				pds$app$Files$read$Response.serialize(response, output)
+			);
+		},
+	);
+}
+
+export class Client<A> {
+	constructor(readonly remote: Remote<A>) {}
+
+	withStreamWindow(window: number): Client<A> {
+		return new Client(this.remote.withStreamWindow(window));
+	}
+
+	stat(signal?: AbortSignal): Promise<pds$app$Files$stat$Response.Ty> {
+		return this.remote.request(
+			SERVICE_ID,
+			method.stat,
+			(output) => pds$app$Files$stat$Request.serialize({}, output),
+			pds$app$Files$stat$Response.deserialize,
+			ERROR_DECODERS,
+			signal,
+		);
+	}
+
+	read(signal?: AbortSignal): Promise<pds$app$Files$read$Response.Ty> {
+		return this.remote.request(
+			SERVICE_ID,
+			method.read,
+			(output) => pds$app$Files$read$Request.serialize({}, output),
+			pds$app$Files$read$Response.deserialize,
+			pds$err$read.ERROR_DECODERS,
+			signal,
+		);
+	}
+}
+
+=== app/Files/read/error.ts ===
+import * as pds$app$AuthDenied from "../../AuthDenied.ts";
+import * as pds$app$Missing from "../../Missing.ts";
+import * as pds$app$RateLimited from "../../RateLimited.ts";
+import { type ErrorDecoder, type ErrorEncoder, RpcError } from "../../../../pds.ts";
+
+export type Error = pds$app$AuthDenied.Error | pds$app$RateLimited.Error | pds$app$Missing.Error | RpcError;
+
+export const ERROR_DECODERS: ReadonlyMap<number, ErrorDecoder> = new Map<number, ErrorDecoder>([
+	[pds$app$AuthDenied.ERROR_ID, (input) => new pds$app$AuthDenied.Error(pds$app$AuthDenied.deserialize(input))],
+	[pds$app$RateLimited.ERROR_ID, (input) => new pds$app$RateLimited.Error(pds$app$RateLimited.deserialize(input))],
+	[pds$app$Missing.ERROR_ID, (input) => new pds$app$Missing.Error(pds$app$Missing.deserialize(input))],
+]);
+
+export const ERROR_ENCODERS: ReadonlyMap<number, ErrorEncoder> = new Map<number, ErrorEncoder>([
+	[pds$app$AuthDenied.ERROR_ID, (data, output) => pds$app$AuthDenied.serialize(data as pds$app$AuthDenied.Ty, output)],
+	[pds$app$RateLimited.ERROR_ID, (data, output) => pds$app$RateLimited.serialize(data as pds$app$RateLimited.Ty, output)],
+	[pds$app$Missing.ERROR_ID, (data, output) => pds$app$Missing.serialize(data as pds$app$Missing.Ty, output)],
+]);
+
+export function isError(e: unknown): e is Error {
+	return e instanceof pds$app$AuthDenied.Error || e instanceof pds$app$RateLimited.Error || e instanceof pds$app$Missing.Error || e instanceof RpcError;
+}
+
+=== app/Missing.ts ===
+import { BifrostError } from "../../pds.ts";
+import * as pds$u8 from "../u8.ts";
+import type { Input, Output } from "../../pds.ts";
+
+export type Ty = {
+	code: pds$u8.Ty;
+};
+
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$u8.serialize_bytes(_0.code, output);
+}
+
+export function deserialize_bytes(input: Input): Ty {
+	const f_code = pds$u8.deserialize_bytes(input);
+	return { code: f_code };
+}
+
+export function size_of_bytes(_0: Ty): number {
+	return pds$u8.size_of_bytes(_0.code);
+}
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
+
+export const ERROR_ID = 0xe6f0340a;
+export const ERROR_NAME = "app::Missing";
+
+export class Error extends BifrostError<Ty> {
+	static readonly ERROR_ID = ERROR_ID;
+	static readonly ERROR_NAME = ERROR_NAME;
+	readonly kind = "Missing" as const;
+	constructor(data: Ty) {
+		super(ERROR_ID, ERROR_NAME, "missing code " + String(data.code), data);
+	}
+}

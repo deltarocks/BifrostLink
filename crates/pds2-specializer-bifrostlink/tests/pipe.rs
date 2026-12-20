@@ -64,44 +64,39 @@ fn registry() -> Registry {
 fn generated() -> std::collections::HashMap<PathBuf, String> {
 	let reg = registry();
 	let mut out = Default::default();
-	rust::generate(&types(&reg), &mut out, &reg, None, None, &[]).unwrap();
+	rust::generate(&types(&reg), &mut out, &reg, None, &[]).unwrap();
 	out
 }
 
-fn move_only(file: &str) {
-	assert!(file.contains("#[derive(Debug)]"), "{file}");
-	assert!(!file.contains("Clone"), "{file}");
-	assert!(!file.contains("PartialEq"), "{file}");
+fn snapshot_files(out: &std::collections::HashMap<PathBuf, String>, names: &[&str]) -> String {
+	names
+		.iter()
+		.map(|name| format!("=== {name} ===\n{}", out[&PathBuf::from(name)]))
+		.collect::<Vec<_>>()
+		.join("\n")
 }
 
 #[test]
-fn holders_are_move_only() {
+fn holders_and_unions_are_move_only() {
 	let out = generated();
-	let holder = &out[&PathBuf::from("holder.rs")];
-	assert!(holder.contains("pub io: ::bifrostlink::Pipe"), "{holder}");
-	move_only(holder);
-	let pipe = &out[&PathBuf::from("pipe.rs")];
-	assert!(
-		pipe.contains("::bifrostlink::pds::pipe::serialize"),
-		"{pipe}"
-	);
-}
-
-#[test]
-fn unions_inside_containers_are_move_only() {
-	let out = generated();
-	move_only(&out[&PathBuf::from("stdio.rs")]);
-	move_only(&out[&PathBuf::from("spec.rs")]);
-	let plain = &out[&PathBuf::from("plain.rs")];
-	assert!(plain.contains("Clone"), "{plain}");
+	insta::assert_snapshot!(snapshot_files(
+		&out,
+		&["holder.rs", "pipe.rs", "stdio.rs", "spec.rs", "plain.rs"]
+	));
 }
 
 #[test]
 fn views_reject_pipes() {
 	let reg = registry();
+	let schema = format!("{SCHEMA}\noutput(view) {{ repr(rust::view) {{ codec(bytes) {{ def(Holder); }}; }}; }};");
+	let types = mir::from_hir(
+		&hir::parse_ast(ast::parse(&schema).unwrap(), &reg).unwrap(),
+		&reg,
+	)
+	.unwrap();
 	let mut out = Default::default();
-	let e = rust::generate(&types(&reg), &mut out, &reg, Some(""), None, &[]).unwrap_err();
-	assert!(format!("{e:#}").contains("move-only"), "{e:#}");
+	let e = rust::generate(&types, &mut out, &reg, None, &[]).unwrap_err();
+	insta::assert_snapshot!(format!("{e:#}"));
 }
 
 #[test]
@@ -109,19 +104,7 @@ fn typescript_pipes_go_through_the_runtime() {
 	let reg = registry();
 	let mut out = Default::default();
 	pds2_core::generator::typescript::generator(&types(&reg), &mut out, &reg).unwrap();
-	let holder = &out[&PathBuf::from("Holder.ts")];
-	assert!(holder.contains("io: Pipe;"), "{holder}");
-	let stdio = &out[&PathBuf::from("Stdio.ts")];
-	assert!(stdio.contains("{ kind: \"pipe\"; value: Pipe }"), "{stdio}");
-	let pipe = &out[&PathBuf::from("pipe.ts")];
-	for expected in [
-		"import { type DecodeInput, type EncodeOutput, type Input, type Output, type Pipe, pipe } from \"../pds.ts\";",
-		"export type Ty = Pipe;",
-		"pipe.serialize(_0, output);",
-		"return pipe.deserialize(input);",
-	] {
-		assert!(pipe.contains(expected), "{expected:?} missing from {pipe}");
-	}
+	insta::assert_snapshot!(snapshot_files(&out, &["Holder.ts", "Stdio.ts", "pipe.ts"]));
 }
 
 #[test]
@@ -149,44 +132,34 @@ def(Transfer) => container {
 	let mir = mir::from_hir(&hir, &reg).unwrap();
 
 	let mut rs_out = Default::default();
-	rust::generate(&mir, &mut rs_out, &reg, None, None, &[]).unwrap();
-	let transfer_rs = &rs_out[&PathBuf::from("transfer.rs")];
-	assert!(transfer_rs.contains("pub duplex: ::bifrostlink::Pipe,"), "{transfer_rs}");
-	assert!(
-		transfer_rs.contains("pub explicit_duplex: ::bifrostlink::Pipe,"),
-		"{transfer_rs}"
-	);
-	assert!(
-		transfer_rs.contains("pub reader: ::bifrostlink::PipeReader,"),
-		"{transfer_rs}"
-	);
-	assert!(
-		transfer_rs.contains("pub writer: ::bifrostlink::PipeWriter,"),
-		"{transfer_rs}"
-	);
-	move_only(transfer_rs);
-	assert!(
-		rs_out[&PathBuf::from("pipe/duplex.rs")].contains("::bifrostlink::pds::pipe::serialize")
-	);
-	assert!(
-		rs_out[&PathBuf::from("pipe/read.rs")]
-			.contains("::bifrostlink::pds::pipe_reader::serialize")
-	);
-	assert!(
-		rs_out[&PathBuf::from("pipe/write.rs")]
-			.contains("::bifrostlink::pds::pipe_writer::serialize")
+	rust::generate(&mir, &mut rs_out, &reg, None, &[]).unwrap();
+	insta::assert_snapshot!(
+		"directional_pipes_rust",
+		snapshot_files(
+			&rs_out,
+			&[
+				"transfer.rs",
+				"pipe/duplex.rs",
+				"pipe/read.rs",
+				"pipe/write.rs",
+			]
+		)
 	);
 
 	let mut ts_out = Default::default();
 	pds2_core::generator::typescript::generator(&mir, &mut ts_out, &reg).unwrap();
-	let transfer_ts = &ts_out[&PathBuf::from("Transfer.ts")];
-	assert!(transfer_ts.contains("duplex: Pipe;"), "{transfer_ts}");
-	assert!(transfer_ts.contains("explicit_duplex: Pipe;"), "{transfer_ts}");
-	assert!(transfer_ts.contains("reader: PipeReader;"), "{transfer_ts}");
-	assert!(transfer_ts.contains("writer: PipeWriter;"), "{transfer_ts}");
-	assert!(ts_out[&PathBuf::from("pipe/duplex.ts")].contains("pipe.serialize(_0, output);"));
-	assert!(ts_out[&PathBuf::from("pipe/read.ts")].contains("pipeReader.serialize(_0, output);"));
-	assert!(ts_out[&PathBuf::from("pipe/write.ts")].contains("pipeWriter.serialize(_0, output);"));
+	insta::assert_snapshot!(
+		"directional_pipes_ts",
+		snapshot_files(
+			&ts_out,
+			&[
+				"Transfer.ts",
+				"pipe/duplex.ts",
+				"pipe/read.ts",
+				"pipe/write.ts",
+			]
+		)
+	);
 }
 
 #[test]
@@ -201,5 +174,5 @@ def(Bad) => container {
 "#;
 	let reg = registry();
 	let err = hir::parse_ast(ast::parse(schema).unwrap(), &reg).unwrap_err();
-	assert!(format!("{err:#}").contains("unknown variant"), "{err:#}");
+	insta::assert_snapshot!(format!("{err:#}"));
 }

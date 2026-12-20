@@ -1,0 +1,75 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/result.rs
+expression: "format!(\"=== Holder.ts ===\\n{holder}\\n=== {} ===\\n{result}\",\nresult_path.display())"
+---
+=== Holder.ts ===
+import * as pds$result_u8_u16 from "./result_u8_u16.ts";
+import type * as pds$u16 from "./u16.ts";
+import type * as pds$u8 from "./u8.ts";
+import type { Input, Output } from "../pds.ts";
+
+export type Ty = {
+	outcome: { kind: "ok"; value: pds$u16.Ty } | { kind: "err"; value: pds$u8.Ty };
+};
+
+export function serialize_bytes(_0: Ty, output: Output): void {
+	pds$result_u8_u16.serialize_bytes(_0.outcome, output);
+}
+
+export function deserialize_bytes(input: Input): Ty {
+	const __v0_outcome = pds$result_u8_u16.deserialize_bytes(input);
+	return { outcome: __v0_outcome };
+}
+
+export function size_of_bytes(_0: Ty): number {
+	let __size = 0;
+	__size += pds$result_u8_u16.size_of_bytes(_0.outcome);
+	return __size;
+}
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
+
+=== result_u8_u16.ts ===
+import * as pds$u16 from "./u16.ts";
+import * as pds$u8 from "./u8.ts";
+import { errors, type Input, type Output } from "../pds.ts";
+
+export type Ty =
+	| { kind: "ok"; value: pds$u16.Ty }
+	| { kind: "err"; value: pds$u8.Ty };
+
+export function serialize_bytes(_0: Ty, output: Output): void {
+	if (_0.kind === "ok") {
+		pds$u8.serialize_bytes(0, output);
+		pds$u16.serialize_bytes(_0.value, output);
+	} else {
+		pds$u8.serialize_bytes(1, output);
+		pds$u8.serialize_bytes(_0.value, output);
+	}
+}
+
+export function deserialize_bytes(input: Input): Ty {
+	switch (pds$u8.deserialize_bytes(input)) {
+		case 0:
+			return { kind: "ok", value: pds$u16.deserialize_bytes(input) };
+		case 1:
+			return { kind: "err", value: pds$u8.deserialize_bytes(input) };
+		default:
+			throw new errors.NoArmMatched.Error();
+	}
+}
+
+export function size_of_bytes(_0: Ty): number {
+	return pds$u8.size_of_bytes(0) +
+		(_0.kind === "ok" ? pds$u16.size_of_bytes(_0.value) : pds$u8.size_of_bytes(_0.value));
+}
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

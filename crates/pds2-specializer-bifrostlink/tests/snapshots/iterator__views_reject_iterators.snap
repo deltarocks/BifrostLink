@@ -1,0 +1,5 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/iterator.rs
+expression: "format!(\"{e:#}\")"
+---
+views can't include Choice: it holds a move-only value (such as a resource)

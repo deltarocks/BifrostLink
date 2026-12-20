@@ -1,0 +1,5 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/resource.rs
+expression: "format!(\"{e:#}\")"
+---
+views can't include Holder: it holds a move-only value (such as a resource)

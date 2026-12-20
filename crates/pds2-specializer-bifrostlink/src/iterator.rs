@@ -1,16 +1,14 @@
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, bail};
 use genco::lang::{Rust, rust};
 use genco::prelude::*;
 use pds2_core::hir::TypeId;
 use pds2_core::lang::{JavaScript, js};
-use pds2_core::mir::{self, Construction};
-use pds2_core::specializer::eval::{Target, Val};
+use pds2_core::mir;
 use pds2_core::specializer::{
 	CodecCx, Embed, FunctionCodegen, Names, NativeLayout, RustCodecCx, RustCx, RustRepr,
 	RustWireCodec, SlotVisitor, StructCodegen, TsCodecCx, TsCx, TsDefault, TsWireCodec, VALUE,
 	specialization_use, visit_specialization,
 };
-use pds2_specializer_bytes::{Encoder, Encoding, Input};
 
 pub struct IteratorNative;
 
@@ -148,15 +146,6 @@ impl IteratorNative {
 	}
 }
 
-impl Encoder for IteratorNative {
-	fn encode(&self, _cx: &Encoding, _v: &Val, _out: &mut Vec<u8>) -> Result<()> {
-		bail!("iterators exist only at runtime")
-	}
-	fn decode(&self, _cx: &Encoding, _t: &Target, _input: &mut Input) -> Result<Construction> {
-		Err(anyhow!("iterators exist only at runtime"))
-	}
-}
-
 /// Facet for `watch` and `collection`, which are request-response sugar and cannot appear
 /// directly inside containers, unions, or error payloads.
 #[derive(Clone, Copy)]
@@ -208,14 +197,5 @@ impl<C: TsWireCodec> FunctionCodegen<JavaScript, C, TsDefault> for ResponseOnlyN
 			self.0,
 			self.0
 		)
-	}
-}
-
-impl Encoder for ResponseOnlyNative {
-	fn encode(&self, _cx: &Encoding, _v: &Val, _out: &mut Vec<u8>) -> Result<()> {
-		bail!("`{}` exists only at runtime", self.0)
-	}
-	fn decode(&self, _cx: &Encoding, _t: &Target, _input: &mut Input) -> Result<Construction> {
-		Err(anyhow!("`{}` exists only at runtime", self.0))
 	}
 }

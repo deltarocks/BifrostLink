@@ -62,36 +62,34 @@ fn registry() -> Registry {
 fn generated() -> std::collections::HashMap<PathBuf, String> {
 	let reg = registry();
 	let mut out = Default::default();
-	rust::generate(&types(&reg), &mut out, &reg, None, None, &[]).unwrap();
+	rust::generate(&types(&reg), &mut out, &reg, None, &[]).unwrap();
 	out
-}
-
-fn move_only(file: &str) {
-	assert!(file.contains("#[derive(Debug)]"), "{file}");
-	assert!(!file.contains("Clone"), "{file}");
-	assert!(!file.contains("PartialEq"), "{file}");
 }
 
 #[test]
 fn iterator_holders_are_move_only() {
 	let out = generated();
-	let holder = &out[&PathBuf::from("holder.rs")];
-	assert!(
-		holder.contains("pub chunks: ::bifrostlink::Stream<super::U8>"),
-		"{holder}"
+	insta::assert_snapshot!(
+		["holder.rs", "choice.rs", "plain.rs"]
+			.into_iter()
+			.map(|name| format!("=== {name} ===\n{}", out[&PathBuf::from(name)]))
+			.collect::<Vec<_>>()
+			.join("\n")
 	);
-	move_only(holder);
-	move_only(&out[&PathBuf::from("choice.rs")]);
-	let plain = &out[&PathBuf::from("plain.rs")];
-	assert!(plain.contains("Clone"), "{plain}");
 }
 
 #[test]
 fn views_reject_iterators() {
 	let reg = registry();
+	let schema = format!("{SCHEMA}\noutput(view) {{ repr(rust::view) {{ codec(bytes) {{ def(Choice); }}; }}; }};");
+	let types = mir::from_hir(
+		&hir::parse_ast(ast::parse(&schema).unwrap(), &reg).unwrap(),
+		&reg,
+	)
+	.unwrap();
 	let mut out = Default::default();
-	let e = rust::generate(&types(&reg), &mut out, &reg, Some(""), None, &[]).unwrap_err();
-	assert!(format!("{e:#}").contains("move-only"), "{e:#}");
+	let e = rust::generate(&types, &mut out, &reg, None, &[]).unwrap_err();
+	insta::assert_snapshot!(format!("{e:#}"));
 }
 
 #[test]
@@ -99,11 +97,11 @@ fn typescript_iterators_go_through_the_runtime() {
 	let reg = registry();
 	let mut out = Default::default();
 	pds2_core::generator::typescript::generator(&types(&reg), &mut out, &reg).unwrap();
-	let holder = &out[&PathBuf::from("Holder.ts")];
-	assert!(holder.contains("chunks: Stream<pds$u8.Ty>;"), "{holder}");
-	let choice = &out[&PathBuf::from("Choice.ts")];
-	assert!(
-		choice.contains("{ kind: \"stream\"; value: Stream<pds$u8.Ty> }"),
-		"{choice}"
+	insta::assert_snapshot!(
+		["Holder.ts", "Choice.ts"]
+			.into_iter()
+			.map(|name| format!("=== {name} ===\n{}", out[&PathBuf::from(name)]))
+			.collect::<Vec<_>>()
+			.join("\n")
 	);
 }

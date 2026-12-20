@@ -1,15 +1,13 @@
-use anyhow::{Result, anyhow, bail};
+use anyhow::Result;
 use genco::lang::{Rust, rust};
 use genco::prelude::*;
 use pds2_core::hir::TypeId;
 use pds2_core::lang::{JavaScript, js};
-use pds2_core::mir::{self, Construction};
-use pds2_core::specializer::eval::{Target, Val};
+use pds2_core::mir;
 use pds2_core::specializer::{
 	CodecCx, FunctionCodegen, Names, StructCodegen, TsCx, NativeLayout, SlotVisitor, RustRepr, RustCx, RustCodecCx, RustWireCodec,
 	TsCodecCx, TsDefault, TsWireCodec,
 };
-use pds2_specializer_bytes::{Encoder, Encoding, Input};
 
 pub struct PipeNative;
 
@@ -163,14 +161,5 @@ impl PipeNative {
 				return $codec.size_of(_0);
 			}
 		})
-	}
-}
-
-impl Encoder for PipeNative {
-	fn encode(&self, _cx: &Encoding, _v: &Val, _out: &mut Vec<u8>) -> Result<()> {
-		bail!("pipes exist only at runtime")
-	}
-	fn decode(&self, _cx: &Encoding, _t: &Target, _input: &mut Input) -> Result<Construction> {
-		Err(anyhow!("pipes exist only at runtime"))
 	}
 }

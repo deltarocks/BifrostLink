@@ -1,6 +1,18 @@
 use genco::quote;
+use pds2_core::codec::{CodecError, CodecIr, CodecLowering, LoweringCx};
 use pds2_core::specializer::{Direction, Facets, Registry, RustShared, TsDefault};
-use pds2_specializer_bytes::register_encoder;
+
+struct RuntimeOnly(&'static str);
+
+impl CodecLowering for RuntimeOnly {
+	fn lower(&self, cx: &LoweringCx) -> anyhow::Result<CodecIr> {
+		let mut enc = cx.block();
+		enc.fail(CodecError::message(self.0));
+		let mut dec = cx.block();
+		dec.fail(CodecError::message(self.0));
+		Ok(cx.ir(enc.finish_unit(), dec.finish_unit()))
+	}
+}
 
 mod cap;
 mod error;
@@ -25,7 +37,7 @@ fn register_facets(reg: &mut Facets) {
 	reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::RustView>("resource", resource::ResourceNative);
 	reg.register_codegen::<pds2_core::specializer::TsDefault>("resource", resource::ResourceNative);
 	reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::TsDefault>("resource", resource::ResourceNative);
-	register_encoder(reg, "resource", resource::ResourceNative);
+	reg.register_codec_lowering("resource", "bytes", RuntimeOnly("resources exist only at runtime"));
 	reg.register_layout("pipe", pipe::PipeNative);
 	reg.register_codegen::<pds2_core::specializer::RustDefault>("pipe", pipe::PipeNative);
 	reg.register_codegen::<pds2_core::specializer::RustShared>("pipe", pipe::PipeNative);
@@ -35,7 +47,7 @@ fn register_facets(reg: &mut Facets) {
 	reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::RustView>("pipe", pipe::PipeNative);
 	reg.register_codegen::<pds2_core::specializer::TsDefault>("pipe", pipe::PipeNative);
 	reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::TsDefault>("pipe", pipe::PipeNative);
-	register_encoder(reg, "pipe", pipe::PipeNative);
+	reg.register_codec_lowering("pipe", "bytes", RuntimeOnly("pipes exist only at runtime"));
 	reg.register_layout("iterator", iterator::IteratorNative);
 	reg.register_codegen::<pds2_core::specializer::RustDefault>("iterator", iterator::IteratorNative);
 	reg.register_codegen::<pds2_core::specializer::RustShared>("iterator", iterator::IteratorNative);
@@ -45,7 +57,7 @@ fn register_facets(reg: &mut Facets) {
 	reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::RustView>("iterator", iterator::IteratorNative);
 	reg.register_codegen::<pds2_core::specializer::TsDefault>("iterator", iterator::IteratorNative);
 	reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::TsDefault>("iterator", iterator::IteratorNative);
-	register_encoder(reg, "iterator", iterator::IteratorNative);
+	reg.register_codec_lowering("iterator", "bytes", RuntimeOnly("iterators exist only at runtime"));
 	for name in ["watch", "collection"] {
 		let facet = iterator::ResponseOnlyNative(name);
 		reg.register_layout(name, facet);
@@ -57,7 +69,7 @@ fn register_facets(reg: &mut Facets) {
 		reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::RustView>(name, facet);
 		reg.register_codegen::<pds2_core::specializer::TsDefault>(name, facet);
 		reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::TsDefault>(name, facet);
-		register_encoder(reg, name, facet);
+		reg.register_codec_lowering(name, "bytes", RuntimeOnly("response-only streams exist only at runtime"));
 	}
 	reg.register_layout("cap", cap::CapNative);
 	reg.register_codegen::<pds2_core::specializer::RustDefault>("cap", cap::CapNative);
@@ -68,7 +80,7 @@ fn register_facets(reg: &mut Facets) {
 	reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::RustView>("cap", cap::CapNative);
 	reg.register_codegen::<pds2_core::specializer::TsDefault>("cap", cap::CapNative);
 	reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::TsDefault>("cap", cap::CapNative);
-	register_encoder(reg, "cap", cap::CapNative);
+	reg.register_codec_lowering("cap", "bytes", RuntimeOnly("capabilities exist only at runtime"));
 	for native in ["resource", "pipe", "iterator", "cap"] {
 		reg.register_requirement::<pds2_specializer_bytes::Bytes, RustShared>(native, Direction::Input, |_| {
 			quote!(::bifrostlink::pds::DecodeBacking)
@@ -98,7 +110,7 @@ fn register_facets(reg: &mut Facets) {
 	reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::RustView>("result", result::ResultNative);
 	reg.register_codegen::<pds2_core::specializer::TsDefault>("result", result::ResultNative);
 	reg.register_functions::<pds2_specializer_bytes::Bytes, pds2_core::specializer::TsDefault>("result", result::ResultNative);
-	register_encoder(reg, "result", result::ResultNative);
+	reg.register_codec_lowering("result", "bytes", RuntimeOnly("result values exist only at runtime"));
 }
 
 pub fn register(reg: &mut Registry) {

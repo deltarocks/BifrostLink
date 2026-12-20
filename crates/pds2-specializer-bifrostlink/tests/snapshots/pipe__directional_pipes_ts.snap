@@ -1,0 +1,120 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/pipe.rs
+expression: "snapshot_files(&ts_out,\n&[\"Transfer.ts\", \"pipe/duplex.ts\", \"pipe/read.ts\", \"pipe/write.ts\",])"
+---
+=== Transfer.ts ===
+import * as pds$pipe$duplex from "./pipe/duplex.ts";
+import * as pds$pipe$read from "./pipe/read.ts";
+import * as pds$pipe$write from "./pipe/write.ts";
+import * as pds$u8 from "./u8.ts";
+import type { DecodeInput, EncodeOutput, Input, Output, Pipe, PipeReader, PipeWriter } from "../pds.ts";
+
+export type Ty = {
+	duplex: Pipe;
+	explicit_duplex: Pipe;
+	reader: PipeReader;
+	writer: PipeWriter;
+	tag: pds$u8.Ty;
+};
+
+export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
+	pds$pipe$duplex.serialize_bytes(_0.duplex, output);
+	pds$pipe$duplex.serialize_bytes(_0.explicit_duplex, output);
+	pds$pipe$read.serialize_bytes(_0.reader, output);
+	pds$pipe$write.serialize_bytes(_0.writer, output);
+	pds$u8.serialize_bytes(_0.tag, output);
+}
+
+export function deserialize_bytes(input: Input & DecodeInput): Ty {
+	const __v0_duplex = pds$pipe$duplex.deserialize_bytes(input);
+	const __v1_explicit_duplex = pds$pipe$duplex.deserialize_bytes(input);
+	const __v2_reader = pds$pipe$read.deserialize_bytes(input);
+	const __v3_writer = pds$pipe$write.deserialize_bytes(input);
+	const __v4_tag = pds$u8.deserialize_bytes(input);
+	return { duplex: __v0_duplex, explicit_duplex: __v1_explicit_duplex, reader: __v2_reader, writer: __v3_writer, tag: __v4_tag };
+}
+
+export function size_of_bytes(_0: Ty): number {
+	let __size = 0;
+	__size += pds$pipe$duplex.size_of_bytes(_0.duplex);
+	__size += pds$pipe$duplex.size_of_bytes(_0.explicit_duplex);
+	__size += pds$pipe$read.size_of_bytes(_0.reader);
+	__size += pds$pipe$write.size_of_bytes(_0.writer);
+	__size += pds$u8.size_of_bytes(_0.tag);
+	return __size;
+}
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
+
+=== pipe/duplex.ts ===
+import { type DecodeInput, type EncodeOutput, type Input, type Output, type Pipe, pipe } from "../../pds.ts";
+
+export type Ty = Pipe;
+
+export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
+	pipe.serialize(_0, output);
+}
+
+export function deserialize_bytes(input: Input & DecodeInput): Ty {
+	return pipe.deserialize(input);
+}
+
+export function size_of_bytes(_0: Ty): number {
+	return pipe.size_of(_0);
+}
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
+
+=== pipe/read.ts ===
+import { type DecodeInput, type EncodeOutput, type Input, type Output, type PipeReader, pipeReader } from "../../pds.ts";
+
+export type Ty = PipeReader;
+
+export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
+	pipeReader.serialize(_0, output);
+}
+
+export function deserialize_bytes(input: Input & DecodeInput): Ty {
+	return pipeReader.deserialize(input);
+}
+
+export function size_of_bytes(_0: Ty): number {
+	return pipeReader.size_of(_0);
+}
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
+
+=== pipe/write.ts ===
+import { type DecodeInput, type EncodeOutput, type Input, type Output, type PipeWriter, pipeWriter } from "../../pds.ts";
+
+export type Ty = PipeWriter;
+
+export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
+	pipeWriter.serialize(_0, output);
+}
+
+export function deserialize_bytes(input: Input & DecodeInput): Ty {
+	return pipeWriter.deserialize(input);
+}
+
+export function size_of_bytes(_0: Ty): number {
+	return pipeWriter.size_of(_0);
+}
+
+export {
+	deserialize_bytes as deserialize,
+	serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

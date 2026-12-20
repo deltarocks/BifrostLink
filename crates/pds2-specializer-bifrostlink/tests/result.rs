@@ -44,16 +44,16 @@ fn result_is_a_std_result() {
 	)
 	.unwrap();
 	let mut out = Default::default();
-	rust::generate(&types, &mut out, &reg, None, None, &[]).unwrap();
+	rust::generate(&types, &mut out, &reg, None, &[]).unwrap();
 	let holder = &out[&PathBuf::from("holder.rs")];
-	assert!(holder.contains("::core::result::Result<"), "{holder}");
-	assert!(holder.contains("Clone"), "{holder}");
-	let result = out
+	let (result_path, result) = out
 		.iter()
 		.find(|(path, _)| path.to_string_lossy().starts_with("result"))
-		.map(|(_, v)| v)
 		.expect("result module");
-	assert!(result.contains("NoArmMatched"), "{result}");
+	insta::assert_snapshot!(format!(
+		"=== holder.rs ===\n{holder}\n=== {} ===\n{result}",
+		result_path.display()
+	));
 }
 
 #[test]
@@ -70,18 +70,12 @@ fn result_is_tagged_in_typescript() {
 	let mut out = Default::default();
 	pds2_core::generator::typescript::generator(&types, &mut out, &reg).unwrap();
 	let holder = &out[&PathBuf::from("Holder.ts")];
-	assert!(
-		holder
-			.contains("{ kind: \"ok\"; value: pds$u16.Ty } | { kind: \"err\"; value: pds$u8.Ty }"),
-		"{holder}"
-	);
-	let result = out
+	let (result_path, result) = out
 		.iter()
 		.find(|(path, _)| path.to_string_lossy().starts_with("result"))
-		.map(|(_, v)| v)
 		.expect("result module");
-	assert!(
-		result.contains("case 1:\n\t\t\treturn { kind: \"err\""),
-		"{result}"
-	);
+	insta::assert_snapshot!(format!(
+		"=== Holder.ts ===\n{holder}\n=== {} ===\n{result}",
+		result_path.display()
+	));
 }

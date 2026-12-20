@@ -1,0 +1,133 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: "snapshot_files(&out, &[\"remowt/Pty/service.ts\", \"remowt/Pty/mod.ts\"])"
+---
+=== remowt/Pty/service.ts ===
+import * as pds$protocol$error from "../error.ts";
+import * as pds$remowt$Pty$exited$Request from "./exited/Request.ts";
+import * as pds$remowt$Pty$open_shell$Request from "./open_shell/Request.ts";
+import * as pds$remowt$Pty$open_shell$Response from "./open_shell/Response.ts";
+import * as pds$remowt$Pty$resize$Request from "./resize/Request.ts";
+import type { Call, Remote, Rpc } from "../../../pds.ts";
+
+export const SERVICE_NAME = "remowt::Pty";
+export const SERVICE_ID = 0xd6496871;
+
+export type Error = pds$protocol$error.Error;
+export const ERROR_DECODERS = pds$protocol$error.ERROR_DECODERS;
+export const ERROR_ENCODERS = pds$protocol$error.ERROR_ENCODERS;
+export const isError = pds$protocol$error.isError;
+
+export const method = {
+	open_shell: 1,
+	resize: 2,
+	exited: 3,
+} as const;
+
+export interface Server<A> {
+	open_shell(
+		from: A,
+		request: pds$remowt$Pty$open_shell$Request.Ty,
+		signal: AbortSignal,
+	):
+		| Promise<pds$remowt$Pty$open_shell$Response.Ty>
+		| pds$remowt$Pty$open_shell$Response.Ty;
+	resize(
+		from: A,
+		request: pds$remowt$Pty$resize$Request.Ty,
+		signal: AbortSignal,
+	): Promise<void> | void;
+	exited(
+		from: A,
+		request: pds$remowt$Pty$exited$Request.Ty,
+	): Promise<void> | void;
+}
+
+export function register_endpoints<A>(server: Server<A>, rpc: Rpc<A>): void {
+	rpc.registerService(SERVICE_ID, SERVICE_NAME);
+	rpc.registerRequest(
+		SERVICE_ID,
+		method.open_shell,
+		true,
+		ERROR_ENCODERS,
+		async (from: A, call: Call<A>, signal: AbortSignal) => {
+			const request = call.decode(
+				pds$remowt$Pty$open_shell$Request.deserialize,
+			);
+			const response = await server.open_shell(from, request, signal);
+			return call.encode((output) =>
+				pds$remowt$Pty$open_shell$Response.serialize(response, output)
+			);
+		},
+	);
+	rpc.registerRequest(
+		SERVICE_ID,
+		method.resize,
+		false,
+		ERROR_ENCODERS,
+		async (from: A, call: Call<A>, signal: AbortSignal) => {
+			const request = call.decode(pds$remowt$Pty$resize$Request.deserialize);
+			const response = await server.resize(from, request, signal);
+			return call.encode(() => {});
+		},
+	);
+	rpc.registerNotification(
+		SERVICE_ID,
+		method.exited,
+		true,
+		async (from: A, call: Call<A>) => {
+			const request = call.decode(pds$remowt$Pty$exited$Request.deserialize);
+			await server.exited(from, request);
+		},
+	);
+}
+
+export class Client<A> {
+	constructor(readonly remote: Remote<A>) {}
+
+	withStreamWindow(window: number): Client<A> {
+		return new Client(this.remote.withStreamWindow(window));
+	}
+
+	open_shell(
+		request: pds$remowt$Pty$open_shell$Request.Ty,
+		signal?: AbortSignal,
+	): Promise<pds$remowt$Pty$open_shell$Response.Ty> {
+		return this.remote.request(
+			SERVICE_ID,
+			method.open_shell,
+			(output) => pds$remowt$Pty$open_shell$Request.serialize(request, output),
+			pds$remowt$Pty$open_shell$Response.deserialize,
+			ERROR_DECODERS,
+			signal,
+		);
+	}
+
+	resize(
+		request: pds$remowt$Pty$resize$Request.Ty,
+		signal?: AbortSignal,
+	): Promise<void> {
+		return this.remote.request(
+			SERVICE_ID,
+			method.resize,
+			(output) => pds$remowt$Pty$resize$Request.serialize(request, output),
+			() => undefined,
+			ERROR_DECODERS,
+			signal,
+		);
+	}
+
+	exited(request: pds$remowt$Pty$exited$Request.Ty): void {
+		this.remote.notify(
+			SERVICE_ID,
+			method.exited,
+			(output) => pds$remowt$Pty$exited$Request.serialize(request, output),
+		);
+	}
+}
+
+=== remowt/Pty/mod.ts ===
+export * as exited from "./exited/mod.ts";
+export * as open_shell from "./open_shell/mod.ts";
+export * as resize from "./resize/mod.ts";
+export * from "./service.ts";

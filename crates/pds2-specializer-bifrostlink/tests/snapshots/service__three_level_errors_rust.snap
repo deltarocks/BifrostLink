@@ -1,0 +1,668 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: "snapshot_files(&out,\n&[\"app/mod.rs\", \"app/plain/mod.rs\", \"app/plain/ping/mod.rs\",\n\"app/files/mod.rs\", \"app/files/stat/mod.rs\", \"app/files/read/mod.rs\",])"
+---
+=== app/mod.rs ===
+pub mod auth_denied;
+pub mod files;
+pub mod missing;
+pub mod plain;
+pub mod rate_limited;
+
+pub use self::auth_denied::AuthDenied;
+pub use self::missing::Missing;
+pub use self::rate_limited::RateLimited;
+
+impl ::core::fmt::Display for self::AuthDenied {
+	fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+		f.write_str("auth denied")
+	}
+}
+
+impl ::core::error::Error for self::AuthDenied {}
+
+impl ::core::fmt::Display for self::RateLimited {
+	fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+		write!(f, "RateLimited(retry_ms={:?})", &self.retry_ms)
+	}
+}
+
+impl ::core::error::Error for self::RateLimited {}
+
+impl ::core::fmt::Display for self::Missing {
+	fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+		write!(f, "missing code {}", &self.code)
+	}
+}
+
+impl ::core::error::Error for self::Missing {}
+
+impl self::AuthDenied {
+	pub const ERROR_ID: u32 = 0x9c572479;
+	pub const ERROR_NAME: &'static str = "app::AuthDenied";
+}
+
+impl self::RateLimited {
+	pub const ERROR_ID: u32 = 0x7211ecef;
+	pub const ERROR_NAME: &'static str = "app::RateLimited";
+}
+
+impl self::Missing {
+	pub const ERROR_ID: u32 = 0xe6f0340a;
+	pub const ERROR_NAME: &'static str = "app::Missing";
+}
+
+#[derive(Debug)]
+pub enum Error {
+	AuthDenied(self::AuthDenied),
+	Codec(super::BytesError),
+	Rpc(::bifrostlink::RpcError),
+}
+
+impl ::core::fmt::Display for Error {
+	fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+		match self {
+			Self::AuthDenied(__e) => ::core::fmt::Display::fmt(__e, f),
+			Self::Codec(__e) => ::core::fmt::Display::fmt(__e, f),
+			Self::Rpc(__e) => ::core::fmt::Display::fmt(__e, f),
+		}
+	}
+}
+
+impl ::core::error::Error for Error {
+	fn source(&self) -> ::core::option::Option<&(dyn ::core::error::Error + 'static)> {
+		match self {
+			Self::AuthDenied(__e) => ::core::error::Error::source(__e),
+			Self::Codec(__e) => ::core::option::Option::Some(__e),
+			Self::Rpc(__e) => ::core::error::Error::source(__e),
+		}
+	}
+}
+
+impl ::core::convert::From<self::AuthDenied> for Error {
+	fn from(__e: self::AuthDenied) -> Self {
+		Self::AuthDenied(__e)
+	}
+}
+
+impl ::core::convert::From<::bifrostlink::RpcError> for Error {
+	fn from(__e: ::bifrostlink::RpcError) -> Self {
+		match ::bifrostlink::pds::codec_error::<super::BytesError>(__e) {
+			::core::result::Result::Ok(__e) => Self::Codec(__e),
+			::core::result::Result::Err(__e) => Self::Rpc(__e),
+		}
+	}
+}
+
+impl ::core::convert::From<super::BytesError> for Error {
+	fn from(__e: super::BytesError) -> Self {
+		Self::Codec(__e)
+	}
+}
+
+impl Error {
+	#[doc(hidden)]
+	pub fn __into_wire(self) -> ::bifrostlink::pds::HandlerError {
+		match self {
+			Self::AuthDenied(__e) => ::bifrostlink::pds::HandlerError::thrown(
+				self::AuthDenied::ERROR_ID,
+				self::AuthDenied::ERROR_NAME,
+				&__e,
+				|__v, __output| (|__v, __o| self::auth_denied::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__v, __output),
+			),
+			Self::Codec(__e) => ::bifrostlink::pds::HandlerError::Rpc(::bifrostlink::RpcError::Encode(
+				::bifrostlink::pds::LinkError::codec(__e),
+			)),
+			Self::Rpc(__e) => ::bifrostlink::pds::HandlerError::Rpc(__e),
+		}
+	}
+
+	#[doc(hidden)]
+	pub fn __from_thrown(
+		id: u32,
+		name: ::std::string::String,
+		message: ::std::string::String,
+		body: ::bifrostlink::pds::Bytes,
+	) -> Self {
+		match id {
+			self::AuthDenied::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| (|__i| self::auth_denied::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)) {
+				::core::result::Result::Ok(__e) => Self::AuthDenied(__e),
+				::core::result::Result::Err(()) => {
+					Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })
+				}
+			},
+			_ => Self::Rpc(::bifrostlink::RpcError::UnknownError {
+				id,
+				name,
+				message,
+				body,
+			}),
+		}
+	}
+}
+
+=== app/plain/mod.rs ===
+pub mod ping;
+
+pub const SERVICE_NAME: &str = "app::Plain";
+pub const SERVICE_ID: u32 = 0x3f133911;
+
+pub type Error = super::Error;
+
+pub mod method {
+	pub const PING: u32 = 1;
+}
+
+pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
+	fn ping(
+		&self,
+		from: C::Address,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<self::ping::Response, self::ping::Error>,
+	> + Send;
+
+	fn register_endpoints(self, rpc: &::bifrostlink::Rpc<C>)
+	where
+		Self: Sized,
+	{
+		let __this = ::std::sync::Arc::new(self);
+		rpc.__register_service(SERVICE_ID, SERVICE_NAME);
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::PING,
+				false,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::ping::Request {} = __call.decode((|__i| self::ping::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						let __response = __this.ping(__from).await.map_err(self::ping::Error::__into_wire)?;
+						__call.encode(|__output| {
+							(|__v, __o| self::ping::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__response, __output)
+						})
+					}
+				},
+			);
+		}
+	}
+}
+
+pub struct Client<C: ::bifrostlink::Config> {
+	remote: ::bifrostlink::Remote<C>,
+}
+
+impl<C: ::bifrostlink::Config> ::core::clone::Clone for Client<C> {
+	fn clone(&self) -> Self {
+		Self {
+			remote: self.remote.clone(),
+		}
+	}
+}
+
+impl<C: ::bifrostlink::Config> ::core::convert::From<::bifrostlink::Remote<C>> for Client<C> {
+	fn from(remote: ::bifrostlink::Remote<C>) -> Self {
+		Self { remote }
+	}
+}
+
+impl<C: ::bifrostlink::Config> Client<C> {
+	pub fn new(remote: ::bifrostlink::Remote<C>) -> Self {
+		Self { remote }
+	}
+
+	pub fn with_stream_window(self, window: u32) -> Self {
+		Self {
+			remote: self.remote.with_stream_window(window),
+		}
+	}
+
+	pub async fn ping(&self) -> ::core::result::Result<self::ping::Response, self::ping::Error> {
+		let __request = self::ping::Request {};
+		self.remote
+			.__request(
+				SERVICE_ID,
+				method::PING,
+				|__output| {
+					(|__v, __o| self::ping::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output)
+				},
+				|__input| {
+					(|__i| self::ping::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)
+				},
+				self::ping::Error::__from_thrown,
+			)
+			.await
+	}
+}
+
+=== app/plain/ping/mod.rs ===
+pub mod request;
+
+pub use self::request::Request;
+pub use self::response::Ty as Response;
+pub use super::super::super::u8 as response;
+
+pub type Error = super::Error;
+
+=== app/files/mod.rs ===
+pub mod read;
+pub mod stat;
+
+pub const SERVICE_NAME: &str = "app::Files";
+pub const SERVICE_ID: u32 = 0x3c2f5459;
+
+#[derive(Debug)]
+pub enum Error {
+	AuthDenied(super::AuthDenied),
+	RateLimited(super::RateLimited),
+	Codec(super::super::BytesError),
+	Rpc(::bifrostlink::RpcError),
+}
+
+impl ::core::fmt::Display for Error {
+	fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+		match self {
+			Self::AuthDenied(__e) => ::core::fmt::Display::fmt(__e, f),
+			Self::RateLimited(__e) => ::core::fmt::Display::fmt(__e, f),
+			Self::Codec(__e) => ::core::fmt::Display::fmt(__e, f),
+			Self::Rpc(__e) => ::core::fmt::Display::fmt(__e, f),
+		}
+	}
+}
+
+impl ::core::error::Error for Error {
+	fn source(&self) -> ::core::option::Option<&(dyn ::core::error::Error + 'static)> {
+		match self {
+			Self::AuthDenied(__e) => ::core::error::Error::source(__e),
+			Self::RateLimited(__e) => ::core::error::Error::source(__e),
+			Self::Codec(__e) => ::core::option::Option::Some(__e),
+			Self::Rpc(__e) => ::core::error::Error::source(__e),
+		}
+	}
+}
+
+impl ::core::convert::From<super::AuthDenied> for Error {
+	fn from(__e: super::AuthDenied) -> Self {
+		Self::AuthDenied(__e)
+	}
+}
+
+impl ::core::convert::From<super::RateLimited> for Error {
+	fn from(__e: super::RateLimited) -> Self {
+		Self::RateLimited(__e)
+	}
+}
+
+impl ::core::convert::From<::bifrostlink::RpcError> for Error {
+	fn from(__e: ::bifrostlink::RpcError) -> Self {
+		match ::bifrostlink::pds::codec_error::<super::super::BytesError>(__e) {
+			::core::result::Result::Ok(__e) => Self::Codec(__e),
+			::core::result::Result::Err(__e) => Self::Rpc(__e),
+		}
+	}
+}
+
+impl ::core::convert::From<super::super::BytesError> for Error {
+	fn from(__e: super::super::BytesError) -> Self {
+		Self::Codec(__e)
+	}
+}
+
+impl ::core::convert::From<super::Error> for Error {
+	fn from(__e: super::Error) -> Self {
+		match __e {
+			super::Error::AuthDenied(__e) => Self::AuthDenied(__e),
+			super::Error::Codec(__e) => Self::Codec(__e),
+			super::Error::Rpc(__e) => Self::Rpc(__e),
+		}
+	}
+}
+
+impl Error {
+	#[doc(hidden)]
+	pub fn __into_wire(self) -> ::bifrostlink::pds::HandlerError {
+		match self {
+			Self::AuthDenied(__e) => ::bifrostlink::pds::HandlerError::thrown(
+				super::AuthDenied::ERROR_ID,
+				super::AuthDenied::ERROR_NAME,
+				&__e,
+				|__v, __output| (|__v, __o| super::auth_denied::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__v, __output),
+			),
+			Self::RateLimited(__e) => ::bifrostlink::pds::HandlerError::thrown(
+				super::RateLimited::ERROR_ID,
+				super::RateLimited::ERROR_NAME,
+				&__e,
+				|__v, __output| (|__v, __o| super::rate_limited::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__v, __output),
+			),
+			Self::Codec(__e) => ::bifrostlink::pds::HandlerError::Rpc(::bifrostlink::RpcError::Encode(
+				::bifrostlink::pds::LinkError::codec(__e),
+			)),
+			Self::Rpc(__e) => ::bifrostlink::pds::HandlerError::Rpc(__e),
+		}
+	}
+
+	#[doc(hidden)]
+	pub fn __from_thrown(
+		id: u32,
+		name: ::std::string::String,
+		message: ::std::string::String,
+		body: ::bifrostlink::pds::Bytes,
+	) -> Self {
+		match id {
+			super::AuthDenied::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| (|__i| super::auth_denied::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)) {
+				::core::result::Result::Ok(__e) => Self::AuthDenied(__e),
+				::core::result::Result::Err(()) => {
+					Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })
+				}
+			},
+			super::RateLimited::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| (|__i| super::rate_limited::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)) {
+				::core::result::Result::Ok(__e) => Self::RateLimited(__e),
+				::core::result::Result::Err(()) => {
+					Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })
+				}
+			},
+			_ => Self::Rpc(::bifrostlink::RpcError::UnknownError {
+				id,
+				name,
+				message,
+				body,
+			}),
+		}
+	}
+}
+
+pub mod method {
+	pub const STAT: u32 = 1;
+	pub const READ: u32 = 2;
+}
+
+pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
+	fn stat(
+		&self,
+		from: C::Address,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<self::stat::Response, self::stat::Error>,
+	> + Send;
+	fn read(
+		&self,
+		from: C::Address,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<self::read::Response, self::read::Error>,
+	> + Send;
+
+	fn register_endpoints(self, rpc: &::bifrostlink::Rpc<C>)
+	where
+		Self: Sized,
+	{
+		let __this = ::std::sync::Arc::new(self);
+		rpc.__register_service(SERVICE_ID, SERVICE_NAME);
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::STAT,
+				false,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::stat::Request {} = __call.decode((|__i| self::stat::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						let __response = __this.stat(__from).await.map_err(self::stat::Error::__into_wire)?;
+						__call.encode(|__output| {
+							(|__v, __o| self::stat::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__response, __output)
+						})
+					}
+				},
+			);
+		}
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::READ,
+				false,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::read::Request {} = __call.decode((|__i| self::read::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						let __response = __this.read(__from).await.map_err(self::read::Error::__into_wire)?;
+						__call.encode(|__output| {
+							(|__v, __o| self::read::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__response, __output)
+						})
+					}
+				},
+			);
+		}
+	}
+}
+
+pub struct Client<C: ::bifrostlink::Config> {
+	remote: ::bifrostlink::Remote<C>,
+}
+
+impl<C: ::bifrostlink::Config> ::core::clone::Clone for Client<C> {
+	fn clone(&self) -> Self {
+		Self {
+			remote: self.remote.clone(),
+		}
+	}
+}
+
+impl<C: ::bifrostlink::Config> ::core::convert::From<::bifrostlink::Remote<C>> for Client<C> {
+	fn from(remote: ::bifrostlink::Remote<C>) -> Self {
+		Self { remote }
+	}
+}
+
+impl<C: ::bifrostlink::Config> Client<C> {
+	pub fn new(remote: ::bifrostlink::Remote<C>) -> Self {
+		Self { remote }
+	}
+
+	pub fn with_stream_window(self, window: u32) -> Self {
+		Self {
+			remote: self.remote.with_stream_window(window),
+		}
+	}
+
+	pub async fn stat(&self) -> ::core::result::Result<self::stat::Response, self::stat::Error> {
+		let __request = self::stat::Request {};
+		self.remote
+			.__request(
+				SERVICE_ID,
+				method::STAT,
+				|__output| {
+					(|__v, __o| self::stat::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output)
+				},
+				|__input| {
+					(|__i| self::stat::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)
+				},
+				self::stat::Error::__from_thrown,
+			)
+			.await
+	}
+
+	pub async fn read(&self) -> ::core::result::Result<self::read::Response, self::read::Error> {
+		let __request = self::read::Request {};
+		self.remote
+			.__request(
+				SERVICE_ID,
+				method::READ,
+				|__output| {
+					(|__v, __o| self::read::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output)
+				},
+				|__input| {
+					(|__i| self::read::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)
+				},
+				self::read::Error::__from_thrown,
+			)
+			.await
+	}
+}
+
+=== app/files/stat/mod.rs ===
+pub mod request;
+
+pub use self::request::Request;
+pub use self::response::Ty as Response;
+pub use super::super::super::u8 as response;
+
+pub type Error = super::Error;
+
+=== app/files/read/mod.rs ===
+pub mod request;
+
+pub use self::request::Request;
+pub use self::response::Ty as Response;
+pub use super::super::super::u8 as response;
+
+#[derive(Debug)]
+pub enum Error {
+	AuthDenied(super::super::AuthDenied),
+	RateLimited(super::super::RateLimited),
+	Missing(super::super::Missing),
+	Codec(super::super::super::BytesError),
+	Rpc(::bifrostlink::RpcError),
+}
+
+impl ::core::fmt::Display for Error {
+	fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+		match self {
+			Self::AuthDenied(__e) => ::core::fmt::Display::fmt(__e, f),
+			Self::RateLimited(__e) => ::core::fmt::Display::fmt(__e, f),
+			Self::Missing(__e) => ::core::fmt::Display::fmt(__e, f),
+			Self::Codec(__e) => ::core::fmt::Display::fmt(__e, f),
+			Self::Rpc(__e) => ::core::fmt::Display::fmt(__e, f),
+		}
+	}
+}
+
+impl ::core::error::Error for Error {
+	fn source(&self) -> ::core::option::Option<&(dyn ::core::error::Error + 'static)> {
+		match self {
+			Self::AuthDenied(__e) => ::core::error::Error::source(__e),
+			Self::RateLimited(__e) => ::core::error::Error::source(__e),
+			Self::Missing(__e) => ::core::error::Error::source(__e),
+			Self::Codec(__e) => ::core::option::Option::Some(__e),
+			Self::Rpc(__e) => ::core::error::Error::source(__e),
+		}
+	}
+}
+
+impl ::core::convert::From<super::super::AuthDenied> for Error {
+	fn from(__e: super::super::AuthDenied) -> Self {
+		Self::AuthDenied(__e)
+	}
+}
+
+impl ::core::convert::From<super::super::RateLimited> for Error {
+	fn from(__e: super::super::RateLimited) -> Self {
+		Self::RateLimited(__e)
+	}
+}
+
+impl ::core::convert::From<super::super::Missing> for Error {
+	fn from(__e: super::super::Missing) -> Self {
+		Self::Missing(__e)
+	}
+}
+
+impl ::core::convert::From<::bifrostlink::RpcError> for Error {
+	fn from(__e: ::bifrostlink::RpcError) -> Self {
+		match ::bifrostlink::pds::codec_error::<super::super::super::BytesError>(__e) {
+			::core::result::Result::Ok(__e) => Self::Codec(__e),
+			::core::result::Result::Err(__e) => Self::Rpc(__e),
+		}
+	}
+}
+
+impl ::core::convert::From<super::super::super::BytesError> for Error {
+	fn from(__e: super::super::super::BytesError) -> Self {
+		Self::Codec(__e)
+	}
+}
+
+impl ::core::convert::From<super::Error> for Error {
+	fn from(__e: super::Error) -> Self {
+		match __e {
+			super::Error::AuthDenied(__e) => Self::AuthDenied(__e),
+			super::Error::RateLimited(__e) => Self::RateLimited(__e),
+			super::Error::Codec(__e) => Self::Codec(__e),
+			super::Error::Rpc(__e) => Self::Rpc(__e),
+		}
+	}
+}
+
+impl ::core::convert::From<super::super::Error> for Error {
+	fn from(__e: super::super::Error) -> Self {
+		match __e {
+			super::super::Error::AuthDenied(__e) => Self::AuthDenied(__e),
+			super::super::Error::Codec(__e) => Self::Codec(__e),
+			super::super::Error::Rpc(__e) => Self::Rpc(__e),
+		}
+	}
+}
+
+impl Error {
+	#[doc(hidden)]
+	pub fn __into_wire(self) -> ::bifrostlink::pds::HandlerError {
+		match self {
+			Self::AuthDenied(__e) => ::bifrostlink::pds::HandlerError::thrown(
+				super::super::AuthDenied::ERROR_ID,
+				super::super::AuthDenied::ERROR_NAME,
+				&__e,
+				|__v, __output| (|__v, __o| super::super::auth_denied::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__v, __output),
+			),
+			Self::RateLimited(__e) => ::bifrostlink::pds::HandlerError::thrown(
+				super::super::RateLimited::ERROR_ID,
+				super::super::RateLimited::ERROR_NAME,
+				&__e,
+				|__v, __output| (|__v, __o| super::super::rate_limited::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__v, __output),
+			),
+			Self::Missing(__e) => ::bifrostlink::pds::HandlerError::thrown(
+				super::super::Missing::ERROR_ID,
+				super::super::Missing::ERROR_NAME,
+				&__e,
+				|__v, __output| (|__v, __o| super::super::missing::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__v, __output),
+			),
+			Self::Codec(__e) => ::bifrostlink::pds::HandlerError::Rpc(::bifrostlink::RpcError::Encode(
+				::bifrostlink::pds::LinkError::codec(__e),
+			)),
+			Self::Rpc(__e) => ::bifrostlink::pds::HandlerError::Rpc(__e),
+		}
+	}
+
+	#[doc(hidden)]
+	pub fn __from_thrown(
+		id: u32,
+		name: ::std::string::String,
+		message: ::std::string::String,
+		body: ::bifrostlink::pds::Bytes,
+	) -> Self {
+		match id {
+			super::super::AuthDenied::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| (|__i| super::super::auth_denied::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)) {
+				::core::result::Result::Ok(__e) => Self::AuthDenied(__e),
+				::core::result::Result::Err(()) => {
+					Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })
+				}
+			},
+			super::super::RateLimited::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| (|__i| super::super::rate_limited::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)) {
+				::core::result::Result::Ok(__e) => Self::RateLimited(__e),
+				::core::result::Result::Err(()) => {
+					Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })
+				}
+			},
+			super::super::Missing::ERROR_ID => match ::bifrostlink::pds::decode_error(body.as_ref(), |__input| (|__i| super::super::missing::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)) {
+				::core::result::Result::Ok(__e) => Self::Missing(__e),
+				::core::result::Result::Err(()) => {
+					Self::Rpc(::bifrostlink::RpcError::MalformedError { id, name, message })
+				}
+			},
+			_ => Self::Rpc(::bifrostlink::RpcError::UnknownError {
+				id,
+				name,
+				message,
+				body,
+			}),
+		}
+	}
+}

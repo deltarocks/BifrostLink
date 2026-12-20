@@ -1,0 +1,163 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: "ts[&PathBuf::from(\"Stream/service.ts\")]"
+---
+import * as pds$protocol$error from "../error.ts";
+import * as pds$Stream$chat$Request from "./chat/Request.ts";
+import * as pds$Stream$chat$Response from "./chat/Response.ts";
+import * as pds$Stream$download$Request from "./download/Request.ts";
+import * as pds$Stream$download$Response from "./download/Response.ts";
+import * as pds$Stream$upload$Request from "./upload/Request.ts";
+import * as pds$Stream$upload$Response from "./upload/Response.ts";
+import { type Call, cap, type Remote, type Rpc, Stream, type StreamOptions } from "../../pds.ts";
+
+export const SERVICE_NAME = "Stream";
+export const SERVICE_ID = 0x4659f9fc;
+
+export type Error = pds$protocol$error.Error;
+export const ERROR_DECODERS = pds$protocol$error.ERROR_DECODERS;
+export const ERROR_ENCODERS = pds$protocol$error.ERROR_ENCODERS;
+export const isError = pds$protocol$error.isError;
+
+export const method = {
+	download: 1,
+	upload: 2,
+	chat: 3,
+} as const;
+
+export interface Server<A> {
+	download(
+		from: A,
+		request: pds$Stream$download$Request.Ty,
+		signal: AbortSignal,
+	):
+		| Promise<Stream<pds$Stream$download$Response.Ty> | AsyncIterable<pds$Stream$download$Response.Ty>>
+		| Stream<pds$Stream$download$Response.Ty> | AsyncIterable<pds$Stream$download$Response.Ty>;
+	upload(
+		from: A,
+		request: pds$Stream$upload$Request.Ty,
+		signal: AbortSignal,
+	): Promise<pds$Stream$upload$Response.Ty> | pds$Stream$upload$Response.Ty;
+	chat(
+		from: A,
+		request: pds$Stream$chat$Request.Ty,
+		signal: AbortSignal,
+	):
+		| Promise<Stream<pds$Stream$chat$Response.Ty> | AsyncIterable<pds$Stream$chat$Response.Ty>>
+		| Stream<pds$Stream$chat$Response.Ty> | AsyncIterable<pds$Stream$chat$Response.Ty>;
+}
+
+export function register_endpoints<A>(server: Server<A>, rpc: Rpc<A>): void {
+	rpc.registerService(SERVICE_ID, SERVICE_NAME);
+	rpc.registerRequest(
+		SERVICE_ID,
+		method.download,
+		true,
+		ERROR_ENCODERS,
+		async (from: A, call: Call<A>, signal: AbortSignal) => {
+			const request = call.decode(pds$Stream$download$Request.deserialize);
+			const __streamAbort = new AbortController();
+			if (signal.aborted) __streamAbort.abort(signal.reason);
+			else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+			const __response = await server.download(
+				from,
+				request,
+				__streamAbort.signal,
+			);
+			const __stream = Stream.from(__response);
+			__stream.__linkAbort(__streamAbort);
+			__stream.__withDefaultOverflow({ kind: "block" });
+			const __handle = __stream.__intoServerHandle((item, output) => pds$Stream$download$Response.serialize(item as pds$Stream$download$Response.Ty, output), ERROR_ENCODERS);
+			return call.encodePromise(
+				(output) => cap.serialize(__handle, output),
+				(collect) => collect([], __handle),
+			);
+		},
+	);
+	rpc.registerRequest(
+		SERVICE_ID,
+		method.upload,
+		false,
+		ERROR_ENCODERS,
+		async (from: A, call: Call<A>, signal: AbortSignal) => {
+			const request = call.decode(pds$Stream$upload$Request.deserialize);
+			const response = await server.upload(from, request, signal);
+			return call.encode((output) =>
+				pds$Stream$upload$Response.serialize(response, output)
+			);
+		},
+	);
+	rpc.registerRequest(
+		SERVICE_ID,
+		method.chat,
+		true,
+		ERROR_ENCODERS,
+		async (from: A, call: Call<A>, signal: AbortSignal) => {
+			const request = call.decode(pds$Stream$chat$Request.deserialize);
+			const __streamAbort = new AbortController();
+			if (signal.aborted) __streamAbort.abort(signal.reason);
+			else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+			const __response = await server.chat(from, request, __streamAbort.signal);
+			const __stream = Stream.from(__response);
+			__stream.__linkAbort(__streamAbort);
+			__stream.__withDefaultOverflow({ kind: "block" });
+			const __handle = __stream.__intoServerHandle((item, output) => pds$Stream$chat$Response.serialize(item as pds$Stream$chat$Response.Ty, output), ERROR_ENCODERS);
+			return call.encodePromise(
+				(output) => cap.serialize(__handle, output),
+				(collect) => collect([], __handle),
+			);
+		},
+	);
+}
+
+export class Client<A> {
+	constructor(readonly remote: Remote<A>) {}
+
+	withStreamWindow(window: number): Client<A> {
+		return new Client(this.remote.withStreamWindow(window));
+	}
+
+	download(
+		request: pds$Stream$download$Request.Ty,
+		options?: StreamOptions,
+	): Stream<pds$Stream$download$Response.Ty> {
+		return this.remote.requestStreamCap(
+			SERVICE_ID,
+			method.download,
+			this.remote.streamWindow,
+			(output) => pds$Stream$download$Request.serialize(request, output),
+			pds$Stream$download$Response.deserialize,
+			ERROR_DECODERS,
+			options,
+		);
+	}
+
+	upload(
+		request: pds$Stream$upload$Request.Ty,
+		signal?: AbortSignal,
+	): Promise<pds$Stream$upload$Response.Ty> {
+		return this.remote.request(
+			SERVICE_ID,
+			method.upload,
+			(output) => pds$Stream$upload$Request.serialize(request, output),
+			pds$Stream$upload$Response.deserialize,
+			ERROR_DECODERS,
+			signal,
+		);
+	}
+
+	chat(
+		request: pds$Stream$chat$Request.Ty,
+		options?: StreamOptions,
+	): Stream<pds$Stream$chat$Response.Ty> {
+		return this.remote.requestStreamCap(
+			SERVICE_ID,
+			method.chat,
+			this.remote.streamWindow,
+			(output) => pds$Stream$chat$Request.serialize(request, output),
+			pds$Stream$chat$Response.deserialize,
+			ERROR_DECODERS,
+			options,
+		);
+	}
+}

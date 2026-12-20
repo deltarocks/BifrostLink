@@ -1,0 +1,523 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: "ts[&PathBuf::from(\"app/Workspace.ts\")]"
+---
+import * as pds$app$Workspace__rpc$agents$Request from "./Workspace__rpc/agents/Request.ts";
+import * as pds$app$Workspace__rpc$agents$Response from "./Workspace__rpc/agents/Response.ts";
+import * as pds$app$Workspace__rpc$agents$StreamKey from "./Workspace__rpc/agents/StreamKey.ts";
+import * as pds$app$Workspace__rpc$build_log$Request from "./Workspace__rpc/build_log/Request.ts";
+import * as pds$app$Workspace__rpc$build_log$Response from "./Workspace__rpc/build_log/Response.ts";
+import * as pds$app$Workspace__rpc$build_log$StreamCursor from "./Workspace__rpc/build_log/StreamCursor.ts";
+import * as pds$app$Workspace__rpc$env$Request from "./Workspace__rpc/env/Request.ts";
+import * as pds$app$Workspace__rpc$env$Response from "./Workspace__rpc/env/Response.ts";
+import * as pds$app$Workspace__rpc$ot$Request from "./Workspace__rpc/ot/Request.ts";
+import * as pds$app$Workspace__rpc$ot$Response from "./Workspace__rpc/ot/Response.ts";
+import * as pds$app$Workspace__rpc$ot$StreamCursor from "./Workspace__rpc/ot/StreamCursor.ts";
+import * as pds$app$Workspace__rpc$plain_coll$Request from "./Workspace__rpc/plain_coll/Request.ts";
+import * as pds$app$Workspace__rpc$plain_coll$Response from "./Workspace__rpc/plain_coll/Response.ts";
+import * as pds$app$Workspace__rpc$plain_coll$StreamKey from "./Workspace__rpc/plain_coll/StreamKey.ts";
+import * as pds$app$Workspace__rpc$plain_watch$Request from "./Workspace__rpc/plain_watch/Request.ts";
+import * as pds$app$Workspace__rpc$plain_watch$Response from "./Workspace__rpc/plain_watch/Response.ts";
+import * as pds$app$Workspace__rpc$term$Request from "./Workspace__rpc/term/Request.ts";
+import * as pds$app$Workspace__rpc$term$Response from "./Workspace__rpc/term/Response.ts";
+import * as pds$app$Workspace__rpc$term$StreamCursor from "./Workspace__rpc/term/StreamCursor.ts";
+import * as pds$protocol$error from "./error.ts";
+import { cap, CapControl, CapHandle, type CapMethodFlags, type CapPromise, collection, type CollectionFrame, CollectionStream, type CollectionStreamOptions, decodeCursor, type DecodeInput, decodeOptCursor, DEFAULT_COMPACT_MAX, DEFAULT_STREAM_WINDOW, type DynCall, type DynCapServer, type Encoded, encodeOptCursor, type EncodeOutput, type ErrorEncoder, type Input, type Output, type Remote, ResumableStream, type ResumableStreamOptions, type Rpc, RpcError, Stream, WatchStream, type WatchStreamOptions } from "../../pds.ts";
+
+export const INTERFACE_NAME = "app::Workspace";
+export const INTERFACE_ID = 0xc6cc82ae;
+
+export type Error = pds$protocol$error.Error;
+export const ERROR_DECODERS = pds$protocol$error.ERROR_DECODERS;
+export const ERROR_ENCODERS = pds$protocol$error.ERROR_ENCODERS;
+export const isError = pds$protocol$error.isError;
+
+export const method = {
+	env: 1,
+	agents: 2,
+	build_log: 3,
+	ot: 4,
+	term: 5,
+	plain_watch: 6,
+	plain_coll: 7,
+} as const;
+
+export interface Server {
+	env(
+		request: pds$app$Workspace__rpc$env$Request.Ty,
+		signal: AbortSignal,
+	):
+		| Promise<Stream<pds$app$Workspace__rpc$env$Response.Ty> | AsyncIterable<pds$app$Workspace__rpc$env$Response.Ty>>
+		| Stream<pds$app$Workspace__rpc$env$Response.Ty> | AsyncIterable<pds$app$Workspace__rpc$env$Response.Ty>;
+	agents(
+		request: pds$app$Workspace__rpc$agents$Request.Ty,
+		signal: AbortSignal,
+	):
+		| Promise<Stream<CollectionFrame<pds$app$Workspace__rpc$agents$StreamKey.Ty, pds$app$Workspace__rpc$agents$Response.Ty>> | AsyncIterable<CollectionFrame<pds$app$Workspace__rpc$agents$StreamKey.Ty, pds$app$Workspace__rpc$agents$Response.Ty>>>
+		| Stream<CollectionFrame<pds$app$Workspace__rpc$agents$StreamKey.Ty, pds$app$Workspace__rpc$agents$Response.Ty>> | AsyncIterable<CollectionFrame<pds$app$Workspace__rpc$agents$StreamKey.Ty, pds$app$Workspace__rpc$agents$Response.Ty>>;
+	build_log(
+		request: pds$app$Workspace__rpc$build_log$Request.Ty,
+		after: pds$app$Workspace__rpc$build_log$StreamCursor.Ty | undefined,
+		signal: AbortSignal,
+	):
+		| Promise<Stream<readonly [pds$app$Workspace__rpc$build_log$StreamCursor.Ty, pds$app$Workspace__rpc$build_log$Response.Ty]> | AsyncIterable<readonly [pds$app$Workspace__rpc$build_log$StreamCursor.Ty, pds$app$Workspace__rpc$build_log$Response.Ty]>>
+		| Stream<readonly [pds$app$Workspace__rpc$build_log$StreamCursor.Ty, pds$app$Workspace__rpc$build_log$Response.Ty]> | AsyncIterable<readonly [pds$app$Workspace__rpc$build_log$StreamCursor.Ty, pds$app$Workspace__rpc$build_log$Response.Ty]>;
+	ot(
+		request: pds$app$Workspace__rpc$ot$Request.Ty,
+		after: pds$app$Workspace__rpc$ot$StreamCursor.Ty | undefined,
+		signal: AbortSignal,
+	):
+		| Promise<Stream<readonly [pds$app$Workspace__rpc$ot$StreamCursor.Ty, pds$app$Workspace__rpc$ot$Response.Ty]> | AsyncIterable<readonly [pds$app$Workspace__rpc$ot$StreamCursor.Ty, pds$app$Workspace__rpc$ot$Response.Ty]>>
+		| Stream<readonly [pds$app$Workspace__rpc$ot$StreamCursor.Ty, pds$app$Workspace__rpc$ot$Response.Ty]> | AsyncIterable<readonly [pds$app$Workspace__rpc$ot$StreamCursor.Ty, pds$app$Workspace__rpc$ot$Response.Ty]>;
+	term(
+		request: pds$app$Workspace__rpc$term$Request.Ty,
+		after: pds$app$Workspace__rpc$term$StreamCursor.Ty | undefined,
+		signal: AbortSignal,
+	):
+		| Promise<Stream<readonly [pds$app$Workspace__rpc$term$StreamCursor.Ty, pds$app$Workspace__rpc$term$Response.Ty]> | AsyncIterable<readonly [pds$app$Workspace__rpc$term$StreamCursor.Ty, pds$app$Workspace__rpc$term$Response.Ty]>>
+		| Stream<readonly [pds$app$Workspace__rpc$term$StreamCursor.Ty, pds$app$Workspace__rpc$term$Response.Ty]> | AsyncIterable<readonly [pds$app$Workspace__rpc$term$StreamCursor.Ty, pds$app$Workspace__rpc$term$Response.Ty]>;
+	plain_watch(
+		request: pds$app$Workspace__rpc$plain_watch$Request.Ty,
+		signal: AbortSignal,
+	):
+		| Promise<Stream<pds$app$Workspace__rpc$plain_watch$Response.Ty> | AsyncIterable<pds$app$Workspace__rpc$plain_watch$Response.Ty>>
+		| Stream<pds$app$Workspace__rpc$plain_watch$Response.Ty> | AsyncIterable<pds$app$Workspace__rpc$plain_watch$Response.Ty>;
+	plain_coll(
+		request: pds$app$Workspace__rpc$plain_coll$Request.Ty,
+		signal: AbortSignal,
+	):
+		| Promise<Stream<CollectionFrame<pds$app$Workspace__rpc$plain_coll$StreamKey.Ty, pds$app$Workspace__rpc$plain_coll$Response.Ty>> | AsyncIterable<CollectionFrame<pds$app$Workspace__rpc$plain_coll$StreamKey.Ty, pds$app$Workspace__rpc$plain_coll$Response.Ty>>>
+		| Stream<CollectionFrame<pds$app$Workspace__rpc$plain_coll$StreamKey.Ty, pds$app$Workspace__rpc$plain_coll$Response.Ty>> | AsyncIterable<CollectionFrame<pds$app$Workspace__rpc$plain_coll$StreamKey.Ty, pds$app$Workspace__rpc$plain_coll$Response.Ty>>;
+	onRelease?(): void;
+	resumeId?(): Uint8Array;
+}
+
+export interface Pipeline {
+	env(
+		options?: WatchStreamOptions,
+	): WatchStream<pds$app$Workspace__rpc$env$Response.Ty>;
+	agents(
+		options?: CollectionStreamOptions,
+	): CollectionStream<pds$app$Workspace__rpc$agents$StreamKey.Ty, pds$app$Workspace__rpc$agents$Response.Ty>;
+	build_log(
+		request: pds$app$Workspace__rpc$build_log$Request.Ty,
+		options?: ResumableStreamOptions<pds$app$Workspace__rpc$build_log$StreamCursor.Ty>,
+	): ResumableStream<pds$app$Workspace__rpc$build_log$Response.Ty, pds$app$Workspace__rpc$build_log$StreamCursor.Ty>;
+	ot(
+		options?: ResumableStreamOptions<pds$app$Workspace__rpc$ot$StreamCursor.Ty>,
+	): ResumableStream<pds$app$Workspace__rpc$ot$Response.Ty, pds$app$Workspace__rpc$ot$StreamCursor.Ty>;
+	term(
+		options?: ResumableStreamOptions<pds$app$Workspace__rpc$term$StreamCursor.Ty>,
+	): ResumableStream<pds$app$Workspace__rpc$term$Response.Ty, pds$app$Workspace__rpc$term$StreamCursor.Ty>;
+	plain_watch(
+		options?: WatchStreamOptions,
+	): WatchStream<pds$app$Workspace__rpc$plain_watch$Response.Ty>;
+	plain_coll(
+		options?: CollectionStreamOptions,
+	): CollectionStream<pds$app$Workspace__rpc$plain_coll$StreamKey.Ty, pds$app$Workspace__rpc$plain_coll$Response.Ty>;
+}
+
+function createDynServer(server: Server): DynCapServer {
+	return {
+		interfaceId: INTERFACE_ID,
+		interfaceName: INTERFACE_NAME,
+		onRelease(): void {
+			server.onRelease?.();
+		},
+		isResumable: true,
+		resumeId(): Uint8Array | undefined {
+			return server.resumeId?.();
+		},
+		methodFlags(id: number): CapMethodFlags | undefined {
+			switch (id) {
+				case method.env: return { kind: "request", cancel: true, bulk: false };
+				case method.agents: return { kind: "request", cancel: true, bulk: false };
+				case method.build_log: return { kind: "request", cancel: true, bulk: false };
+				case method.ot: return { kind: "request", cancel: true, bulk: false };
+				case method.term: return { kind: "request", cancel: true, bulk: false };
+				case method.plain_watch: return { kind: "request", cancel: true, bulk: false };
+				case method.plain_coll: return { kind: "request", cancel: true, bulk: false };
+				default:
+					return undefined;
+			}
+		},
+		errorEncoders(id: number): ReadonlyMap<number, ErrorEncoder> {
+			switch (id) {
+				case method.env: return ERROR_ENCODERS;
+				case method.agents: return ERROR_ENCODERS;
+				case method.build_log: return ERROR_ENCODERS;
+				case method.ot: return ERROR_ENCODERS;
+				case method.term: return ERROR_ENCODERS;
+				case method.plain_watch: return ERROR_ENCODERS;
+				case method.plain_coll: return ERROR_ENCODERS;
+				default:
+					return ERROR_ENCODERS;
+			}
+		},
+		async dispatchRequest(id: number, call: DynCall, signal: AbortSignal): Promise<Encoded> {
+			switch (id) {
+				case method.env: {
+					const request = call.decode(pds$app$Workspace__rpc$env$Request.deserialize);
+					const __streamAbort = new AbortController();
+					if (signal.aborted) __streamAbort.abort(signal.reason);
+					else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+					const __response = await server.env(request, __streamAbort.signal);
+					const __stream = Stream.from(__response);
+					__stream.__linkAbort(__streamAbort);
+					__stream.__withDefaultOverflow({ kind: "conflate" });
+					const __handle = __stream.__intoServerHandle((item, output) => pds$app$Workspace__rpc$env$Response.serialize(item as pds$app$Workspace__rpc$env$Response.Ty, output), ERROR_ENCODERS);
+					return call.encodePromise(
+						(output) => cap.serialize(__handle, output),
+						(collect) => collect([], __handle),
+					);
+				}
+				case method.agents: {
+					const request = call.decode(pds$app$Workspace__rpc$agents$Request.deserialize);
+					const __streamAbort = new AbortController();
+					if (signal.aborted) __streamAbort.abort(signal.reason);
+					else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+					const __response = await server.agents(request, __streamAbort.signal);
+					const __stream = Stream.from(__response);
+					__stream.__linkAbort(__streamAbort);
+					__stream.__withDefaultOverflow({ kind: "compact", max: 128, collection: true });
+					const __handle = __stream.__intoServerHandle((item, output) => collection.serializeFrame(item as CollectionFrame<pds$app$Workspace__rpc$agents$StreamKey.Ty, pds$app$Workspace__rpc$agents$Response.Ty>, output, pds$app$Workspace__rpc$agents$StreamKey.serialize, pds$app$Workspace__rpc$agents$Response.serialize), ERROR_ENCODERS);
+					return call.encodePromise(
+						(output) => cap.serialize(__handle, output),
+						(collect) => collect([], __handle),
+					);
+				}
+				case method.build_log: {
+					const [after, request] = call.decode((input) => {
+						const __after = decodeOptCursor(input, pds$app$Workspace__rpc$build_log$StreamCursor.deserialize);
+						const __req = pds$app$Workspace__rpc$build_log$Request.deserialize(input);
+						return [__after, __req] as const;
+					});
+					const __streamAbort = new AbortController();
+					if (signal.aborted) __streamAbort.abort(signal.reason);
+					else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+					const __response = await server.build_log(request, after, __streamAbort.signal);
+					const __stream = Stream.from(__response);
+					__stream.__linkAbort(__streamAbort);
+					__stream.__withDefaultOverflow({ kind: "block" });
+					__stream.__withCursorEncoder((__c, __output) => pds$app$Workspace__rpc$build_log$StreamCursor.serialize(__c as pds$app$Workspace__rpc$build_log$StreamCursor.Ty, __output));
+					const __handle = __stream.__intoServerHandle((item, output) => {const [__c, __v] = item as readonly [pds$app$Workspace__rpc$build_log$StreamCursor.Ty, pds$app$Workspace__rpc$build_log$Response.Ty];
+					pds$app$Workspace__rpc$build_log$StreamCursor.serialize(__c, output);
+					pds$app$Workspace__rpc$build_log$Response.serialize(__v, output);}, ERROR_ENCODERS);
+					return call.encodePromise(
+						(output) => cap.serialize(__handle, output),
+						(collect) => collect([], __handle),
+					);
+				}
+				case method.ot: {
+					const [after, request] = call.decode((input) => {
+						const __after = decodeOptCursor(input, pds$app$Workspace__rpc$ot$StreamCursor.deserialize);
+						const __req = pds$app$Workspace__rpc$ot$Request.deserialize(input);
+						return [__after, __req] as const;
+					});
+					const __streamAbort = new AbortController();
+					if (signal.aborted) __streamAbort.abort(signal.reason);
+					else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+					const __response = await server.ot(request, after, __streamAbort.signal);
+					const __stream = Stream.from(__response);
+					__stream.__linkAbort(__streamAbort);
+					__stream.__withDefaultOverflow({ kind: "lag", max: 256 });
+					__stream.__withCursorEncoder((__c, __output) => pds$app$Workspace__rpc$ot$StreamCursor.serialize(__c as pds$app$Workspace__rpc$ot$StreamCursor.Ty, __output));
+					const __handle = __stream.__intoServerHandle((item, output) => {const [__c, __v] = item as readonly [pds$app$Workspace__rpc$ot$StreamCursor.Ty, pds$app$Workspace__rpc$ot$Response.Ty];
+					pds$app$Workspace__rpc$ot$StreamCursor.serialize(__c, output);
+					pds$app$Workspace__rpc$ot$Response.serialize(__v, output);}, ERROR_ENCODERS);
+					return call.encodePromise(
+						(output) => cap.serialize(__handle, output),
+						(collect) => collect([], __handle),
+					);
+				}
+				case method.term: {
+					const [after, request] = call.decode((input) => {
+						const __after = decodeOptCursor(input, pds$app$Workspace__rpc$term$StreamCursor.deserialize);
+						const __req = pds$app$Workspace__rpc$term$Request.deserialize(input);
+						return [__after, __req] as const;
+					});
+					const __streamAbort = new AbortController();
+					if (signal.aborted) __streamAbort.abort(signal.reason);
+					else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+					const __response = await server.term(request, after, __streamAbort.signal);
+					const __stream = Stream.from(__response);
+					__stream.__linkAbort(__streamAbort);
+					__stream.__withDefaultOverflow({ kind: "coalesce", maxBytes: 65536 });
+					__stream.__withCursorEncoder((__c, __output) => pds$app$Workspace__rpc$term$StreamCursor.serialize(__c as pds$app$Workspace__rpc$term$StreamCursor.Ty, __output));
+					const __handle = __stream.__intoServerHandle((item, output) => {const [__c, __v] = item as readonly [pds$app$Workspace__rpc$term$StreamCursor.Ty, pds$app$Workspace__rpc$term$Response.Ty];
+					pds$app$Workspace__rpc$term$StreamCursor.serialize(__c, output);
+					pds$app$Workspace__rpc$term$Response.serialize(__v, output);}, ERROR_ENCODERS);
+					return call.encodePromise(
+						(output) => cap.serialize(__handle, output),
+						(collect) => collect([], __handle),
+					);
+				}
+				case method.plain_watch: {
+					const request = call.decode(pds$app$Workspace__rpc$plain_watch$Request.deserialize);
+					const __streamAbort = new AbortController();
+					if (signal.aborted) __streamAbort.abort(signal.reason);
+					else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+					const __response = await server.plain_watch(request, __streamAbort.signal);
+					const __stream = Stream.from(__response);
+					__stream.__linkAbort(__streamAbort);
+					__stream.__withDefaultOverflow({ kind: "conflate" });
+					const __handle = __stream.__intoServerHandle((item, output) => pds$app$Workspace__rpc$plain_watch$Response.serialize(item as pds$app$Workspace__rpc$plain_watch$Response.Ty, output), ERROR_ENCODERS);
+					return call.encodePromise(
+						(output) => cap.serialize(__handle, output),
+						(collect) => collect([], __handle),
+					);
+				}
+				case method.plain_coll: {
+					const request = call.decode(pds$app$Workspace__rpc$plain_coll$Request.deserialize);
+					const __streamAbort = new AbortController();
+					if (signal.aborted) __streamAbort.abort(signal.reason);
+					else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+					const __response = await server.plain_coll(request, __streamAbort.signal);
+					const __stream = Stream.from(__response);
+					__stream.__linkAbort(__streamAbort);
+					__stream.__withDefaultOverflow({ kind: "compact", max: DEFAULT_COMPACT_MAX, collection: true });
+					const __handle = __stream.__intoServerHandle((item, output) => collection.serializeFrame(item as CollectionFrame<pds$app$Workspace__rpc$plain_coll$StreamKey.Ty, pds$app$Workspace__rpc$plain_coll$Response.Ty>, output, pds$app$Workspace__rpc$plain_coll$StreamKey.serialize, pds$app$Workspace__rpc$plain_coll$Response.serialize), ERROR_ENCODERS);
+					return call.encodePromise(
+						(output) => cap.serialize(__handle, output),
+						(collect) => collect([], __handle),
+					);
+				}
+				default:
+					throw new RpcError("unknown_method", "unknown method");
+			}
+		},
+		async dispatchNotification(id: number, call: DynCall): Promise<void> {
+			switch (id) {
+				default:
+					return;
+			}
+		},
+	};
+}
+
+export class Client implements Disposable {
+	private readonly handle: CapHandle;
+	private readonly streamWindow: number;
+
+	private constructor(handle: CapHandle, streamWindow: number = DEFAULT_STREAM_WINDOW) {
+		this.handle = handle;
+		this.streamWindow = Math.max(1, streamWindow);
+	}
+
+	static local(server: Server): Client {
+		return new Client(CapHandle.local(createDynServer(server), server));
+	}
+
+	static controlled(server: Server): [Client, CapControl<Error>] {
+		const [handle, rawCtrl] = CapHandle.localControlled(createDynServer(server), server);
+		return [new Client(handle), new CapControl<Error>(rawCtrl, ERROR_ENCODERS)];
+	}
+
+	static __fromHandle(handle: CapHandle): Client {
+		return new Client(handle);
+	}
+
+	__handle(): CapHandle {
+		return this.handle;
+	}
+
+	asLocal<S = Server>(): S | undefined {
+		return this.handle.asLocal<S>();
+	}
+
+	withStreamWindow(window: number): Client {
+		return new Client(this.handle, window);
+	}
+
+	resumeId(): Uint8Array | undefined {
+		return this.handle.resumeId();
+	}
+
+	static async resume<A>(remote: Remote<A>, resumeId: Uint8Array): Promise<Client> {
+		const handle = await remote.resumeCap(INTERFACE_ID, resumeId, ERROR_DECODERS);
+		return Client.__fromHandle(handle);
+	}
+
+	dispose(): void {
+		this.handle.dispose();
+	}
+
+	[Symbol.dispose](): void {
+		this.handle.dispose();
+	}
+
+	env(
+		options?: WatchStreamOptions,
+	): WatchStream<pds$app$Workspace__rpc$env$Response.Ty> {
+		return WatchStream.__resumable(this.handle.reconnectWaiter(), (__opts) => this.handle.requestStreamCap(
+			method.env,
+			1,
+			(output) => pds$app$Workspace__rpc$env$Request.serialize({}, output),
+			pds$app$Workspace__rpc$env$Response.deserialize,
+			ERROR_DECODERS,
+			__opts,
+		), ERROR_DECODERS, options);
+	}
+
+	agents(
+		options?: CollectionStreamOptions,
+	): CollectionStream<pds$app$Workspace__rpc$agents$StreamKey.Ty, pds$app$Workspace__rpc$agents$Response.Ty> {
+		return CollectionStream.__resumable(this.handle.reconnectWaiter(), (__opts) => this.handle.requestStreamCap(
+			method.agents,
+			16,
+			(output) => pds$app$Workspace__rpc$agents$Request.serialize({}, output),
+			(input) => collection.deserializeFrame(input, pds$app$Workspace__rpc$agents$StreamKey.deserialize, pds$app$Workspace__rpc$agents$Response.deserialize),
+			ERROR_DECODERS,
+			__opts,
+		), ERROR_DECODERS, options);
+	}
+
+	build_log(
+		request: pds$app$Workspace__rpc$build_log$Request.Ty,
+		options?: ResumableStreamOptions<pds$app$Workspace__rpc$build_log$StreamCursor.Ty>,
+	): ResumableStream<pds$app$Workspace__rpc$build_log$Response.Ty, pds$app$Workspace__rpc$build_log$StreamCursor.Ty> {
+		return ResumableStream.__create(
+			this.handle.reconnectWaiter(),
+			(__after, __opts) => this.handle.requestStreamCap(
+				method.build_log,
+				this.streamWindow,
+				(output) => {encodeOptCursor(__after, output, pds$app$Workspace__rpc$build_log$StreamCursor.serialize);
+				pds$app$Workspace__rpc$build_log$Request.serialize(request, output);},
+				(input) => [pds$app$Workspace__rpc$build_log$StreamCursor.deserialize(input), pds$app$Workspace__rpc$build_log$Response.deserialize(input)] as const,
+				ERROR_DECODERS,
+				__opts,
+			),
+			(__bytes) => decodeCursor(__bytes, pds$app$Workspace__rpc$build_log$StreamCursor.deserialize),
+			ERROR_DECODERS,
+			options,
+		);
+	}
+
+	ot(
+		options?: ResumableStreamOptions<pds$app$Workspace__rpc$ot$StreamCursor.Ty>,
+	): ResumableStream<pds$app$Workspace__rpc$ot$Response.Ty, pds$app$Workspace__rpc$ot$StreamCursor.Ty> {
+		return ResumableStream.__create(
+			this.handle.reconnectWaiter(),
+			(__after, __opts) => this.handle.requestStreamCap(
+				method.ot,
+				32,
+				(output) => {encodeOptCursor(__after, output, pds$app$Workspace__rpc$ot$StreamCursor.serialize);
+				pds$app$Workspace__rpc$ot$Request.serialize({}, output);},
+				(input) => [pds$app$Workspace__rpc$ot$StreamCursor.deserialize(input), pds$app$Workspace__rpc$ot$Response.deserialize(input)] as const,
+				ERROR_DECODERS,
+				__opts,
+			),
+			(__bytes) => decodeCursor(__bytes, pds$app$Workspace__rpc$ot$StreamCursor.deserialize),
+			ERROR_DECODERS,
+			options,
+		);
+	}
+
+	term(
+		options?: ResumableStreamOptions<pds$app$Workspace__rpc$term$StreamCursor.Ty>,
+	): ResumableStream<pds$app$Workspace__rpc$term$Response.Ty, pds$app$Workspace__rpc$term$StreamCursor.Ty> {
+		return ResumableStream.__create(
+			this.handle.reconnectWaiter(),
+			(__after, __opts) => this.handle.requestStreamCap(
+				method.term,
+				this.streamWindow,
+				(output) => {encodeOptCursor(__after, output, pds$app$Workspace__rpc$term$StreamCursor.serialize);
+				pds$app$Workspace__rpc$term$Request.serialize({}, output);},
+				(input) => [pds$app$Workspace__rpc$term$StreamCursor.deserialize(input), pds$app$Workspace__rpc$term$Response.deserialize(input)] as const,
+				ERROR_DECODERS,
+				__opts,
+			),
+			(__bytes) => decodeCursor(__bytes, pds$app$Workspace__rpc$term$StreamCursor.deserialize),
+			ERROR_DECODERS,
+			options,
+		);
+	}
+
+	plain_watch(
+		options?: WatchStreamOptions,
+	): WatchStream<pds$app$Workspace__rpc$plain_watch$Response.Ty> {
+		return WatchStream.__fromStream(this.handle.requestStreamCap(
+			method.plain_watch,
+			1,
+			(output) => pds$app$Workspace__rpc$plain_watch$Request.serialize({}, output),
+			pds$app$Workspace__rpc$plain_watch$Response.deserialize,
+			ERROR_DECODERS,
+			options,
+		));
+	}
+
+	plain_coll(
+		options?: CollectionStreamOptions,
+	): CollectionStream<pds$app$Workspace__rpc$plain_coll$StreamKey.Ty, pds$app$Workspace__rpc$plain_coll$Response.Ty> {
+		return CollectionStream.__fromStream(this.handle.requestStreamCap(
+			method.plain_coll,
+			this.streamWindow,
+			(output) => pds$app$Workspace__rpc$plain_coll$Request.serialize({}, output),
+			(input) => collection.deserializeFrame(input, pds$app$Workspace__rpc$plain_coll$StreamKey.deserialize, pds$app$Workspace__rpc$plain_coll$Response.deserialize),
+			ERROR_DECODERS,
+			options,
+		));
+	}
+}
+
+export function createClient(server: Server): Client {
+	return Client.local(server);
+}
+
+export function registerResume<A>(
+	rpc: Rpc<A>,
+	handler: (
+		from: A,
+		resumeId: Uint8Array,
+	) =>
+		| Promise<Client | Server | null | undefined>
+		| Client
+		| Server
+		| null
+		| undefined,
+): void {
+	rpc.registerResumeCap(INTERFACE_ID, ERROR_ENCODERS, async (from, resumeId) => {
+		const resolved = await handler(from, resumeId);
+		if (resolved === null || resolved === undefined) {
+			throw new RpcError("revoked", "capability could not be resumed");
+		}
+		const client = resolved instanceof Client ? resolved : Client.local(resolved);
+		return client.__handle();
+	});
+}
+
+export function __attachPipeline<T>(
+	promise: CapPromise<T>,
+	handle: CapHandle,
+): CapPromise<T> & Pipeline {
+	const __client = Client.__fromHandle(handle);
+	const __target = promise as CapPromise<T> & Record<string, unknown>;
+	__target.env = (options?: WatchStreamOptions) => __client.env(options);
+	__target.agents = (options?: CollectionStreamOptions) => __client.agents(options);
+	__target.build_log = (request: pds$app$Workspace__rpc$build_log$Request.Ty, options?: ResumableStreamOptions<pds$app$Workspace__rpc$build_log$StreamCursor.Ty>) => __client.build_log(request, options);
+	__target.ot = (options?: ResumableStreamOptions<pds$app$Workspace__rpc$ot$StreamCursor.Ty>) => __client.ot(options);
+	__target.term = (options?: ResumableStreamOptions<pds$app$Workspace__rpc$term$StreamCursor.Ty>) => __client.term(options);
+	__target.plain_watch = (options?: WatchStreamOptions) => __client.plain_watch(options);
+	__target.plain_coll = (options?: CollectionStreamOptions) => __client.plain_coll(options);
+	return promise as CapPromise<T> & Pipeline;
+}
+
+export type Ty = Client;
+
+export function serialize(_0: Ty, output: Output & EncodeOutput): void {
+	cap.serialize(_0.__handle(), output);
+}
+
+export function deserialize(input: Input & DecodeInput): Ty {
+	return Client.__fromHandle(cap.deserialize(input));
+}
+
+export function size_of(_0: Ty): number {
+	return cap.size_of(_0.__handle());
+}
+
+export {
+	deserialize as deserialize_bytes,
+	serialize as serialize_bytes,
+	size_of as size_of_bytes,
+};

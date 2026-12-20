@@ -1,0 +1,549 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: "snapshot_files(&rs,\n&[\"demo/counter.rs\", \"demo/factory/mod.rs\",\n\"demo/factory/create_pair/mod.rs\",])"
+---
+=== demo/counter.rs ===
+use crate::pds::{Backing, Input, Output};
+
+pub type Ty = Client;
+
+pub fn serialize_bytes<S>(_0: &Ty, output: &mut Output<S>) -> super::super::BytesResult<()> where S: ::bifrostlink::pds::EncodeSink {
+	Ok(::bifrostlink::pds::cap::serialize(_0.__handle(), output)?)
+}
+
+pub fn deserialize_bytes<B>(input: &mut Input<'static, B>) -> super::super::BytesResult<Ty> where B: Backing<'static> + ::bifrostlink::pds::DecodeBacking {
+	::core::result::Result::Ok(Client::__from_handle(
+		::bifrostlink::pds::cap::deserialize(input)?,
+	))
+}
+
+pub fn size_of_bytes(_0: &Ty) -> usize {
+	::bifrostlink::pds::cap::size_of(_0.__handle())
+}
+
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
+
+pub const INTERFACE_NAME: &str = "demo::Counter";
+pub const INTERFACE_ID: u32 = 0xdb7edca7;
+
+pub type Error = super::Error;
+
+pub mod method {
+	pub const INC: u32 = 1;
+	pub const FORK: u32 = 2;
+	pub const TICKS: u32 = 3;
+	pub const RESET: u32 = 4;
+}
+
+pub mod inc {
+	pub type Error = super::Error;
+
+	pub type Response = super::super::counter_rpc::inc::Response;
+}
+
+pub mod fork {
+	pub type Error = super::Error;
+
+	pub type Response = super::super::counter_rpc::fork::Response;
+}
+
+pub mod ticks {
+	pub type Error = super::Error;
+
+	pub type Response = super::super::counter_rpc::ticks::Response;
+}
+
+pub trait Server: Send + Sync + 'static {
+	fn inc(
+		&self,
+		by: super::super::U8,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<super::counter_rpc::inc::Response, self::inc::Error>,
+	> + Send;
+	fn fork(
+		&self,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<super::counter_rpc::fork::Response, self::fork::Error>,
+	> + Send;
+	fn ticks(
+		&self,
+		n: super::super::U8,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<::bifrostlink::Stream<super::counter_rpc::ticks::Response, self::ticks::Error>, self::ticks::Error>,
+	> + Send;
+	fn reset(&self) -> impl ::core::future::Future<Output = ()> + Send;
+
+	fn on_release(&self) {}
+}
+
+struct __Server<S>(::std::sync::Arc<S>);
+
+impl<S: Server> ::bifrostlink::pds::DynCapServer for __Server<S> {
+	fn interface_id(&self) -> u32 {
+		INTERFACE_ID
+	}
+
+	fn interface_name(&self) -> &'static str {
+		INTERFACE_NAME
+	}
+
+	fn on_release(&self) {
+		self.0.on_release();
+	}
+
+	fn method_flags(&self, method: u32) -> ::core::option::Option<::bifrostlink::pds::CapMethodFlags> {
+		match method {
+			method::INC => ::core::option::Option::Some(::bifrostlink::pds::CapMethodFlags::Request { cancel: false, bulk: false }),
+			method::FORK => ::core::option::Option::Some(::bifrostlink::pds::CapMethodFlags::Request { cancel: false, bulk: false }),
+			method::TICKS => ::core::option::Option::Some(::bifrostlink::pds::CapMethodFlags::Request { cancel: true, bulk: false }),
+			method::RESET => ::core::option::Option::Some(::bifrostlink::pds::CapMethodFlags::Notification { blocking: false, bulk: false }),
+			_ => ::core::option::Option::None,
+		}
+	}
+
+	fn dispatch_request(
+		&self,
+		method: u32,
+		__call: ::bifrostlink::pds::DynCall,
+	) -> ::bifrostlink::pds::BoxFuture<
+		'static,
+		::core::result::Result<
+			::bifrostlink::pds::Encoded,
+			::bifrostlink::pds::HandlerError,
+		>,
+	> {
+		let __this = self.0.clone();
+		match method {
+			method::INC => ::std::boxed::Box::pin(async move {
+				let super::counter_rpc::inc::Request { by: __0 } = __call.decode((|__i| super::counter_rpc::inc::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+				let __response = __this.inc(__0).await.map_err(self::inc::Error::__into_wire)?;
+				__call.encode(|__output| {
+					(|__v, __o| super::counter_rpc::inc::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__response, __output)
+				})
+			}),
+			method::FORK => ::std::boxed::Box::pin(async move {
+				let super::counter_rpc::fork::Request {} = __call.decode((|__i| super::counter_rpc::fork::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+				let __response = __this.fork().await.map_err(self::fork::Error::__into_wire)?;
+				__call.encode_promise(
+					|__output| (|__v, __o| super::counter_rpc::fork::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__response, __output),
+					|__caps| {
+						__caps.push((::std::vec![], __response.__handle().clone()));
+					},
+				)
+			}),
+			method::TICKS => ::std::boxed::Box::pin(async move {
+				let super::counter_rpc::ticks::Request { n: __0 } = __call.decode((|__i| super::counter_rpc::ticks::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+				let __response = __this.ticks(__0).await.map_err(self::ticks::Error::__into_wire)?;
+				let __response = __response.__with_default_overflow(::bifrostlink::Overflow::Block);
+				let __stream_handle = __response.__into_server_handle(|__v, __output| (|__v, __o| super::counter_rpc::ticks::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__v, __output), self::ticks::Error::__into_wire);
+				__call.encode_promise(
+					|__output| ::bifrostlink::pds::cap::serialize(&__stream_handle, __output),
+					|__caps| {
+						__caps.push((::std::vec![], __stream_handle.clone()));
+					},
+				)
+			}),
+			_ => ::std::boxed::Box::pin(async {
+				::core::result::Result::Err(::bifrostlink::pds::HandlerError::Rpc(
+					::bifrostlink::RpcError::UnknownMethod,
+				))
+			}),
+		}
+	}
+
+	fn dispatch_notification(
+		&self,
+		method: u32,
+		__call: ::bifrostlink::pds::DynCall,
+	) -> ::bifrostlink::pds::BoxFuture<'static, ()> {
+		let __this = self.0.clone();
+		match method {
+			method::RESET => ::std::boxed::Box::pin(async move {
+				let ::core::result::Result::Ok(super::counter_rpc::reset::Request {}) = __call.decode((|__i| super::counter_rpc::reset::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))) else {
+					return;
+				};
+				__this.reset().await
+			}),
+			_ => ::std::boxed::Box::pin(async {}),
+		}
+	}
+}
+
+#[derive(Clone, Debug)]
+pub struct Client {
+	handle: ::bifrostlink::CapHandle,
+	stream_window: u32,
+}
+
+impl Client {
+	pub fn new<S: Server>(server: S) -> Self {
+		Self::from_arc(::std::sync::Arc::new(server))
+	}
+
+	pub fn from_arc<S: Server>(server: ::std::sync::Arc<S>) -> Self {
+		let concrete: ::std::sync::Arc<dyn ::core::any::Any + Send + Sync> = server.clone();
+		let dyn_server: ::std::sync::Arc<dyn ::bifrostlink::pds::DynCapServer> =
+			::std::sync::Arc::new(__Server(server));
+		Self {
+			handle: ::bifrostlink::CapHandle::__local(dyn_server, concrete),
+			stream_window: ::bifrostlink::DEFAULT_STREAM_WINDOW,
+		}
+	}
+
+	pub fn controlled<S: Server>(server: S) -> (Self, ::bifrostlink::CapControl<Error>) {
+		Self::controlled_arc(::std::sync::Arc::new(server))
+	}
+
+	pub fn controlled_arc<S: Server>(
+		server: ::std::sync::Arc<S>,
+	) -> (Self, ::bifrostlink::CapControl<Error>) {
+		let concrete: ::std::sync::Arc<dyn ::core::any::Any + Send + Sync> = server.clone();
+		let dyn_server: ::std::sync::Arc<dyn ::bifrostlink::pds::DynCapServer> =
+			::std::sync::Arc::new(__Server(server));
+		let (handle, raw_ctrl) =
+			::bifrostlink::CapHandle::__local_controlled(dyn_server, concrete);
+		(
+			Self {
+				handle,
+				stream_window: ::bifrostlink::DEFAULT_STREAM_WINDOW,
+			},
+			::bifrostlink::CapControl::__new(raw_ctrl, Error::__into_wire),
+		)
+	}
+
+	pub fn as_local<S: ::core::any::Any + Send + Sync + 'static>(
+		&self,
+	) -> ::core::option::Option<::std::sync::Arc<S>> {
+		self.handle.as_local::<S>()
+	}
+
+	pub fn with_stream_window(mut self, window: u32) -> Self {
+		self.stream_window = window.max(1);
+		self
+	}
+
+	#[doc(hidden)]
+	pub fn __from_handle(handle: ::bifrostlink::CapHandle) -> Self {
+		Self {
+			handle,
+			stream_window: ::bifrostlink::DEFAULT_STREAM_WINDOW,
+		}
+	}
+
+	#[doc(hidden)]
+	pub fn __handle(&self) -> &::bifrostlink::CapHandle {
+		&self.handle
+	}
+
+	pub fn inc(
+		&self,
+		by: super::super::U8,
+	) -> ::bifrostlink::Promised<super::counter_rpc::inc::Response, self::inc::Error> {
+		let __request = super::counter_rpc::inc::Request { by };
+		self.handle.__request(
+			method::INC,
+			|__output| (|__v, __o| super::counter_rpc::inc::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output),
+			|__input| (|__i| super::counter_rpc::inc::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+			self::inc::Error::__from_thrown,
+		)
+	}
+
+	pub fn fork(
+		&self,
+	) -> ::bifrostlink::Promised<super::counter_rpc::fork::Response, self::fork::Error, super::Counter> {
+		let __request = super::counter_rpc::fork::Request {};
+		self.handle.__request_pipelined(
+			method::FORK,
+			|__output| (|__v, __o| super::counter_rpc::fork::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output),
+			|__input| (|__i| super::counter_rpc::fork::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+			self::fork::Error::__from_thrown,
+			|__ctx| super::Counter::__from_handle(__ctx.cap_at(&[])),
+			|__resp, __anchor| {
+				__anchor.resolve_path(&[], __resp.__handle().clone());
+			},
+		)
+	}
+
+	pub fn ticks(
+		&self,
+		n: super::super::U8,
+	) -> ::bifrostlink::Stream<super::counter_rpc::ticks::Response, self::ticks::Error> {
+		let __request = super::counter_rpc::ticks::Request { n };
+		self.handle.__request_stream_cap(
+			method::TICKS,
+			self.stream_window,
+			|__output| (|__v, __o| super::counter_rpc::ticks::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output),
+			|__input| (|__i| super::counter_rpc::ticks::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+			self::ticks::Error::__from_thrown,
+		)
+	}
+
+	pub fn reset(&self) -> ::core::result::Result<(), ::bifrostlink::RpcError> {
+		let __request = super::counter_rpc::reset::Request {};
+		self.handle.__notify(method::RESET, |__output| (|__v, __o| super::counter_rpc::reset::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output))
+	}
+}
+
+=== demo/factory/mod.rs ===
+pub mod create;
+pub mod create_pair;
+pub mod ping;
+pub mod stream_counters;
+
+pub const SERVICE_NAME: &str = "demo::Factory";
+pub const SERVICE_ID: u32 = 0x6c62139d;
+
+pub type Error = super::Error;
+
+pub mod method {
+	pub const PING: u32 = 1;
+	pub const CREATE: u32 = 2;
+	pub const CREATE_PAIR: u32 = 3;
+	pub const STREAM_COUNTERS: u32 = 4;
+}
+
+pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
+	fn ping(
+		&self,
+		from: C::Address,
+		x: super::super::U8,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<self::ping::Response, self::ping::Error>,
+	> + Send;
+	fn create(
+		&self,
+		from: C::Address,
+		initial: super::super::U8,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<self::create::Response, self::create::Error>,
+	> + Send;
+	fn create_pair(
+		&self,
+		from: C::Address,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<self::create_pair::Response, self::create_pair::Error>,
+	> + Send;
+	fn stream_counters(
+		&self,
+		from: C::Address,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<::bifrostlink::Stream<self::stream_counters::Response, self::stream_counters::Error>, self::stream_counters::Error>,
+	> + Send;
+
+	fn register_endpoints(self, rpc: &::bifrostlink::Rpc<C>)
+	where
+		Self: Sized,
+	{
+		let __this = ::std::sync::Arc::new(self);
+		rpc.__register_service(SERVICE_ID, SERVICE_NAME);
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::PING,
+				false,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::ping::Request {
+							x: __0,
+						} = __call.decode((|__i| self::ping::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						let __response = __this.ping(__from, __0).await.map_err(self::ping::Error::__into_wire)?;
+						__call.encode(|__output| {
+							(|__v, __o| self::ping::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__response, __output)
+						})
+					}
+				},
+			);
+		}
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::CREATE,
+				false,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::create::Request {
+							initial: __0,
+						} = __call.decode((|__i| self::create::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						let __response = __this.create(__from, __0).await.map_err(self::create::Error::__into_wire)?;
+						__call.encode_promise(
+							|__output| (|__v, __o| self::create::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__response, __output),
+							|__caps| {
+								__caps.push((::std::vec![], __response.__handle().clone()));
+							},
+						)
+					}
+				},
+			);
+		}
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::CREATE_PAIR,
+				false,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::create_pair::Request {} = __call.decode((|__i| self::create_pair::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						let __response = __this.create_pair(__from).await.map_err(self::create_pair::Error::__into_wire)?;
+						__call.encode_promise(
+							|__output| (|__v, __o| self::create_pair::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__response, __output),
+							|__caps| {
+								__caps.push((::std::vec![1u32], __response.first.__handle().clone()));
+								__caps.push((::std::vec![2u32], __response.second.__handle().clone()));
+							},
+						)
+					}
+				},
+			);
+		}
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::STREAM_COUNTERS,
+				true,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::stream_counters::Request {} = __call.decode((|__i| self::stream_counters::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						let __response = __this.stream_counters(__from).await.map_err(self::stream_counters::Error::__into_wire)?;
+						let __response = __response.__with_default_overflow(::bifrostlink::Overflow::Block);
+						let __stream_handle = __response.__into_server_handle(|__v, __output| (|__v, __o| self::stream_counters::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__v, __output), self::stream_counters::Error::__into_wire);
+						__call.encode_promise(
+							|__output| ::bifrostlink::pds::cap::serialize(&__stream_handle, __output),
+							|__caps| {
+								__caps.push((::std::vec![], __stream_handle.clone()));
+							},
+						)
+					}
+				},
+			);
+		}
+	}
+}
+
+pub struct Client<C: ::bifrostlink::Config> {
+	remote: ::bifrostlink::Remote<C>,
+}
+
+impl<C: ::bifrostlink::Config> ::core::clone::Clone for Client<C> {
+	fn clone(&self) -> Self {
+		Self {
+			remote: self.remote.clone(),
+		}
+	}
+}
+
+impl<C: ::bifrostlink::Config> ::core::convert::From<::bifrostlink::Remote<C>> for Client<C> {
+	fn from(remote: ::bifrostlink::Remote<C>) -> Self {
+		Self { remote }
+	}
+}
+
+impl<C: ::bifrostlink::Config> Client<C> {
+	pub fn new(remote: ::bifrostlink::Remote<C>) -> Self {
+		Self { remote }
+	}
+
+	pub fn with_stream_window(self, window: u32) -> Self {
+		Self {
+			remote: self.remote.with_stream_window(window),
+		}
+	}
+
+	pub async fn ping(
+		&self,
+		x: super::super::U8,
+	) -> ::core::result::Result<self::ping::Response, self::ping::Error> {
+		let __request = self::ping::Request { x };
+		self.remote
+			.__request(
+				SERVICE_ID,
+				method::PING,
+				|__output| {
+					(|__v, __o| self::ping::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output)
+				},
+				|__input| {
+					(|__i| self::ping::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)
+				},
+				self::ping::Error::__from_thrown,
+			)
+			.await
+	}
+
+	pub fn create(
+		&self,
+		initial: super::super::U8,
+	) -> ::bifrostlink::Promised<self::create::Response, self::create::Error, super::Counter> {
+		let __request = self::create::Request { initial };
+		self.remote.__request_pipelined(
+			SERVICE_ID,
+			method::CREATE,
+			|__output| (|__v, __o| self::create::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output),
+			|__input| (|__i| self::create::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+			self::create::Error::__from_thrown,
+			|__ctx| super::Counter::__from_handle(__ctx.cap_at(&[])),
+			|__resp, __anchor| {
+				__anchor.resolve_path(&[], __resp.__handle().clone());
+			},
+		)
+	}
+
+	pub fn create_pair(
+		&self,
+	) -> ::bifrostlink::Promised<self::create_pair::Response, self::create_pair::Error, self::create_pair::Pipeline> {
+		let __request = self::create_pair::Request {};
+		self.remote.__request_pipelined(
+			SERVICE_ID,
+			method::CREATE_PAIR,
+			|__output| (|__v, __o| self::create_pair::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output),
+			|__input| (|__i| self::create_pair::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+			self::create_pair::Error::__from_thrown,
+			|__ctx| self::create_pair::Pipeline {
+				first: super::Counter::__from_handle(__ctx.cap_at(&[1u32])),
+				second: super::Counter::__from_handle(__ctx.cap_at(&[2u32])),
+			},
+			|__resp, __anchor| {
+				__anchor.resolve_path(&[1u32], __resp.first.__handle().clone());
+				__anchor.resolve_path(&[2u32], __resp.second.__handle().clone());
+			},
+		)
+	}
+
+	pub fn stream_counters(
+		&self,
+	) -> ::bifrostlink::Stream<self::stream_counters::Response, self::stream_counters::Error> {
+		let __request = self::stream_counters::Request {};
+		self.remote.__request_stream_cap(
+			SERVICE_ID,
+			method::STREAM_COUNTERS,
+			self.remote.stream_window(),
+			|__output| (|__v, __o| self::stream_counters::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output),
+			|__input| (|__i| self::stream_counters::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+			self::stream_counters::Error::__from_thrown,
+		)
+	}
+}
+
+=== demo/factory/create_pair/mod.rs ===
+pub mod request;
+
+pub use self::request::Request;
+pub use self::response::Ty as Response;
+pub use super::super::pair as response;
+
+pub type Error = super::Error;
+
+#[derive(Clone, Debug)]
+pub struct Pipeline {
+	pub first: super::super::Counter,
+	pub second: super::super::Counter,
+}

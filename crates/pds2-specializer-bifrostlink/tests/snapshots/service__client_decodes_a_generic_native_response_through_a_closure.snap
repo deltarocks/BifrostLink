@@ -1,0 +1,102 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: "out[&PathBuf::from(\"s/mod.rs\")]"
+---
+pub mod a;
+
+pub const SERVICE_NAME: &str = "S";
+pub const SERVICE_ID: u32 = 0x164a93c6;
+
+pub type Error = super::Error;
+
+pub mod method {
+	pub const A: u32 = 1;
+}
+
+pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
+	fn a(
+		&self,
+		from: C::Address,
+		b: super::U8,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<self::a::Response, self::a::Error>,
+	> + Send;
+
+	fn register_endpoints(self, rpc: &::bifrostlink::Rpc<C>)
+	where
+		Self: Sized,
+	{
+		let __this = ::std::sync::Arc::new(self);
+		rpc.__register_service(SERVICE_ID, SERVICE_NAME);
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::A,
+				false,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::a::Request {
+							b: __0,
+						} = __call.decode((|__i| self::a::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						let __response = __this.a(__from, __0).await.map_err(self::a::Error::__into_wire)?;
+						__call.encode(|__output| {
+							(|__v, __o| self::a::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__response, __output)
+						})
+					}
+				},
+			);
+		}
+	}
+}
+
+pub struct Client<C: ::bifrostlink::Config> {
+	remote: ::bifrostlink::Remote<C>,
+}
+
+impl<C: ::bifrostlink::Config> ::core::clone::Clone for Client<C> {
+	fn clone(&self) -> Self {
+		Self {
+			remote: self.remote.clone(),
+		}
+	}
+}
+
+impl<C: ::bifrostlink::Config> ::core::convert::From<::bifrostlink::Remote<C>> for Client<C> {
+	fn from(remote: ::bifrostlink::Remote<C>) -> Self {
+		Self { remote }
+	}
+}
+
+impl<C: ::bifrostlink::Config> Client<C> {
+	pub fn new(remote: ::bifrostlink::Remote<C>) -> Self {
+		Self { remote }
+	}
+
+	pub fn with_stream_window(self, window: u32) -> Self {
+		Self {
+			remote: self.remote.with_stream_window(window),
+		}
+	}
+
+	pub async fn a(
+		&self,
+		b: super::U8,
+	) -> ::core::result::Result<self::a::Response, self::a::Error> {
+		let __request = self::a::Request { b };
+		self.remote
+			.__request(
+				SERVICE_ID,
+				method::A,
+				|__output| {
+					(|__v, __o| self::a::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output)
+				},
+				|__input| {
+					(|__i| self::a::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)
+				},
+				self::a::Error::__from_thrown,
+			)
+			.await
+	}
+}

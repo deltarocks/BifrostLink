@@ -1,18 +1,16 @@
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result};
 use genco::lang::{Rust, rust};
 use genco::prelude::*;
 use pds2_core::ast::Ident;
 use pds2_core::generator::layout::{self, Layout as _};
 use pds2_core::hir::TypeId;
 use pds2_core::lang::{JavaScript, js};
-use pds2_core::mir::{self, Construction};
-use pds2_core::specializer::eval::{Target, Val};
+use pds2_core::mir;
 use pds2_core::specializer::{
 	BoxCost, CodecCx, Embed, FunctionCodegen, Names, StructCodegen, TsCx, NativeLayout, SlotVisitor,
 	specialization_use, visit_specialization, RustRepr, RustCx, RustCodecCx, RustWireCodec,
 	TsCodecCx, TsDefault, TsWireCodec,
 };
-use pds2_specializer_bytes::{Encoder, Encoding, Input};
 
 pub struct ResultNative;
 
@@ -235,14 +233,5 @@ impl ResultNative {
 				return $size
 			}
 		})
-	}
-}
-
-impl Encoder for ResultNative {
-	fn encode(&self, _cx: &Encoding, _v: &Val, _out: &mut Vec<u8>) -> Result<()> {
-		bail!("result values exist only at runtime")
-	}
-	fn decode(&self, _cx: &Encoding, _t: &Target, _input: &mut Input) -> Result<Construction> {
-		Err(anyhow!("result values exist only at runtime"))
 	}
 }

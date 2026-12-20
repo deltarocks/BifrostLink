@@ -1,0 +1,43 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/iterator.rs
+expression: "[\"holder.rs\", \"choice.rs\",\n\"plain.rs\"].into_iter().map(|name|\nformat!(\"=== {name} ===\\n{}\",\nout[&PathBuf::from(name)])).collect::<Vec<_>>().join(\"\\n\")"
+---
+=== holder.rs ===
+#[derive(Debug)]
+pub struct Holder {
+	pub chunks: ::bifrostlink::Stream<super::U8>,
+	pub tag: super::U8,
+}
+
+pub type Ty = Holder;
+
+=== choice.rs ===
+#[derive(Debug)]
+pub enum Choice {
+	None,
+	Stream(::bifrostlink::Stream<super::U8>),
+}
+
+pub fn name(_0: &Ty) -> &'static str {
+	match _0 {
+		Ty::None => "none",
+		Ty::Stream(_) => "stream",
+	}
+}
+
+pub fn virtual_tag(_0: &Ty) -> super::U8 {
+	match _0 {
+		Ty::None => 0_u8,
+		Ty::Stream(_) => 1_u8,
+	}
+}
+
+pub type Ty = Choice;
+
+=== plain.rs ===
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plain {
+	pub tag: super::U8,
+}
+
+pub type Ty = Plain;

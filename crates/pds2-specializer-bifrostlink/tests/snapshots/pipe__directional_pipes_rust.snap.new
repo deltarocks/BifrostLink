@@ -1,0 +1,122 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/pipe.rs
+assertion_line: 136
+expression: "snapshot_files(&rs_out,\n&[\"transfer.rs\", \"pipe/duplex.rs\", \"pipe/read.rs\", \"pipe/write.rs\",])"
+---
+=== transfer.rs ===
+use crate::pds::{Input, Output};
+
+#[derive(Debug)]
+pub struct Transfer {
+	pub duplex: ::bifrostlink::Pipe,
+	pub explicit_duplex: ::bifrostlink::Pipe,
+	pub reader: ::bifrostlink::PipeReader,
+	pub writer: ::bifrostlink::PipeWriter,
+	pub tag: super::U8,
+}
+
+pub fn serialize_bytes(_0: &Ty, output: &mut Output) -> super::BytesResult<()> {
+	super::pipe::duplex::serialize_bytes(&_0.duplex, output)?;
+	super::pipe::duplex::serialize_bytes(&_0.explicit_duplex, output)?;
+	super::pipe::read::serialize_bytes(&_0.reader, output)?;
+	super::pipe::write::serialize_bytes(&_0.writer, output)?;
+	super::u8::serialize_bytes(&_0.tag, output)?;
+	Ok(())
+}
+
+pub fn deserialize_bytes(input: &mut Input) -> super::BytesResult<Ty> {
+	input.expect(1)?;
+	let f_duplex = super::pipe::duplex::deserialize_bytes(input)?;
+	let f_explicit_duplex = super::pipe::duplex::deserialize_bytes(input)?;
+	let f_reader = super::pipe::read::deserialize_bytes(input)?;
+	let f_writer = super::pipe::write::deserialize_bytes(input)?;
+	let f_tag = super::u8::deserialize_bytes(input)?;
+	Ok(Ty {
+		duplex: f_duplex,
+		explicit_duplex: f_explicit_duplex,
+		reader: f_reader,
+		writer: f_writer,
+		tag: f_tag,
+	})
+}
+
+pub fn size_of_bytes(_0: &Ty) -> usize {
+	super::pipe::duplex::size_of_bytes(&_0.duplex)
+		+ super::pipe::duplex::size_of_bytes(&_0.explicit_duplex)
+		+ super::pipe::read::size_of_bytes(&_0.reader)
+		+ super::pipe::write::size_of_bytes(&_0.writer)
+		+ super::u8::size_of_bytes(&_0.tag)
+}
+
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
+
+pub type Ty = Transfer;
+
+=== pipe/duplex.rs ===
+use crate::pds::{Input, Output};
+
+pub type Ty = ::bifrostlink::Pipe;
+
+pub fn serialize_bytes(_0: &Ty, output: &mut Output) -> super::super::BytesResult<()> {
+	Ok(::bifrostlink::pds::pipe::serialize(_0, output)?)
+}
+
+pub fn deserialize_bytes(input: &mut Input) -> super::super::BytesResult<Ty> {
+	Ok(::bifrostlink::pds::pipe::deserialize(input)?)
+}
+
+pub fn size_of_bytes(_0: &Ty) -> usize {
+	::bifrostlink::pds::pipe::size_of(_0)
+}
+
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
+
+=== pipe/read.rs ===
+use crate::pds::{Input, Output};
+
+pub type Ty = ::bifrostlink::PipeReader;
+
+pub fn serialize_bytes(_0: &Ty, output: &mut Output) -> super::super::BytesResult<()> {
+	Ok(::bifrostlink::pds::pipe_reader::serialize(_0, output)?)
+}
+
+pub fn deserialize_bytes(input: &mut Input) -> super::super::BytesResult<Ty> {
+	Ok(::bifrostlink::pds::pipe_reader::deserialize(input)?)
+}
+
+pub fn size_of_bytes(_0: &Ty) -> usize {
+	::bifrostlink::pds::pipe_reader::size_of(_0)
+}
+
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
+
+=== pipe/write.rs ===
+use crate::pds::{Input, Output};
+
+pub type Ty = ::bifrostlink::PipeWriter;
+
+pub fn serialize_bytes(_0: &Ty, output: &mut Output) -> super::super::BytesResult<()> {
+	Ok(::bifrostlink::pds::pipe_writer::serialize(_0, output)?)
+}
+
+pub fn deserialize_bytes(input: &mut Input) -> super::super::BytesResult<Ty> {
+	Ok(::bifrostlink::pds::pipe_writer::deserialize(input)?)
+}
+
+pub fn size_of_bytes(_0: &Ty) -> usize {
+	::bifrostlink::pds::pipe_writer::size_of(_0)
+}
+
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};

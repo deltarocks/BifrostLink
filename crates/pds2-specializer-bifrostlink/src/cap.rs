@@ -1,14 +1,12 @@
-use anyhow::{Result, anyhow, bail};
+use anyhow::Result;
 use genco::lang::{Rust, rust};
 use genco::prelude::*;
 use pds2_core::lang::{JavaScript, js};
-use pds2_core::mir::{self, Construction};
-use pds2_core::specializer::eval::{Target, Val};
+use pds2_core::mir;
 use pds2_core::specializer::{
 	CodecCx, FunctionCodegen, StructCodegen, TsCx, NativeLayout, SlotVisitor, RustRepr, RustCx, RustCodecCx, RustWireCodec,
 	TsCodecCx, TsDefault, TsWireCodec,
 };
-use pds2_specializer_bytes::{Encoder, Encoding, Input};
 
 pub struct CapNative;
 
@@ -96,14 +94,5 @@ impl CapNative {
 				return $cap.size_of(_0.__handle());
 			}
 		})
-	}
-}
-
-impl Encoder for CapNative {
-	fn encode(&self, _cx: &Encoding, _v: &Val, _out: &mut Vec<u8>) -> Result<()> {
-		bail!("capabilities exist only at runtime")
-	}
-	fn decode(&self, _cx: &Encoding, _t: &Target, _input: &mut Input) -> Result<Construction> {
-		Err(anyhow!("capabilities exist only at runtime"))
 	}
 }

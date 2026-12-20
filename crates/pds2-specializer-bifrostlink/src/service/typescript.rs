@@ -1,23 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use genco::prelude::*;
-use pds2_core::ast::{Ident, Path};
+use pds2_core::ast::Ident;
 use pds2_core::definition::DefinitionUse;
 use pds2_core::generator::GeneratorOutput;
 use pds2_core::generator::layout::{self, Layout as _};
 use pds2_core::generator::naming::{self, Modules};
 use pds2_core::hir::TypeId;
 use pds2_core::lang::{JavaScript, js};
-use pds2_core::mir::{TypeKind, TypeMap};
-use pds2_specializer_protodef::container;
+use pds2_core::mir::TypeMap;
 
 use crate::error::ResolvedError;
 
-use super::{
-	Method, MethodKind, OverflowSpec, PipelineShape, ResolvedService, ResumeSpec, ServiceData,
-	StreamKind, analyze_pipeline, collect_all_services, resolve_plan,
+use super::OverflowSpec;
+use super::ir::{
+	self, PipelineLeaf, PipelineShape, RpcCall, RpcMethod, RpcService, RpcStream, StreamShape,
 };
 
 const SERVICE_CLIENT_RESERVED: &[&str] = &["constructor", "remote", "withStreamWindow"];
@@ -37,7 +35,6 @@ const INTERFACE_CLIENT_RESERVED: &[&str] = &[
 struct Located<'a> {
 	types: &'a TypeMap,
 	modules: Modules,
-	by_path: BTreeMap<&'a Path, TypeId>,
 }
 
 impl<'a> Located<'a> {
@@ -45,14 +42,7 @@ impl<'a> Located<'a> {
 		Ok(Self {
 			types,
 			modules: naming::raw_modules(types)?,
-			by_path: types.0.iter().map(|(id, def)| (&def.name, *id)).collect(),
 		})
-	}
-	fn type_id(&self, path: &Path) -> Result<TypeId> {
-		self.by_path
-			.get(path)
-			.copied()
-			.ok_or_else(|| anyhow!("no generated type {path:?}"))
 	}
 	fn dir(&self, id: TypeId) -> Vec<String> {
 		let path = self.modules.path(id);
@@ -115,26 +105,21 @@ impl<'a> Located<'a> {
 	}
 }
 
-struct GenStream {
-	kind: StreamKind,
-	window: Option<u32>,
-	overflow: OverflowSpec,
-	resume: ResumeSpec,
-	key: Option<js::Import>,
-	cursor: Option<js::Import>,
-}
-
-struct Gen {
-	name: String,
-	kind: MethodKind,
-	stream: Option<GenStream>,
-	id: u32,
+struct Gen<'a> {
+	method: &'a RpcMethod,
 	request: js::Import,
-	empty: bool,
 	response: Option<js::Import>,
-	pipeline: PipelineShape,
 	error_encoders: js::Tokens,
 	error_decoders: js::Tokens,
+}
+
+impl Gen<'_> {
+	fn name(&self) -> &str {
+		self.method.name.as_str()
+	}
+	fn empty(&self) -> bool {
+		self.method.request.is_empty()
+	}
 }
 
 struct TsRuntime {
@@ -166,26 +151,24 @@ pub fn generate(
 	if uses.is_empty() {
 		return Ok(());
 	}
-	let all_services = collect_all_services(all)?;
-	let plan = resolve_plan(&all_services, all, types)?;
+	let plan = ir::resolve(all, types)?;
 	let located = Located::new(types)?;
 
 	let proto_dir = located.ns_dir(&plan.protocol_ns)?;
-	let has_services = all_services.iter().any(|s| !s.is_interface);
-	if !is_interface || !has_services {
+	if plan.emit_protocol_errors(is_interface) {
 		emit_error_file(&proto_dir, &plan.protocol_errors, &located, output)?;
 	}
 
-	for (s, rs) in all_services.iter().zip(&plan.services) {
-		if s.is_interface != is_interface {
+	for svc in &plan.services {
+		if svc.is_interface != is_interface {
 			continue;
 		}
-		if s.is_interface {
-			interface(s, rs, &proto_dir, &located, output)
-				.with_context(|| format!("interface {}", s.full_name))?;
+		if svc.is_interface {
+			interface(svc, &proto_dir, &located, output)
+				.with_context(|| format!("interface {}", svc.full_name))?;
 		} else {
-			service(s, rs, &proto_dir, &located, output)
-				.with_context(|| format!("service {}", s.full_name))?;
+			service(svc, &proto_dir, &located, output)
+				.with_context(|| format!("service {}", svc.full_name))?;
 		}
 	}
 	Ok(())
@@ -301,14 +284,13 @@ fn emit_error_file(
 	Ok(())
 }
 
-fn method(
-	m: &Method,
-	own_enum: bool,
+fn prepare_method<'a>(
+	m: &'a RpcMethod,
 	is_interface: bool,
 	method_dir: &[String],
 	here: &[String],
 	located: &Located,
-) -> Result<Gen> {
+) -> Result<Gen<'a>> {
 	let reserved = if is_interface {
 		INTERFACE_CLIENT_RESERVED
 	} else {
@@ -319,77 +301,7 @@ fn method(
 		"the name `{}` is taken by the generated client",
 		m.name
 	);
-	let request = located.type_id(&m.request)?;
-	let def = &located.types[request];
-	ensure!(
-		def.params.is_empty(),
-		"request of {} can't take arguments",
-		m.name
-	);
-	let TypeKind::Native(native) = &def.kind else {
-		bail!("request of {} is not a container", m.name);
-	};
-	let fields = container::view(native)
-		.ok_or_else(|| anyhow!("request of {} must be a protodef container", m.name))?;
-	let stream_meta = match &m.kind {
-		MethodKind::Request { stream, .. } => stream.as_ref(),
-		MethodKind::Notification { .. } => None,
-	};
-	let is_stream = stream_meta.is_some();
-	let gen_stream = match stream_meta {
-		Some(sm) => {
-			let key = match &sm.kind {
-				StreamKind::Collection { key } => {
-					let id = located.type_id(key)?;
-					ensure!(
-						located.types[id].params.is_empty(),
-						"collection Key of {} can't take arguments",
-						m.name
-					);
-					Some(located.module(here, id))
-				}
-				_ => None,
-			};
-			let cursor = match &sm.resume {
-				ResumeSpec::Cursor(cursor) => {
-					let id = located.type_id(cursor)?;
-					ensure!(
-						located.types[id].params.is_empty(),
-						"resume cursor of {} can't take arguments",
-						m.name
-					);
-					Some(located.module(here, id))
-				}
-				_ => None,
-			};
-			Some(GenStream {
-				kind: sm.kind.clone(),
-				window: sm.window,
-				overflow: sm.overflow.clone(),
-				resume: sm.resume.clone(),
-				key,
-				cursor,
-			})
-		}
-		None => None,
-	};
-	let (response, pipeline) = match m.response.as_ref() {
-		Some(path) => {
-			let id = located.type_id(path)?;
-			ensure!(
-				located.types[id].params.is_empty(),
-				"response of {} can't take arguments",
-				m.name
-			);
-			let pipe = if is_stream {
-				PipelineShape::None
-			} else {
-				analyze_pipeline(located.types, id)
-			};
-			(Some(located.module(here, id)), pipe)
-		}
-		None => (None, PipelineShape::None),
-	};
+	let own_enum = m.call.error().is_some_and(|e| e.own_enum);
 	let (error_encoders, error_decoders) = if own_enum {
 		let alias = format!("pds$err${}", m.name.as_str());
 		let imp = located.rel_file(here, method_dir, "error", alias);
@@ -398,39 +310,21 @@ fn method(
 		(quote!(ERROR_ENCODERS), quote!(ERROR_DECODERS))
 	};
 	Ok(Gen {
-		name: m.name.as_str().to_owned(),
-		kind: m.kind.clone(),
-		stream: gen_stream,
-		id: m.id,
-		request: located.module(here, request),
-		empty: fields.iter().all(|f| f.load_from.is_some()),
-		response,
-		pipeline,
+		method: m,
+		request: located.module(here, m.request.type_id),
+		response: m.call.response_type().map(|id| located.module(here, id)),
 		error_encoders,
 		error_decoders,
 	})
 }
 
-fn ts_pipeline_collect_leaves(
-	shape: &PipelineShape,
-	expr: js::Tokens,
-	path: &mut Vec<u32>,
-	out: &mut Vec<(Vec<u32>, js::Tokens)>,
-) {
-	match shape {
-		PipelineShape::None => {}
-		PipelineShape::Direct { .. } | PipelineShape::DirectStream { .. } => {
-			out.push((path.clone(), expr));
-		}
-		PipelineShape::Struct { fields, .. } => {
-			for f in fields {
-				let fname = f.name.as_str();
-				path.push(f.index);
-				ts_pipeline_collect_leaves(&f.shape, quote!($(&expr).$fname), path, out);
-				path.pop();
-			}
-		}
+fn ts_pipeline_leaf_expr(leaf: &PipelineLeaf, root: &str) -> js::Tokens {
+	let mut expr = quote!($root);
+	for (_, field_name) in &leaf.fields {
+		let fname = field_name.as_str();
+		expr = quote!($expr.$fname);
 	}
+	expr
 }
 
 fn ts_pipeline_type(
@@ -533,12 +427,13 @@ fn ts_pipeline_struct_value(
 }
 
 fn ts_resolve_caps_fn(shape: &PipelineShape, resp_var: &str, cb_var: &str) -> js::Tokens {
-	let mut leaves = Vec::new();
-	ts_pipeline_collect_leaves(shape, quote!($resp_var), &mut Vec::new(), &mut leaves);
-	let stmts: Vec<js::Tokens> = leaves
-		.into_iter()
-		.map(|(path, expr)| {
-			let elems: Vec<js::Tokens> = path.iter().map(|i| quote!($(i.to_string()))).collect();
+	let stmts: Vec<js::Tokens> = shape
+		.leaves()
+		.iter()
+		.map(|leaf| {
+			let elems: Vec<js::Tokens> =
+				leaf.path.iter().map(|i| quote!($(i.to_string()))).collect();
+			let expr = ts_pipeline_leaf_expr(leaf, resp_var);
 			quote!($cb_var([$(for e in elems join (, ) => $e)], $expr.__handle());)
 		})
 		.collect();
@@ -549,38 +444,44 @@ fn ts_resolve_caps_fn(shape: &PipelineShape, resp_var: &str, cb_var: &str) -> js
 	}
 }
 
-fn ts_server_stream_item_ty(gs: &GenStream, resp: &js::Import, rt: &TsRuntime) -> js::Tokens {
-	match &gs.kind {
-		StreamKind::Collection { .. } => {
-			let key = gs.key.as_ref().expect("collection has key");
+fn ts_server_stream_item_ty(
+	stream: &RpcStream,
+	here: &[String],
+	located: &Located,
+	rt: &TsRuntime,
+) -> js::Tokens {
+	let resp = located.module(here, stream.item);
+	match &stream.shape {
+		StreamShape::Collection { key, .. } => {
+			let key = located.module(here, *key);
 			let frame = rt.ty("CollectionFrame");
-			quote!($frame<$(ty(key)), $(ty(resp))>)
+			quote!($frame<$(ty(&key)), $(ty(&resp))>)
 		}
-		StreamKind::Iterator => match &gs.cursor {
-			Some(cur) => quote!(readonly [$(ty(cur)), $(ty(resp))]),
-			None => ty(resp),
-		},
-		StreamKind::Watch => ty(resp),
+		StreamShape::ResumableIterator { cursor } => {
+			let cur = located.module(here, *cursor);
+			quote!(readonly [$(ty(&cur)), $(ty(&resp))])
+		}
+		StreamShape::Iterator | StreamShape::Watch { .. } => ty(&resp),
 	}
 }
 
-fn ts_stream_overflow_expr(gs: &GenStream, rt: &TsRuntime) -> js::Tokens {
-	match &gs.overflow {
+fn ts_stream_overflow_expr(stream: &RpcStream, rt: &TsRuntime) -> js::Tokens {
+	match &stream.overflow {
 		OverflowSpec::Block => quote!({ kind: "block" }),
 		OverflowSpec::Conflate => quote!({ kind: "conflate" }),
 		OverflowSpec::Lag(n) => {
-			let max = match n.or(gs.window) {
+			let max = match n.or(stream.window) {
 				Some(v) => quote!($(v.to_string())),
 				None => quote!($(rt.val("DEFAULT_STREAM_WINDOW"))),
 			};
 			quote!({ kind: "lag", max: $max })
 		}
 		OverflowSpec::Compact(n) => {
-			let max = match n.or(gs.window) {
+			let max = match n.or(stream.window) {
 				Some(v) => quote!($(v.to_string())),
 				None => quote!($(rt.val("DEFAULT_COMPACT_MAX"))),
 			};
-			if matches!(gs.kind, StreamKind::Collection { .. }) {
+			if stream.shape.is_collection() {
 				quote!({ kind: "compact", max: $max, collection: true })
 			} else {
 				quote!({ kind: "compact", max: $max })
@@ -596,53 +497,71 @@ fn ts_stream_overflow_expr(gs: &GenStream, rt: &TsRuntime) -> js::Tokens {
 	}
 }
 
-fn ts_stream_encode_item_fn(gs: &GenStream, resp: &js::Import, rt: &TsRuntime) -> js::Tokens {
-	match &gs.kind {
-		StreamKind::Collection { .. } => {
-			let key = gs.key.as_ref().expect("collection has key");
+fn ts_stream_encode_item_fn(
+	stream: &RpcStream,
+	here: &[String],
+	located: &Located,
+	rt: &TsRuntime,
+) -> js::Tokens {
+	let resp = located.module(here, stream.item);
+	match &stream.shape {
+		StreamShape::Collection { key, .. } => {
+			let key = located.module(here, *key);
 			let coll = rt.val("collection");
 			let frame = rt.ty("CollectionFrame");
-			quote!((item, output) => $coll.serializeFrame(item as $frame<$(ty(key)), $(ty(resp))>, output, $key.serialize, $resp.serialize))
+			quote!((item, output) => $coll.serializeFrame(item as $frame<$(ty(&key)), $(ty(&resp))>, output, $key.serialize, $resp.serialize))
 		}
-		StreamKind::Iterator => match &gs.cursor {
-			Some(cur) => quote!((item, output) => {
-				const [__c, __v] = item as readonly [$(ty(cur)), $(ty(resp))];
+		StreamShape::ResumableIterator { cursor } => {
+			let cur = located.module(here, *cursor);
+			quote!((item, output) => {
+				const [__c, __v] = item as readonly [$(ty(&cur)), $(ty(&resp))];
 				$cur.serialize(__c, output);
 				$resp.serialize(__v, output);
-			}),
-			None => quote!((item, output) => $resp.serialize(item as $(ty(resp)), output)),
-		},
-		StreamKind::Watch => quote!((item, output) => $resp.serialize(item as $(ty(resp)), output)),
+			})
+		}
+		StreamShape::Iterator | StreamShape::Watch { .. } => {
+			quote!((item, output) => $(&resp).serialize(item as $(ty(&resp)), output))
+		}
 	}
 }
 
-fn ts_stream_decode_item_fn(gs: &GenStream, resp: &js::Import, rt: &TsRuntime) -> js::Tokens {
-	match &gs.kind {
-		StreamKind::Collection { .. } => {
-			let key = gs.key.as_ref().expect("collection has key");
+fn ts_stream_decode_item_fn(
+	stream: &RpcStream,
+	here: &[String],
+	located: &Located,
+	rt: &TsRuntime,
+) -> js::Tokens {
+	let resp = located.module(here, stream.item);
+	match &stream.shape {
+		StreamShape::Collection { key, .. } => {
+			let key = located.module(here, *key);
 			let coll = rt.val("collection");
 			quote!((input) => $coll.deserializeFrame(input, $key.deserialize, $resp.deserialize))
 		}
-		StreamKind::Iterator => match &gs.cursor {
-			Some(cur) => quote!((input) => [$cur.deserialize(input), $resp.deserialize(input)] as const),
-			None => quote!($resp.deserialize),
-		},
-		StreamKind::Watch => quote!($resp.deserialize),
+		StreamShape::ResumableIterator { cursor } => {
+			let cur = located.module(here, *cursor);
+			quote!((input) => [$cur.deserialize(input), $resp.deserialize(input)] as const)
+		}
+		StreamShape::Iterator | StreamShape::Watch { .. } => quote!($resp.deserialize),
 	}
 }
 
 fn ts_server_encode_stream_body(
-	gs: &GenStream,
-	resp: &js::Import,
+	stream: &RpcStream,
 	error_encoders: &js::Tokens,
+	here: &[String],
+	located: &Located,
 	rt: &TsRuntime,
 ) -> js::Tokens {
 	let stream_val = rt.val("Stream");
 	let cap_rt = rt.val("cap");
-	let overflow = ts_stream_overflow_expr(gs, rt);
-	let encode_item = ts_stream_encode_item_fn(gs, resp, rt);
-	let cursor_stmt = match &gs.cursor {
-		Some(cur) => quote!(__stream.__withCursorEncoder((__c, __output) => $cur.serialize(__c as $(ty(cur)), __output));),
+	let overflow = ts_stream_overflow_expr(stream, rt);
+	let encode_item = ts_stream_encode_item_fn(stream, here, located, rt);
+	let cursor_stmt = match stream.shape.cursor() {
+		Some(cur) => {
+			let cur = located.module(here, cur);
+			quote!(__stream.__withCursorEncoder((__c, __output) => $(&cur).serialize(__c as $(ty(&cur)), __output));)
+		}
 		None => quote!(),
 	};
 	quote! {
@@ -658,62 +577,62 @@ fn ts_server_encode_stream_body(
 	}
 }
 
-fn ts_client_stream_options_ty(gs: &GenStream, rt: &TsRuntime) -> js::Tokens {
-	match (&gs.kind, &gs.resume) {
-		(StreamKind::Iterator, ResumeSpec::None) => quote!($(rt.ty("StreamOptions"))),
-		(StreamKind::Iterator, ResumeSpec::Cursor(_)) => {
-			let cur = gs.cursor.as_ref().expect("cursor resume has cursor");
-			quote!($(rt.ty("ResumableStreamOptions"))<$(ty(cur))>)
+fn ts_client_stream_options_ty(
+	stream: &RpcStream,
+	here: &[String],
+	located: &Located,
+	rt: &TsRuntime,
+) -> js::Tokens {
+	match &stream.shape {
+		StreamShape::Iterator => quote!($(rt.ty("StreamOptions"))),
+		StreamShape::ResumableIterator { cursor } => {
+			let cur = located.module(here, *cursor);
+			quote!($(rt.ty("ResumableStreamOptions"))<$(ty(&cur))>)
 		}
-		(StreamKind::Watch, _) => quote!($(rt.ty("WatchStreamOptions"))),
-		(StreamKind::Collection { .. }, _) => quote!($(rt.ty("CollectionStreamOptions"))),
-		_ => unreachable!(),
+		StreamShape::Watch { .. } => quote!($(rt.ty("WatchStreamOptions"))),
+		StreamShape::Collection { .. } => quote!($(rt.ty("CollectionStreamOptions"))),
 	}
 }
 
-fn ts_client_stream_return_ty(gs: &GenStream, resp: &js::Import, rt: &TsRuntime) -> js::Tokens {
-	match (&gs.kind, &gs.resume) {
-		(StreamKind::Iterator, ResumeSpec::None) => {
-			quote!($(rt.ty("Stream"))<$(ty(resp))>)
+fn ts_client_stream_return_ty(
+	stream: &RpcStream,
+	here: &[String],
+	located: &Located,
+	rt: &TsRuntime,
+) -> js::Tokens {
+	let resp = located.module(here, stream.item);
+	match &stream.shape {
+		StreamShape::Iterator => quote!($(rt.ty("Stream"))<$(ty(&resp))>),
+		StreamShape::ResumableIterator { cursor } => {
+			let cur = located.module(here, *cursor);
+			quote!($(rt.ty("ResumableStream"))<$(ty(&resp)), $(ty(&cur))>)
 		}
-		(StreamKind::Iterator, ResumeSpec::Cursor(_)) => {
-			let cur = gs.cursor.as_ref().expect("cursor resume has cursor");
-			quote!($(rt.ty("ResumableStream"))<$(ty(resp)), $(ty(cur))>)
+		StreamShape::Watch { .. } => quote!($(rt.ty("WatchStream"))<$(ty(&resp))>),
+		StreamShape::Collection { key, .. } => {
+			let key = located.module(here, *key);
+			quote!($(rt.ty("CollectionStream"))<$(ty(&key)), $(ty(&resp))>)
 		}
-		(StreamKind::Watch, _) => quote!($(rt.ty("WatchStream"))<$(ty(resp))>),
-		(StreamKind::Collection { .. }, _) => {
-			let key = gs.key.as_ref().expect("collection has key");
-			quote!($(rt.ty("CollectionStream"))<$(ty(key)), $(ty(resp))>)
-		}
-		_ => unreachable!(),
 	}
 }
 
 fn service(
-	s: &ServiceData,
-	rs: &ResolvedService,
+	svc: &RpcService,
 	proto_dir: &[String],
 	located: &Located,
 	output: &mut GeneratorOutput,
 ) -> Result<()> {
-	let first = s
+	let first = svc
 		.methods
 		.first()
-		.ok_or_else(|| anyhow!("service {} has no methods", s.name))?;
-	let first_dir = located.dir(located.type_id(&first.request)?);
+		.ok_or_else(|| anyhow!("service {} has no methods", svc.name))?;
+	let first_dir = located.dir(first.request.type_id);
 	let here = first_dir[..first_dir.len() - 1].to_vec();
-	let mut seen = BTreeSet::new();
-	let mut methods = Vec::with_capacity(s.methods.len());
-	for (m, rm) in s.methods.iter().zip(&rs.methods) {
-		ensure!(
-			seen.insert(m.name.as_str()),
-			"method {} is defined twice",
-			m.name
-		);
-		let method_dir = located.dir(located.type_id(&m.request)?);
-		if matches!(m.kind, MethodKind::Request { .. }) {
-			if rm.own_enum {
-				emit_error_file(&method_dir, &rm.errors, located, output)?;
+	let mut methods = Vec::with_capacity(svc.methods.len());
+	for m in &svc.methods {
+		let method_dir = located.dir(m.request.type_id);
+		if let Some(err) = m.call.error() {
+			if err.own_enum {
+				emit_error_file(&method_dir, &err.errors, located, output)?;
 			} else {
 				let index = output.entry(dir_file(&method_dir, "mod.ts")).or_default();
 				if !index.is_empty() && !index.ends_with('\n') {
@@ -725,7 +644,7 @@ fn service(
 			}
 		}
 		methods.push(
-			method(m, rm.own_enum, false, &method_dir, &here, located)
+			prepare_method(m, false, &method_dir, &here, located)
 				.with_context(|| format!("method {}", m.name))?,
 		);
 	}
@@ -735,8 +654,8 @@ fn service(
 	let remote = &rt.ty("Remote");
 	let call_ty = &rt.ty("Call");
 
-	let error_section = if rs.own_enum {
-		error_defs_tokens(&here, &rs.errors, located)
+	let error_section = if svc.error.own_enum {
+		error_defs_tokens(&here, &svc.error.errors, located)
 	} else {
 		let proto_err =
 			located.rel_file(&here, proto_dir, "error", "pds$protocol$error".to_owned());
@@ -751,16 +670,20 @@ fn service(
 
 	let constants = methods
 		.iter()
-		.map(|g| quote!($(&g.name): $(g.id.to_string()),));
-	let signatures = methods.iter().map(|g| signature(g, false, &rt));
-	let registrations = methods.iter().map(|g| registration(g, call_ty, &rt));
+		.map(|g| quote!($(g.name()): $(g.method.id.to_string()),));
+	let signatures = methods
+		.iter()
+		.map(|g| signature(g, false, &here, located, &rt));
+	let registrations = methods
+		.iter()
+		.map(|g| registration(g, call_ty, &here, located, &rt));
 	let calls = methods
 		.iter()
 		.map(|g| client_call(g, false, &here, None, located, &rt));
 
 	let tokens: js::Tokens = quote! {
-		export const SERVICE_NAME = $(quoted(s.full_name.as_str()));
-		export const SERVICE_ID = $(format!("{:#010x}", s.id()));
+		export const SERVICE_NAME = $(quoted(svc.full_name.as_str()));
+		export const SERVICE_ID = $(format!("{:#010x}", svc.id));
 
 		$error_section
 
@@ -806,37 +729,30 @@ fn service(
 }
 
 fn interface(
-	s: &ServiceData,
-	rs: &ResolvedService,
+	svc: &RpcService,
 	proto_dir: &[String],
 	located: &Located,
 	output: &mut GeneratorOutput,
 ) -> Result<()> {
-	let cap_path = s
+	let cap_id = svc
 		.cap_type
-		.as_ref()
-		.ok_or_else(|| anyhow!("interface {} has no cap type", s.full_name))?;
-	let cap_id = located.type_id(cap_path)?;
+		.ok_or_else(|| anyhow!("interface {} has no cap type", svc.full_name))?;
 	let path_segs = located.modules.path(cap_id);
 	let (dir_mods, file_mod) = path_segs.split_at(path_segs.len() - 1);
 	let here: Vec<String> = dir_mods.iter().map(|m| m.stem.clone()).collect();
 	let file_name = format!("{}.ts", file_mod[0].stem);
 	let iface_file = dir_file(&here, &file_name);
 
-	let mut seen = BTreeSet::new();
-	let mut methods = Vec::with_capacity(s.methods.len());
-	for (m, rm) in s.methods.iter().zip(&rs.methods) {
-		ensure!(
-			seen.insert(m.name.as_str()),
-			"method {} is defined twice",
-			m.name
-		);
-		let method_dir = located.dir(located.type_id(&m.request)?);
-		if matches!(m.kind, MethodKind::Request { .. }) && rm.own_enum {
-			emit_error_file(&method_dir, &rm.errors, located, output)?;
+	let mut methods = Vec::with_capacity(svc.methods.len());
+	for m in &svc.methods {
+		let method_dir = located.dir(m.request.type_id);
+		if let Some(err) = m.call.error()
+			&& err.own_enum
+		{
+			emit_error_file(&method_dir, &err.errors, located, output)?;
 		}
 		methods.push(
-			method(m, rm.own_enum, true, &method_dir, &here, located)
+			prepare_method(m, true, &method_dir, &here, located)
 				.with_context(|| format!("method {}", m.name))?,
 		);
 	}
@@ -858,8 +774,8 @@ fn interface(
 	let default_window = &rt.val("DEFAULT_STREAM_WINDOW");
 	let rpc_error = &rt.val("RpcError");
 
-	let error_section = if rs.own_enum {
-		error_defs_tokens(&here, &rs.errors, located)
+	let error_section = if svc.error.own_enum {
+		error_defs_tokens(&here, &svc.error.errors, located)
 	} else {
 		let proto_err =
 			located.rel_file(&here, proto_dir, "error", "pds$protocol$error".to_owned());
@@ -874,8 +790,10 @@ fn interface(
 
 	let constants = methods
 		.iter()
-		.map(|g| quote!($(&g.name): $(g.id.to_string()),));
-	let signatures = methods.iter().map(|g| signature(g, true, &rt));
+		.map(|g| quote!($(g.name()): $(g.method.id.to_string()),));
+	let signatures = methods
+		.iter()
+		.map(|g| signature(g, true, &here, located, &rt));
 	let pipeline_sigs = methods
 		.iter()
 		.map(|g| pipeline_method_signature(g, &here, Some(cap_id), located, &rt));
@@ -886,25 +804,25 @@ fn interface(
 	let attach_assigns: Vec<js::Tokens> = methods
 		.iter()
 		.map(|g| {
-			let name = &g.name;
-			match (&g.kind, &g.stream) {
-				(MethodKind::Request { .. }, None) => {
-					if g.empty {
+			let name = g.name();
+			match &g.method.call {
+				RpcCall::Request { .. } => {
+					if g.empty() {
 						quote!(__target.$name = (signal?: AbortSignal) => __client.$name(signal);)
 					} else {
 						quote!(__target.$name = (request: $(ty(&g.request)), signal?: AbortSignal) => __client.$name(request, signal);)
 					}
 				}
-				(MethodKind::Request { .. }, Some(gs)) => {
-					let opts_ty = ts_client_stream_options_ty(gs, &rt);
-					if g.empty {
+				RpcCall::Stream { stream, .. } => {
+					let opts_ty = ts_client_stream_options_ty(stream, &here, located, &rt);
+					if g.empty() {
 						quote!(__target.$name = (options?: $opts_ty) => __client.$name(options);)
 					} else {
 						quote!(__target.$name = (request: $(ty(&g.request)), options?: $opts_ty) => __client.$name(request, options);)
 					}
 				}
-				(MethodKind::Notification { .. }, _) => {
-					if g.empty {
+				RpcCall::Notification { .. } => {
+					if g.empty() {
 						quote!(__target.$name = () => __client.$name();)
 					} else {
 						quote!(__target.$name = (request: $(ty(&g.request))) => __client.$name(request);)
@@ -917,12 +835,12 @@ fn interface(
 	let flag_cases: Vec<js::Tokens> = methods
 		.iter()
 		.map(|g| {
-			let name = &g.name;
-			let val = match g.kind {
-				MethodKind::Request { cancel, bulk, .. } => {
+			let name = g.name();
+			let val = match &g.method.call {
+				RpcCall::Request { cancel, bulk, .. } | RpcCall::Stream { cancel, bulk, .. } => {
 					quote!({ kind: "request", cancel: $(cancel.to_string()), bulk: $(bulk.to_string()) })
 				}
-				MethodKind::Notification { blocking, bulk } => {
+				RpcCall::Notification { blocking, bulk } => {
 					quote!({ kind: "notification", blocking: $(blocking.to_string()), bulk: $(bulk.to_string()) })
 				}
 			};
@@ -932,75 +850,81 @@ fn interface(
 
 	let err_enc_cases: Vec<js::Tokens> = methods
 		.iter()
-		.filter(|g| matches!(g.kind, MethodKind::Request { .. }))
+		.filter(|g| g.method.call.is_request())
 		.map(|g| {
-			let name = &g.name;
+			let name = g.name();
 			quote!(case method.$name: return $(&g.error_encoders);)
 		})
 		.collect();
 
 	let req_cases: Vec<js::Tokens> = methods
 		.iter()
-		.filter(|g| matches!(g.kind, MethodKind::Request { .. }))
+		.filter(|g| g.method.call.is_request())
 		.map(|g| {
-			let name = &g.name;
+			let name = g.name();
 			let req = &g.request;
-			if let Some(gs) = &g.stream {
-				let resp = g.response.as_ref().expect("stream request has item type");
-				let encode_stream = ts_server_encode_stream_body(gs, resp, &g.error_encoders, &rt);
-				if let Some(cur) = &gs.cursor {
-					let decode_opt_cursor = rt.val("decodeOptCursor");
-					quote! {
-						case method.$name: {
-							const [after, request] = call.decode((input) => {
-								const __after = $decode_opt_cursor(input, $cur.deserialize);
-								const __req = $req.deserialize(input);
-								return [__after, __req] as const;
-							});
-							const __streamAbort = new AbortController();
-							if (signal.aborted) __streamAbort.abort(signal.reason);
-							else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
-							const __response = await server.$name(request, after, __streamAbort.signal);
-							$encode_stream
+			match &g.method.call {
+				RpcCall::Stream { stream, .. } => {
+					let encode_stream =
+						ts_server_encode_stream_body(stream, &g.error_encoders, &here, located, &rt);
+					if let Some(cur_id) = stream.shape.cursor() {
+						let cur = located.module(&here, cur_id);
+						let decode_opt_cursor = rt.val("decodeOptCursor");
+						quote! {
+							case method.$name: {
+								const [after, request] = call.decode((input) => {
+									const __after = $decode_opt_cursor(input, $cur.deserialize);
+									const __req = $req.deserialize(input);
+									return [__after, __req] as const;
+								});
+								const __streamAbort = new AbortController();
+								if (signal.aborted) __streamAbort.abort(signal.reason);
+								else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+								const __response = await server.$name(request, after, __streamAbort.signal);
+								$encode_stream
+							}
+						}
+					} else {
+						quote! {
+							case method.$name: {
+								const request = call.decode($req.deserialize);
+								const __streamAbort = new AbortController();
+								if (signal.aborted) __streamAbort.abort(signal.reason);
+								else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+								const __response = await server.$name(request, __streamAbort.signal);
+								$encode_stream
+							}
 						}
 					}
-				} else {
+				}
+				RpcCall::Request { .. } => {
+					let pipeline = g.method.call.pipeline();
+					let encode = match &g.response {
+						Some(r) if !pipeline.is_none() => {
+							let collect = ts_resolve_caps_fn(pipeline, "response", "collect");
+							quote!(call.encodePromise((output) => $r.serialize(response, output), (collect) => ($collect)(response, collect)))
+						}
+						Some(r) => quote!(call.encode((output) => $r.serialize(response, output))),
+						None => quote!(call.encode(() => {})),
+					};
 					quote! {
 						case method.$name: {
 							const request = call.decode($req.deserialize);
-							const __streamAbort = new AbortController();
-							if (signal.aborted) __streamAbort.abort(signal.reason);
-							else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
-							const __response = await server.$name(request, __streamAbort.signal);
-							$encode_stream
+							const response = await server.$name(request, signal);
+							return $encode;
 						}
 					}
 				}
-			} else {
-				let encode = match &g.response {
-					Some(r) if !g.pipeline.is_none() => {
-						let collect = ts_resolve_caps_fn(&g.pipeline, "response", "collect");
-						quote!(call.encodePromise((output) => $r.serialize(response, output), (collect) => ($collect)(response, collect)))
-					}
-					Some(r) => quote!(call.encode((output) => $r.serialize(response, output))),
-					None => quote!(call.encode(() => {})),
-				};
-				quote! {
-					case method.$name: {
-						const request = call.decode($req.deserialize);
-						const response = await server.$name(request, signal);
-						return $encode;
-					}
-				}
+				RpcCall::Notification { .. } => unreachable!("filtered to requests"),
 			}
 		})
 		.collect();
 
 	let notify_cases: Vec<js::Tokens> = methods
 		.iter()
-		.filter(|g| matches!(g.kind, MethodKind::Notification { .. }))
+		.filter(|g| !g.method.call.is_request())
 		.map(|g| {
-			let name = &g.name;
+			let name = g.name();
 			let req = &g.request;
 			quote! {
 				case method.$name: {
@@ -1012,13 +936,13 @@ fn interface(
 		})
 		.collect();
 
-	let server_resume_field = if s.resumable {
+	let server_resume_field = if svc.resumable {
 		quote!(resumeId?(): Uint8Array;)
 	} else {
 		quote!()
 	};
 
-	let dyn_resume_fields = if s.resumable {
+	let dyn_resume_fields = if svc.resumable {
 		quote! {
 			isResumable: true,
 			resumeId(): Uint8Array | undefined {
@@ -1029,7 +953,7 @@ fn interface(
 		quote!()
 	};
 
-	let client_resume_methods = if s.resumable {
+	let client_resume_methods = if svc.resumable {
 		let remote_ty = rt.ty("Remote");
 		quote! {
 			resumeId(): Uint8Array | undefined {
@@ -1045,7 +969,7 @@ fn interface(
 		quote!()
 	};
 
-	let register_resume_fn = if s.resumable {
+	let register_resume_fn = if svc.resumable {
 		let rpc_ty = rt.ty("Rpc");
 		let rpc_err_val = rt.val("RpcError");
 		quote! {
@@ -1076,8 +1000,8 @@ fn interface(
 	};
 
 	let tokens: js::Tokens = quote! {
-		export const INTERFACE_NAME = $(quoted(s.full_name.as_str()));
-		export const INTERFACE_ID = $(format!("{:#010x}", s.id()));
+		export const INTERFACE_NAME = $(quoted(svc.full_name.as_str()));
+		export const INTERFACE_ID = $(format!("{:#010x}", svc.id));
 
 		$error_section
 
@@ -1347,11 +1271,17 @@ fn response_ty(g: &Gen) -> js::Tokens {
 	}
 }
 
-fn signature(g: &Gen, is_interface: bool, rt: &TsRuntime) -> js::Tokens {
-	let name = &g.name;
+fn signature(
+	g: &Gen,
+	is_interface: bool,
+	here: &[String],
+	located: &Located,
+	rt: &TsRuntime,
+) -> js::Tokens {
+	let name = g.name();
 	let request = ty(&g.request);
-	match (&g.kind, &g.stream) {
-		(MethodKind::Request { .. }, None) => {
+	match &g.method.call {
+		RpcCall::Request { .. } => {
 			let response = response_ty(g);
 			let mut params = Vec::new();
 			if !is_interface {
@@ -1367,9 +1297,8 @@ fn signature(g: &Gen, is_interface: bool, rt: &TsRuntime) -> js::Tokens {
 				0,
 			)
 		}
-		(MethodKind::Request { .. }, Some(gs)) => {
-			let resp = g.response.as_ref().expect("stream request has item type");
-			let item_ty = ts_server_stream_item_ty(gs, resp, rt);
+		RpcCall::Stream { stream, .. } => {
+			let item_ty = ts_server_stream_item_ty(stream, here, located, rt);
 			let stream_ty = rt.ty("Stream");
 			let ret_inner = quote!($stream_ty<$(&item_ty)> | AsyncIterable<$item_ty>);
 			let mut params = Vec::new();
@@ -1377,8 +1306,9 @@ fn signature(g: &Gen, is_interface: bool, rt: &TsRuntime) -> js::Tokens {
 				params.push(quote!(from: A));
 			}
 			params.push(quote!(request: $request));
-			if let Some(cur) = &gs.cursor {
-				params.push(quote!(after: $(ty(cur)) | undefined));
+			if let Some(cur) = stream.shape.cursor() {
+				let cur = located.module(here, cur);
+				params.push(quote!(after: $(ty(&cur)) | undefined));
 			}
 			params.push(quote!(signal: AbortSignal));
 			method_signature(
@@ -1389,7 +1319,7 @@ fn signature(g: &Gen, is_interface: bool, rt: &TsRuntime) -> js::Tokens {
 				0,
 			)
 		}
-		(MethodKind::Notification { .. }, _) => {
+		RpcCall::Notification { .. } => {
 			let mut params = Vec::new();
 			if !is_interface {
 				params.push(quote!(from: A));
@@ -1413,43 +1343,49 @@ fn pipeline_method_signature(
 	located: &Located,
 	rt: &TsRuntime,
 ) -> js::Tokens {
-	let name = &g.name;
+	let name = g.name();
 	let request = &g.request;
 	let cap_promise = rt.ty("CapPromise");
-	let mut params = if g.empty {
+	let mut params = if g.empty() {
 		vec![]
 	} else {
 		vec![quote!(request: $(ty(request)))]
 	};
-	match (&g.kind, &g.stream) {
-		(MethodKind::Request { .. }, None) => {
+	match &g.method.call {
+		RpcCall::Request { .. } => {
 			params.push(quote!(signal?: AbortSignal));
-			let ret = if !g.pipeline.is_none() {
-				let pty = ts_pipeline_type(&g.pipeline, here, self_type, located, rt);
+			let pipeline = g.method.call.pipeline();
+			let ret = if !pipeline.is_none() {
+				let pty = ts_pipeline_type(pipeline, here, self_type, located, rt);
 				quote!($cap_promise<$(response_ty(g))> & $pty)
 			} else {
 				quote!(Promise<$(response_ty(g))>)
 			};
 			method_signature(quote!($name), params, vec![ret], ";", 0)
 		}
-		(MethodKind::Request { .. }, Some(gs)) => {
-			let resp = g.response.as_ref().expect("stream request has item type");
-			let opts_ty = ts_client_stream_options_ty(gs, rt);
-			let ret_ty = ts_client_stream_return_ty(gs, resp, rt);
+		RpcCall::Stream { stream, .. } => {
+			let opts_ty = ts_client_stream_options_ty(stream, here, located, rt);
+			let ret_ty = ts_client_stream_return_ty(stream, here, located, rt);
 			params.push(quote!(options?: $opts_ty));
 			method_signature(quote!($name), params, vec![ret_ty], ";", 0)
 		}
-		(MethodKind::Notification { .. }, _) => {
+		RpcCall::Notification { .. } => {
 			method_signature(quote!($name), params, vec![quote!(void)], ";", 0)
 		}
 	}
 }
 
-fn registration(g: &Gen, call_ty: &js::Import, rt: &TsRuntime) -> js::Tokens {
-	let name = &g.name;
+fn registration(
+	g: &Gen,
+	call_ty: &js::Import,
+	here: &[String],
+	located: &Located,
+	rt: &TsRuntime,
+) -> js::Tokens {
+	let name = g.name();
 	let request = &g.request;
-	match &g.kind {
-		MethodKind::Request { cancel, .. } => {
+	match &g.method.call {
+		RpcCall::Request { cancel, .. } => {
 			let params = quote!((from: A, call: $call_ty<A>, signal: AbortSignal));
 			let head = vec![
 				quote!(SERVICE_ID),
@@ -1462,101 +1398,49 @@ fn registration(g: &Gen, call_ty: &js::Import, rt: &TsRuntime) -> js::Tokens {
 				quote!(rpc.registerRequest($(for h in &head join (, ) => $h), $(&handler) $("{")));
 			let overflow = fits(TAB, &open, 0);
 			let indent = if overflow { 2 } else { 3 };
-			let body = if let Some(gs) = &g.stream {
-				let resp = g.response.as_ref().expect("stream request has item type");
-				let encode_stream = ts_server_encode_stream_body(gs, resp, &g.error_encoders, rt);
-				if let Some(cur) = &gs.cursor {
-					let decode_opt_cursor = rt.val("decodeOptCursor");
-					vec![
-						quote! {
-							const [after, request] = call.decode((input) => {
-								const __after = $decode_opt_cursor(input, $cur.deserialize);
-								const __req = $request.deserialize(input);
-								return [__after, __req] as const;
-							});
-						},
-						quote! {
-							const __streamAbort = new AbortController();
-							if (signal.aborted) __streamAbort.abort(signal.reason);
-							else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
-						},
-						quote!(const __response = await server.$name(from, request, after, __streamAbort.signal);),
-						encode_stream,
-					]
-				} else {
-					let decode = call(
-						indent,
-						16,
-						quote!(call.decode),
-						vec![Arg::Plain(quote!($request.deserialize))],
-						1,
-					);
-					let invoke = call(
-						indent,
-						25,
-						quote!(server.$name),
-						vec![
-							Arg::Plain(quote!(from)),
-							Arg::Plain(quote!(request)),
-							Arg::Plain(quote!(__streamAbort.signal)),
-						],
-						1,
-					);
-					vec![
-						quote!(const request = $decode;),
-						quote! {
-							const __streamAbort = new AbortController();
-							if (signal.aborted) __streamAbort.abort(signal.reason);
-							else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
-						},
-						quote!(const __response = await $invoke;),
-						encode_stream,
-					]
-				}
-			} else {
-				let decode = call(
-					indent,
-					16,
-					quote!(call.decode),
-					vec![Arg::Plain(quote!($request.deserialize))],
-					1,
-				);
-				let invoke = call(
-					indent,
-					23,
-					quote!(server.$name),
-					vec![
-						Arg::Plain(quote!(from)),
-						Arg::Plain(quote!(request)),
-						Arg::Plain(quote!(signal)),
-					],
-					1,
-				);
-				let encode = match &g.response {
-					Some(r) if !g.pipeline.is_none() => {
-						let collect = ts_resolve_caps_fn(&g.pipeline, "response", "collect");
-						quote!(call.encodePromise((output) => $r.serialize(response, output), (collect) => ($collect)(response, collect)))
-					}
-					Some(r) => call(
-						indent,
-						7,
-						quote!(call.encode),
-						vec![Arg::Arrow(
-							quote!((output)),
-							quote!($r.serialize(response, output)),
-						)],
-						1,
-					),
-					None => quote!(call.encode(() => {})),
-				};
+			let decode = call(
+				indent,
+				16,
+				quote!(call.decode),
+				vec![Arg::Plain(quote!($request.deserialize))],
+				1,
+			);
+			let invoke = call(
+				indent,
+				23,
+				quote!(server.$name),
 				vec![
-					quote!(const request = $decode;),
-					quote!(const response = await $invoke;),
-					quote!(return $encode;),
-				]
+					Arg::Plain(quote!(from)),
+					Arg::Plain(quote!(request)),
+					Arg::Plain(quote!(signal)),
+				],
+				1,
+			);
+			let pipeline = g.method.call.pipeline();
+			let encode = match &g.response {
+				Some(r) if !pipeline.is_none() => {
+					let collect = ts_resolve_caps_fn(pipeline, "response", "collect");
+					quote!(call.encodePromise((output) => $r.serialize(response, output), (collect) => ($collect)(response, collect)))
+				}
+				Some(r) => call(
+					indent,
+					7,
+					quote!(call.encode),
+					vec![Arg::Arrow(
+						quote!((output)),
+						quote!($r.serialize(response, output)),
+					)],
+					1,
+				),
+				None => quote!(call.encode(() => {})),
 			};
+			let body = vec![
+				quote!(const request = $decode;),
+				quote!(const response = await $invoke;),
+				quote!(return $encode;),
+			];
 			let handler = quote!($handler $(layout::block(body)));
-			if overflow && g.stream.is_none() {
+			if overflow {
 				return quote!(rpc.registerRequest($(for h in head join (, ) => $h), $handler););
 			}
 			let mut out = quote!(rpc.registerRequest$("("));
@@ -1572,7 +1456,85 @@ fn registration(g: &Gen, call_ty: &js::Import, rt: &TsRuntime) -> js::Tokens {
 			out.append(");");
 			out
 		}
-		MethodKind::Notification { blocking, .. } => {
+		RpcCall::Stream { cancel, stream, .. } => {
+			let params = quote!((from: A, call: $call_ty<A>, signal: AbortSignal));
+			let head = vec![
+				quote!(SERVICE_ID),
+				quote!(method.$name),
+				quote!($(cancel.to_string())),
+				g.error_encoders.clone(),
+			];
+			let handler = quote!(async $params =>);
+			let open =
+				quote!(rpc.registerRequest($(for h in &head join (, ) => $h), $(&handler) $("{")));
+			let overflow = fits(TAB, &open, 0);
+			let indent = if overflow { 2 } else { 3 };
+			let encode_stream =
+				ts_server_encode_stream_body(stream, &g.error_encoders, here, located, rt);
+			let body = if let Some(cur) = stream.shape.cursor() {
+				let cur = located.module(here, cur);
+				let decode_opt_cursor = rt.val("decodeOptCursor");
+				vec![
+					quote! {
+						const [after, request] = call.decode((input) => {
+							const __after = $decode_opt_cursor(input, $cur.deserialize);
+							const __req = $request.deserialize(input);
+							return [__after, __req] as const;
+						});
+					},
+					quote! {
+						const __streamAbort = new AbortController();
+						if (signal.aborted) __streamAbort.abort(signal.reason);
+						else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+					},
+					quote!(const __response = await server.$name(from, request, after, __streamAbort.signal);),
+					encode_stream,
+				]
+			} else {
+				let decode = call(
+					indent,
+					16,
+					quote!(call.decode),
+					vec![Arg::Plain(quote!($request.deserialize))],
+					1,
+				);
+				let invoke = call(
+					indent,
+					25,
+					quote!(server.$name),
+					vec![
+						Arg::Plain(quote!(from)),
+						Arg::Plain(quote!(request)),
+						Arg::Plain(quote!(__streamAbort.signal)),
+					],
+					1,
+				);
+				vec![
+					quote!(const request = $decode;),
+					quote! {
+						const __streamAbort = new AbortController();
+						if (signal.aborted) __streamAbort.abort(signal.reason);
+						else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+					},
+					quote!(const __response = await $invoke;),
+					encode_stream,
+				]
+			};
+			let handler = quote!($handler $(layout::block(body)));
+			let mut out = quote!(rpc.registerRequest$("("));
+			out.indent();
+			for h in head {
+				out.append(h);
+				out.append(",");
+				out.push();
+			}
+			out.append(handler);
+			out.append(",");
+			out.unindent();
+			out.append(");");
+			out
+		}
+		RpcCall::Notification { blocking, .. } => {
 			let params = quote!((from: A, call: $call_ty<A>));
 			let head = vec![
 				quote!(SERVICE_ID),
@@ -1620,24 +1582,25 @@ fn registration(g: &Gen, call_ty: &js::Import, rt: &TsRuntime) -> js::Tokens {
 
 fn client_stream_call(
 	g: &Gen,
-	gs: &GenStream,
+	stream: &RpcStream,
 	is_interface: bool,
+	here: &[String],
+	located: &Located,
 	rt: &TsRuntime,
 ) -> js::Tokens {
-	let name = &g.name;
+	let name = g.name();
 	let request = &g.request;
-	let resp = g.response.as_ref().expect("stream request has item type");
-	let (mut params, value) = if g.empty {
+	let (mut params, value) = if g.empty() {
 		(vec![], quote!({}))
 	} else {
 		(vec![quote!(request: $(ty(request)))], quote!(request))
 	};
-	let opts_ty = ts_client_stream_options_ty(gs, rt);
-	let ret_ty = ts_client_stream_return_ty(gs, resp, rt);
+	let opts_ty = ts_client_stream_options_ty(stream, here, located, rt);
+	let ret_ty = ts_client_stream_return_ty(stream, here, located, rt);
 	params.push(quote!(options?: $opts_ty));
 	let sig = method_signature(quote!($name), params, vec![ret_ty], "", 2);
-	let decode_item = ts_stream_decode_item_fn(gs, resp, rt);
-	let default_window = match gs.window {
+	let decode_item = ts_stream_decode_item_fn(stream, here, located, rt);
+	let default_window = match stream.window {
 		Some(w) => quote!($(w.to_string())),
 		None => {
 			if is_interface {
@@ -1681,8 +1644,8 @@ fn client_stream_call(
 		quote!(this.remote.reconnectWaiter())
 	};
 
-	match (&gs.kind, &gs.resume) {
-		(StreamKind::Iterator, ResumeSpec::None) => {
+	match &stream.shape {
+		StreamShape::Iterator => {
 			let open = make_open(
 				quote!((output) => $request.serialize($value, output)),
 				quote!(options),
@@ -1693,14 +1656,14 @@ fn client_stream_call(
 				}
 			}
 		}
-		(StreamKind::Iterator, ResumeSpec::Cursor(_)) => {
-			let cur = gs.cursor.as_ref().expect("cursor resume has cursor");
+		StreamShape::ResumableIterator { cursor } => {
+			let cur = located.module(here, *cursor);
 			let res_stream = rt.val("ResumableStream");
 			let enc_opt_cursor = rt.val("encodeOptCursor");
 			let dec_cursor = rt.val("decodeCursor");
 			let open = make_open(
 				quote!((output) => {
-					$enc_opt_cursor(__after, output, $cur.serialize);
+					$enc_opt_cursor(__after, output, $(&cur).serialize);
 					$request.serialize($value, output);
 				}),
 				quote!(__opts),
@@ -1717,7 +1680,7 @@ fn client_stream_call(
 				}
 			}
 		}
-		(StreamKind::Watch, ResumeSpec::None) => {
+		StreamShape::Watch { resumable: false } => {
 			let watch_stream = rt.val("WatchStream");
 			let open = make_open(
 				quote!((output) => $request.serialize($value, output)),
@@ -1729,7 +1692,7 @@ fn client_stream_call(
 				}
 			}
 		}
-		(StreamKind::Watch, ResumeSpec::Stateless) => {
+		StreamShape::Watch { resumable: true } => {
 			let watch_stream = rt.val("WatchStream");
 			let open = make_open(
 				quote!((output) => $request.serialize($value, output)),
@@ -1741,7 +1704,9 @@ fn client_stream_call(
 				}
 			}
 		}
-		(StreamKind::Collection { .. }, ResumeSpec::None) => {
+		StreamShape::Collection {
+			resumable: false, ..
+		} => {
 			let coll_stream = rt.val("CollectionStream");
 			let open = make_open(
 				quote!((output) => $request.serialize($value, output)),
@@ -1753,7 +1718,9 @@ fn client_stream_call(
 				}
 			}
 		}
-		(StreamKind::Collection { .. }, ResumeSpec::Stateless) => {
+		StreamShape::Collection {
+			resumable: true, ..
+		} => {
 			let coll_stream = rt.val("CollectionStream");
 			let open = make_open(
 				quote!((output) => $request.serialize($value, output)),
@@ -1765,7 +1732,6 @@ fn client_stream_call(
 				}
 			}
 		}
-		_ => unreachable!("invalid stream/resume combination"),
 	}
 }
 
@@ -1777,27 +1743,29 @@ fn client_call(
 	located: &Located,
 	rt: &TsRuntime,
 ) -> js::Tokens {
-	if let Some(gs) = &g.stream {
-		return client_stream_call(g, gs, is_interface, rt);
+	if let RpcCall::Stream { stream, .. } = &g.method.call {
+		return client_stream_call(g, stream, is_interface, here, located, rt);
 	}
-	let name = &g.name;
+	let name = g.name();
 	let request = &g.request;
 	let cap_promise = rt.ty("CapPromise");
-	let (mut params, value) = if g.empty {
+	let (mut params, value) = if g.empty() {
 		(vec![], quote!({}))
 	} else {
 		(vec![quote!(request: $(ty(request)))], quote!(request))
 	};
 	let encode = Arg::Arrow(quote!((output)), quote!($request.serialize($(&value), output)));
-	match &g.kind {
-		MethodKind::Request { bulk, .. } => {
+	match &g.method.call {
+		RpcCall::Stream { .. } => unreachable!(),
+		RpcCall::Request { bulk, .. } => {
 			let decode = match &g.response {
 				Some(r) => quote!($r.deserialize),
 				None => quote!(() => undefined),
 			};
 			params.push(quote!(signal?: AbortSignal));
-			if !g.pipeline.is_none() {
-				let pty = ts_pipeline_type(&g.pipeline, here, self_type, located, rt);
+			let pipeline = g.method.call.pipeline();
+			if !pipeline.is_none() {
+				let pty = ts_pipeline_type(pipeline, here, self_type, located, rt);
 				let sig = method_signature(
 					quote!($name),
 					params,
@@ -1805,7 +1773,7 @@ fn client_call(
 					"",
 					2,
 				);
-				let resolve_caps = ts_resolve_caps_fn(&g.pipeline, "__resp", "__resolve");
+				let resolve_caps = ts_resolve_caps_fn(pipeline, "__resp", "__resolve");
 				let req_call = if is_interface {
 					if *bulk {
 						quote!(this.handle.requestPipelined(
@@ -1849,7 +1817,7 @@ fn client_call(
 						signal,
 					))
 				};
-				let attach = match &g.pipeline {
+				let attach = match pipeline {
 					PipelineShape::Direct { cap_type } => {
 						if self_type == Some(*cap_type) {
 							quote!(return __attachPipeline(__call, __call.__capAt([]));)
@@ -1859,13 +1827,11 @@ fn client_call(
 						}
 					}
 					PipelineShape::DirectStream { .. } => {
-						// DirectStream at top-level is handled via stream methods or returned directly;
-						// attach nothing extra beyond the promise itself.
 						quote!(return __call as $cap_promise<$(response_ty(g))> & $pty;)
 					}
 					PipelineShape::Struct { .. } => {
 						let obj = ts_pipeline_struct_value(
-							&g.pipeline,
+							pipeline,
 							here,
 							self_type,
 							located,
@@ -1922,7 +1888,7 @@ fn client_call(
 				}
 			}
 		}
-		MethodKind::Notification { bulk, .. } => {
+		RpcCall::Notification { bulk, .. } => {
 			let sig = method_signature(quote!($name), params, vec![quote!(void)], "", 2);
 			let send = if is_interface {
 				let mut args = vec![Arg::Plain(quote!(method.$name)), encode];
