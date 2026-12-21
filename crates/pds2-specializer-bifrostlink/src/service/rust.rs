@@ -123,37 +123,9 @@ fn error_enum_tokens(
 		.map(|e| {
 			let var = e.variant.as_str();
 			let ty = names.ty(e.type_id);
-			quote!($var($ty),)
-		})
-		.collect();
-
-	let display_arms: Vec<rust::Tokens> = errors
-		.iter()
-		.map(|e| {
-			let var = e.variant.as_str();
-			quote!(Self::$var(__e) => ::core::fmt::Display::fmt(__e, f),)
-		})
-		.collect();
-
-	let source_arms: Vec<rust::Tokens> = errors
-		.iter()
-		.map(|e| {
-			let var = e.variant.as_str();
-			quote!(Self::$var(__e) => ::core::error::Error::source(__e),)
-		})
-		.collect();
-
-	let from_variants: Vec<rust::Tokens> = errors
-		.iter()
-		.map(|e| {
-			let var = e.variant.as_str();
-			let ty = names.ty(e.type_id);
 			quote! {
-				impl ::core::convert::From<$(&ty)> for Error {
-					fn from(__e: $ty) -> Self {
-						Self::$var(__e)
-					}
-				}
+				#[error(transparent)]
+				$var(#[from] $ty),
 			}
 		})
 		.collect();
@@ -238,39 +210,16 @@ fn error_enum_tokens(
 		}
 	};
 
-	let mut blocks = vec![
-		quote! {
-			#[derive(Debug)]
-			pub enum Error {
-				$(for v in variant_defs join ($['\r']) => $v)
-				Codec($codec),
-				Rpc(::bifrostlink::RpcError),
-			}
-		},
-		quote! {
-			impl ::core::fmt::Display for Error {
-				fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-					match self {
-						$(for a in display_arms join ($['\r']) => $a)
-						Self::Codec(__e) => ::core::fmt::Display::fmt(__e, f),
-						Self::Rpc(__e) => ::core::fmt::Display::fmt(__e, f),
-					}
-				}
-			}
-		},
-		quote! {
-			impl ::core::error::Error for Error {
-				fn source(&self) -> ::core::option::Option<&(dyn ::core::error::Error + 'static)> {
-					match self {
-						$(for a in source_arms join ($['\r']) => $a)
-						Self::Codec(__e) => ::core::option::Option::Some(__e),
-						Self::Rpc(__e) => ::core::error::Error::source(__e),
-					}
-				}
-			}
-		},
-	];
-	blocks.extend(from_variants);
+	let mut blocks = vec![quote! {
+		#[derive(Debug, thiserror::Error)]
+		pub enum Error {
+			$(for v in variant_defs join ($['\r']) => $v)
+			#[error("{0}")]
+			Codec(#[from] $codec),
+			#[error(transparent)]
+			Rpc(::bifrostlink::RpcError),
+		}
+	}];
 	blocks.push(quote! {
 		impl ::core::convert::From<::bifrostlink::RpcError> for Error {
 			fn from(__e: ::bifrostlink::RpcError) -> Self {
@@ -278,12 +227,6 @@ fn error_enum_tokens(
 					::core::result::Result::Ok(__e) => Self::Codec(__e),
 					::core::result::Result::Err(__e) => Self::Rpc(__e),
 				}
-			}
-		}
-
-		impl ::core::convert::From<$codec> for Error {
-			fn from(__e: $codec) -> Self {
-				Self::Codec(__e)
 			}
 		}
 	});

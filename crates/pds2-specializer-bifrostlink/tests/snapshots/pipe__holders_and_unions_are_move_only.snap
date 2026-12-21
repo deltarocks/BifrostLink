@@ -11,26 +11,24 @@ pub struct Holder {
 	pub tag: super::U8,
 }
 
-#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
 pub fn serialize_bytes(_0: &Ty, output: &mut Output) -> super::BytesResult<()> {
 	super::pipe::serialize_bytes(&_0.io, output)?;
 	super::u8::serialize_bytes(&_0.tag, output)?;
 	Ok(())
 }
 
-#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
 pub fn deserialize_bytes(input: &mut Input) -> super::BytesResult<Ty> {
-	let __v0_io = super::pipe::deserialize_bytes(input)?;
-	let __v1_tag = super::u8::deserialize_bytes(input)?;
-	Ok(super::Holder { io: __v0_io, tag: __v1_tag })
+	input.expect(1)?;
+	let f_io = super::pipe::deserialize_bytes(input)?;
+	let f_tag = super::u8::deserialize_bytes(input)?;
+	Ok(Ty {
+		io: f_io,
+		tag: f_tag,
+	})
 }
 
-#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
 pub fn size_of_bytes(_0: &Ty) -> usize {
-	let mut __size: usize = 0;
-	__size += super::pipe::size_of_bytes(&_0.io);
-	__size += super::u8::size_of_bytes(&_0.tag);
-	__size
+	super::pipe::size_of_bytes(&_0.io) + super::u8::size_of_bytes(&_0.tag)
 }
 
 pub use self::{

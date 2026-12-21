@@ -5,143 +5,63 @@ use pds2_core::hir::TypeId;
 use pds2_core::lang::{JavaScript, js};
 use pds2_core::mir;
 use pds2_core::specializer::{
-	CodecCx, Embed, FunctionCodegen, Names, NativeLayout, RustCodecCx, RustCx, RustRepr,
-	RustWireCodec, SlotVisitor, StructCodegen, TsCodecCx, TsCx, TsDefault, TsWireCodec, VALUE,
-	specialization_use, visit_specialization,
+	CodecCx, Embed, Names, RustCodecCx, SlotVisitor, TsCodecCx, VALUE, visit_specialization,
 };
 
+use crate::runtime::{Bodies, RuntimeNative, target};
+
+#[derive(Clone, Copy)]
 pub struct IteratorNative;
 
-impl NativeLayout for IteratorNative {
+impl RuntimeNative for IteratorNative {
 	fn visit(&self, native: &mir::NativeType, v: &mut dyn SlotVisitor) {
 		visit_specialization(native, VALUE, Embed::Indirect, v);
 	}
-}
-
-impl<R: RustRepr> StructCodegen<Rust, R> for IteratorNative {
-	fn inline_ty(
+	fn rust_ty(
 		&self,
 		_id: TypeId,
 		native: &mir::NativeType,
 		names: &dyn Names<Rust>,
-	) -> Option<rust::Tokens> {
-		let value = specialization_use(native, VALUE)?.target;
-		Some(quote!(::bifrostlink::Stream<$(names.ty(value))>))
+	) -> Result<rust::Tokens> {
+		let value = target(native, VALUE).context("iterator item type")?;
+		Ok(quote!(::bifrostlink::Stream<$(names.ty(value))>))
 	}
-	fn value_traits(&self, _native: &mir::NativeType) -> bool {
-		false
-	}
-	fn declare(&self, ctx: &RustCx) -> Result<rust::Tokens> {
-		self.declaration(ctx)
-	}
-}
-
-impl<R: RustRepr, C: RustWireCodec<R>> FunctionCodegen<Rust, C, R> for IteratorNative {
-	fn functions(&self, ctx: &RustCx) -> Result<rust::Tokens> {
-		self.codec_functions(&ctx.of_codec::<C, R>())
-	}
-}
-
-impl IteratorNative {
-	fn declaration(&self, ctx: &RustCx) -> Result<rust::Tokens> {
+	fn rust_bodies(&self, ctx: &RustCodecCx) -> Result<Bodies<Rust>> {
 		let value_use = ctx
 			.core
 			.specialization_use(VALUE)
 			.context("iterator item type")?;
-		let value = value_use.target;
-		let item_ty = ctx.core.names.ty(value);
-		Ok(quote! {
-			$((ctx.code.args_struct)())
-
-			pub type Ty = ::bifrostlink::Stream<$item_ty>;
-		})
-	}
-	fn codec_functions(&self, ctx: &RustCodecCx) -> Result<rust::Tokens> {
-		let value_use = ctx
-			.core
-			.specialization_use(VALUE)
-			.context("iterator item type")?;
-		let value = value_use.target;
-		let item_ser = ctx.core.names.serialize(value);
+		let item_ser = ctx.core.names.serialize(value_use.target);
 		let item_de = ctx.deserialize_call(value_use);
-		let (pinput, poutput, presult) = ctx.io();
-		let (pinput, poutput, presult) = (&pinput, &poutput, &presult);
-		Ok(quote! {
-			pub fn $(ctx.func("serialize"))$(ctx.ser_generics())(_0: &Ty, output: &mut $poutput) -> $presult<()>$(ctx.ser_where()) {
+		Ok(Bodies {
+			serialize: quote! {
 				Ok(::bifrostlink::pds::stream::serialize(_0, output, |v, output| {
 					$item_ser(v, output).map_err(::bifrostlink::pds::LinkError::codec)
 				})?)
-			}
-
-			pub fn $(ctx.func("deserialize"))$(ctx.de_generics())$(ctx.de_params(quote!(input: &mut $pinput))) -> $presult<Ty>$(ctx.de_where()) {
+			},
+			deserialize: quote! {
 				Ok(::bifrostlink::pds::stream::deserialize(input, |input| {
 					$item_de.map_err(::bifrostlink::pds::LinkError::codec)
 				})?)
-			}
-
-			pub fn $(ctx.func("size_of"))$(ctx.size_generics())(_0: &Ty$(ctx.size_context())) -> usize$(ctx.size_where()) {
-				::bifrostlink::pds::stream::size_of(_0)
-			}
+			},
+			size_of: quote!(::bifrostlink::pds::stream::size_of(_0)),
 		})
 	}
-}
-
-impl StructCodegen<JavaScript, TsDefault> for IteratorNative {
-	fn inline_ty(
-		&self,
-		_id: TypeId,
-		native: &mir::NativeType,
-		names: &dyn Names<JavaScript>,
-	) -> Option<js::Tokens> {
-		let value = specialization_use(native, VALUE)?.target;
-		Some(quote!($(names.runtime_type("Stream"))<$(names.ty(value))>))
+	fn ts_ty(&self, native: &mir::NativeType, names: &dyn Names<JavaScript>) -> Result<js::Tokens> {
+		let value = target(native, VALUE).context("iterator item type")?;
+		Ok(quote!($(names.runtime_type("Stream"))<$(names.ty(value))>))
 	}
-	fn declare(&self, ctx: &TsCx) -> Result<js::Tokens> {
-		self.ts_declaration(ctx)
-	}
-}
-
-impl<C: TsWireCodec> FunctionCodegen<JavaScript, C, TsDefault> for IteratorNative {
-	fn functions(&self, ctx: &TsCx) -> Result<js::Tokens> {
-		self.ts_codec_functions(&ctx.of_codec::<C>())
-	}
-}
-
-impl IteratorNative {
-	fn ts_declaration(&self, ctx: &TsCx) -> Result<js::Tokens> {
+	fn ts_bodies(&self, ctx: &TsCodecCx) -> Result<Bodies<JavaScript>> {
 		let value_use = ctx
 			.core
 			.specialization_use(VALUE)
 			.context("iterator item type")?;
-		let value = value_use.target;
-		let names = ctx.core.names;
-		Ok(quote! {
-			$((ctx.code.args_struct)())
-
-			export type Ty = $(ctx.core.runtime_type("Stream"))<$(names.ty(value))>;
-		})
-	}
-	fn ts_codec_functions(&self, ctx: &TsCodecCx) -> Result<js::Tokens> {
-		let value_use = ctx
-			.core
-			.specialization_use(VALUE)
-			.context("iterator item type")?;
-		let value = value_use.target;
 		let stream = &ctx.core.runtime("stream");
-		let (pinput, poutput) = (&ctx.input(), &ctx.output());
-		let names = ctx.core.names;
-		Ok(quote! {
-			export function $(ctx.func("serialize"))(_0: Ty, output: $poutput): void {
-				$stream.serialize(_0, output, $(names.serialize(value)));
-			}
-
-			export function $(ctx.func("deserialize"))$(ctx.de_params(quote!(input: $pinput))): Ty {
-				return $stream.deserialize(input, (input) => $(ctx.deserialize_call(value_use)));
-			}
-
-			export function $(ctx.func("size_of"))(_0: Ty$(ctx.size_context())): number {
-				return $stream.size_of(_0);
-			}
+		let item_ser = ctx.core.names.serialize(value_use.target);
+		Ok(Bodies {
+			serialize: quote!($stream.serialize(_0, output, $item_ser);),
+			deserialize: quote!(return $stream.deserialize(input, (input) => $(ctx.deserialize_call(value_use)));),
+			size_of: quote!(return $stream.size_of(_0);),
 		})
 	}
 }
@@ -151,51 +71,41 @@ impl IteratorNative {
 #[derive(Clone, Copy)]
 pub struct ResponseOnlyNative(pub &'static str);
 
-impl NativeLayout for ResponseOnlyNative {
+impl ResponseOnlyNative {
+	fn unsupported<T>(&self) -> Result<T> {
+		bail!(
+			"`{}` is only supported as a top-level `request` response (`=> {} => T`); use `iterator => T` inside data structures",
+			self.0,
+			self.0
+		)
+	}
+}
+
+impl RuntimeNative for ResponseOnlyNative {
+	const INLINE: bool = false;
+
 	fn visit(&self, native: &mir::NativeType, v: &mut dyn SlotVisitor) {
 		visit_specialization(native, VALUE, Embed::Indirect, v);
 	}
-}
-
-impl<R: RustRepr> StructCodegen<Rust, R> for ResponseOnlyNative {
-	fn value_traits(&self, _native: &mir::NativeType) -> bool {
-		false
+	fn rust_ty(
+		&self,
+		_id: TypeId,
+		_native: &mir::NativeType,
+		_names: &dyn Names<Rust>,
+	) -> Result<rust::Tokens> {
+		self.unsupported()
 	}
-	fn declare(&self, _ctx: &RustCx) -> Result<rust::Tokens> {
-		bail!(
-			"`{}` is only supported as a top-level `request` response (`=> {} => T`); use `iterator => T` inside data structures",
-			self.0,
-			self.0
-		)
+	fn rust_bodies(&self, _ctx: &RustCodecCx) -> Result<Bodies<Rust>> {
+		self.unsupported()
 	}
-}
-
-impl<R: RustRepr, C: RustWireCodec<R>> FunctionCodegen<Rust, C, R> for ResponseOnlyNative {
-	fn functions(&self, _ctx: &RustCx) -> Result<rust::Tokens> {
-		bail!(
-			"`{}` is only supported as a top-level `request` response (`=> {} => T`); use `iterator => T` inside data structures",
-			self.0,
-			self.0
-		)
+	fn ts_ty(
+		&self,
+		_native: &mir::NativeType,
+		_names: &dyn Names<JavaScript>,
+	) -> Result<js::Tokens> {
+		self.unsupported()
 	}
-}
-
-impl StructCodegen<JavaScript, TsDefault> for ResponseOnlyNative {
-	fn declare(&self, _ctx: &TsCx) -> Result<js::Tokens> {
-		bail!(
-			"`{}` is only supported as a top-level `request` response (`=> {} => T`); use `iterator => T` inside data structures",
-			self.0,
-			self.0
-		)
-	}
-}
-
-impl<C: TsWireCodec> FunctionCodegen<JavaScript, C, TsDefault> for ResponseOnlyNative {
-	fn functions(&self, _ctx: &TsCx) -> Result<js::Tokens> {
-		bail!(
-			"`{}` is only supported as a top-level `request` response (`=> {} => T`); use `iterator => T` inside data structures",
-			self.0,
-			self.0
-		)
+	fn ts_bodies(&self, _ctx: &TsCodecCx) -> Result<Bodies<JavaScript>> {
+		self.unsupported()
 	}
 }

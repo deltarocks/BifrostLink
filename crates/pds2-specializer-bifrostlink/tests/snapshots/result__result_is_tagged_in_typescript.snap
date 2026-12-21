@@ -17,14 +17,12 @@ export function serialize_bytes(_0: Ty, output: Output): void {
 }
 
 export function deserialize_bytes(input: Input): Ty {
-	const __v0_outcome = pds$result_u8_u16.deserialize_bytes(input);
-	return { outcome: __v0_outcome };
+	const f_outcome = pds$result_u8_u16.deserialize_bytes(input);
+	return { outcome: f_outcome };
 }
 
 export function size_of_bytes(_0: Ty): number {
-	let __size = 0;
-	__size += pds$result_u8_u16.size_of_bytes(_0.outcome);
-	return __size;
+	return pds$result_u8_u16.size_of_bytes(_0.outcome);
 }
 
 export {

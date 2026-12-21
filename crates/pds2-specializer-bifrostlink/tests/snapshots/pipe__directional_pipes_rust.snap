@@ -14,7 +14,6 @@ pub struct Transfer {
 	pub tag: super::U8,
 }
 
-#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
 pub fn serialize_bytes(_0: &Ty, output: &mut Output) -> super::BytesResult<()> {
 	super::pipe::duplex::serialize_bytes(&_0.duplex, output)?;
 	super::pipe::duplex::serialize_bytes(&_0.explicit_duplex, output)?;
@@ -24,25 +23,28 @@ pub fn serialize_bytes(_0: &Ty, output: &mut Output) -> super::BytesResult<()> {
 	Ok(())
 }
 
-#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
 pub fn deserialize_bytes(input: &mut Input) -> super::BytesResult<Ty> {
-	let __v0_duplex = super::pipe::duplex::deserialize_bytes(input)?;
-	let __v1_explicit_duplex = super::pipe::duplex::deserialize_bytes(input)?;
-	let __v2_reader = super::pipe::read::deserialize_bytes(input)?;
-	let __v3_writer = super::pipe::write::deserialize_bytes(input)?;
-	let __v4_tag = super::u8::deserialize_bytes(input)?;
-	Ok(super::Transfer { duplex: __v0_duplex, explicit_duplex: __v1_explicit_duplex, reader: __v2_reader, writer: __v3_writer, tag: __v4_tag })
+	input.expect(1)?;
+	let f_duplex = super::pipe::duplex::deserialize_bytes(input)?;
+	let f_explicit_duplex = super::pipe::duplex::deserialize_bytes(input)?;
+	let f_reader = super::pipe::read::deserialize_bytes(input)?;
+	let f_writer = super::pipe::write::deserialize_bytes(input)?;
+	let f_tag = super::u8::deserialize_bytes(input)?;
+	Ok(Ty {
+		duplex: f_duplex,
+		explicit_duplex: f_explicit_duplex,
+		reader: f_reader,
+		writer: f_writer,
+		tag: f_tag,
+	})
 }
 
-#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
 pub fn size_of_bytes(_0: &Ty) -> usize {
-	let mut __size: usize = 0;
-	__size += super::pipe::duplex::size_of_bytes(&_0.duplex);
-	__size += super::pipe::duplex::size_of_bytes(&_0.explicit_duplex);
-	__size += super::pipe::read::size_of_bytes(&_0.reader);
-	__size += super::pipe::write::size_of_bytes(&_0.writer);
-	__size += super::u8::size_of_bytes(&_0.tag);
-	__size
+	super::pipe::duplex::size_of_bytes(&_0.duplex)
+		+ super::pipe::duplex::size_of_bytes(&_0.explicit_duplex)
+		+ super::pipe::read::size_of_bytes(&_0.reader)
+		+ super::pipe::write::size_of_bytes(&_0.writer)
+		+ super::u8::size_of_bytes(&_0.tag)
 }
 
 pub use self::{

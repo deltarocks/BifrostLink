@@ -10,23 +10,18 @@ pub struct Holder {
 	pub outcome: ::core::result::Result<super::U16, super::U8>,
 }
 
-#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
 pub fn serialize_bytes(_0: &Ty, output: &mut Output) -> super::BytesResult<()> {
 	super::result_u8_u16::serialize_bytes(&_0.outcome, output)?;
 	Ok(())
 }
 
-#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
 pub fn deserialize_bytes(input: &mut Input) -> super::BytesResult<Ty> {
-	let __v0_outcome = super::result_u8_u16::deserialize_bytes(input)?;
-	Ok(super::Holder { outcome: __v0_outcome })
+	let f_outcome = super::result_u8_u16::deserialize_bytes(input)?;
+	Ok(Ty { outcome: f_outcome })
 }
 
-#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
 pub fn size_of_bytes(_0: &Ty) -> usize {
-	let mut __size: usize = 0;
-	__size += super::result_u8_u16::size_of_bytes(&_0.outcome);
-	__size
+	super::result_u8_u16::size_of_bytes(&_0.outcome)
 }
 
 pub use self::{

@@ -165,14 +165,12 @@ export function serialize_bytes(_0: Ty, output: Output): void {
 }
 
 export function deserialize_bytes(input: Input): Ty {
-	const __v0_code = pds$u8.deserialize_bytes(input);
-	return { code: __v0_code };
+	const f_code = pds$u8.deserialize_bytes(input);
+	return { code: f_code };
 }
 
 export function size_of_bytes(_0: Ty): number {
-	let __size = 0;
-	__size += pds$u8.size_of_bytes(_0.code);
-	return __size;
+	return pds$u8.size_of_bytes(_0.code);
 }
 
 export {

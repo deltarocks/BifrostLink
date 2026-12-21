@@ -18,16 +18,13 @@ export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
 }
 
 export function deserialize_bytes(input: Input & DecodeInput): Ty {
-	const __v0_io = pds$pipe.deserialize_bytes(input);
-	const __v1_tag = pds$u8.deserialize_bytes(input);
-	return { io: __v0_io, tag: __v1_tag };
+	const f_io = pds$pipe.deserialize_bytes(input);
+	const f_tag = pds$u8.deserialize_bytes(input);
+	return { io: f_io, tag: f_tag };
 }
 
 export function size_of_bytes(_0: Ty): number {
-	let __size = 0;
-	__size += pds$pipe.size_of_bytes(_0.io);
-	__size += pds$u8.size_of_bytes(_0.tag);
-	return __size;
+	return pds$pipe.size_of_bytes(_0.io) + pds$u8.size_of_bytes(_0.tag);
 }
 
 export {

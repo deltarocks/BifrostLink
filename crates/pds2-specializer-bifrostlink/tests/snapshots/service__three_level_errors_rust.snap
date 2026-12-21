@@ -13,30 +13,6 @@ pub use self::auth_denied::AuthDenied;
 pub use self::missing::Missing;
 pub use self::rate_limited::RateLimited;
 
-impl ::core::fmt::Display for self::AuthDenied {
-	fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-		f.write_str("auth denied")
-	}
-}
-
-impl ::core::error::Error for self::AuthDenied {}
-
-impl ::core::fmt::Display for self::RateLimited {
-	fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-		write!(f, "RateLimited(retry_ms={:?})", &self.retry_ms)
-	}
-}
-
-impl ::core::error::Error for self::RateLimited {}
-
-impl ::core::fmt::Display for self::Missing {
-	fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-		write!(f, "missing code {}", &self.code)
-	}
-}
-
-impl ::core::error::Error for self::Missing {}
-
 impl self::AuthDenied {
 	pub const ERROR_ID: u32 = 0x9c572479;
 	pub const ERROR_NAME: &'static str = "app::AuthDenied";
@@ -52,37 +28,14 @@ impl self::Missing {
 	pub const ERROR_NAME: &'static str = "app::Missing";
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
-	AuthDenied(self::AuthDenied),
-	Codec(super::BytesError),
+	#[error(transparent)]
+	AuthDenied(#[from] self::AuthDenied),
+	#[error("{0}")]
+	Codec(#[from] super::BytesError),
+	#[error(transparent)]
 	Rpc(::bifrostlink::RpcError),
-}
-
-impl ::core::fmt::Display for Error {
-	fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-		match self {
-			Self::AuthDenied(__e) => ::core::fmt::Display::fmt(__e, f),
-			Self::Codec(__e) => ::core::fmt::Display::fmt(__e, f),
-			Self::Rpc(__e) => ::core::fmt::Display::fmt(__e, f),
-		}
-	}
-}
-
-impl ::core::error::Error for Error {
-	fn source(&self) -> ::core::option::Option<&(dyn ::core::error::Error + 'static)> {
-		match self {
-			Self::AuthDenied(__e) => ::core::error::Error::source(__e),
-			Self::Codec(__e) => ::core::option::Option::Some(__e),
-			Self::Rpc(__e) => ::core::error::Error::source(__e),
-		}
-	}
-}
-
-impl ::core::convert::From<self::AuthDenied> for Error {
-	fn from(__e: self::AuthDenied) -> Self {
-		Self::AuthDenied(__e)
-	}
 }
 
 impl ::core::convert::From<::bifrostlink::RpcError> for Error {
@@ -91,12 +44,6 @@ impl ::core::convert::From<::bifrostlink::RpcError> for Error {
 			::core::result::Result::Ok(__e) => Self::Codec(__e),
 			::core::result::Result::Err(__e) => Self::Rpc(__e),
 		}
-	}
-}
-
-impl ::core::convert::From<super::BytesError> for Error {
-	fn from(__e: super::BytesError) -> Self {
-		Self::Codec(__e)
 	}
 }
 
@@ -251,46 +198,16 @@ pub mod stat;
 pub const SERVICE_NAME: &str = "app::Files";
 pub const SERVICE_ID: u32 = 0x3c2f5459;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
-	AuthDenied(super::AuthDenied),
-	RateLimited(super::RateLimited),
-	Codec(super::super::BytesError),
+	#[error(transparent)]
+	AuthDenied(#[from] super::AuthDenied),
+	#[error(transparent)]
+	RateLimited(#[from] super::RateLimited),
+	#[error("{0}")]
+	Codec(#[from] super::super::BytesError),
+	#[error(transparent)]
 	Rpc(::bifrostlink::RpcError),
-}
-
-impl ::core::fmt::Display for Error {
-	fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-		match self {
-			Self::AuthDenied(__e) => ::core::fmt::Display::fmt(__e, f),
-			Self::RateLimited(__e) => ::core::fmt::Display::fmt(__e, f),
-			Self::Codec(__e) => ::core::fmt::Display::fmt(__e, f),
-			Self::Rpc(__e) => ::core::fmt::Display::fmt(__e, f),
-		}
-	}
-}
-
-impl ::core::error::Error for Error {
-	fn source(&self) -> ::core::option::Option<&(dyn ::core::error::Error + 'static)> {
-		match self {
-			Self::AuthDenied(__e) => ::core::error::Error::source(__e),
-			Self::RateLimited(__e) => ::core::error::Error::source(__e),
-			Self::Codec(__e) => ::core::option::Option::Some(__e),
-			Self::Rpc(__e) => ::core::error::Error::source(__e),
-		}
-	}
-}
-
-impl ::core::convert::From<super::AuthDenied> for Error {
-	fn from(__e: super::AuthDenied) -> Self {
-		Self::AuthDenied(__e)
-	}
-}
-
-impl ::core::convert::From<super::RateLimited> for Error {
-	fn from(__e: super::RateLimited) -> Self {
-		Self::RateLimited(__e)
-	}
 }
 
 impl ::core::convert::From<::bifrostlink::RpcError> for Error {
@@ -299,12 +216,6 @@ impl ::core::convert::From<::bifrostlink::RpcError> for Error {
 			::core::result::Result::Ok(__e) => Self::Codec(__e),
 			::core::result::Result::Err(__e) => Self::Rpc(__e),
 		}
-	}
-}
-
-impl ::core::convert::From<super::super::BytesError> for Error {
-	fn from(__e: super::super::BytesError) -> Self {
-		Self::Codec(__e)
 	}
 }
 
@@ -515,55 +426,18 @@ pub use self::request::Request;
 pub use self::response::Ty as Response;
 pub use super::super::super::u8 as response;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
-	AuthDenied(super::super::AuthDenied),
-	RateLimited(super::super::RateLimited),
-	Missing(super::super::Missing),
-	Codec(super::super::super::BytesError),
+	#[error(transparent)]
+	AuthDenied(#[from] super::super::AuthDenied),
+	#[error(transparent)]
+	RateLimited(#[from] super::super::RateLimited),
+	#[error(transparent)]
+	Missing(#[from] super::super::Missing),
+	#[error("{0}")]
+	Codec(#[from] super::super::super::BytesError),
+	#[error(transparent)]
 	Rpc(::bifrostlink::RpcError),
-}
-
-impl ::core::fmt::Display for Error {
-	fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-		match self {
-			Self::AuthDenied(__e) => ::core::fmt::Display::fmt(__e, f),
-			Self::RateLimited(__e) => ::core::fmt::Display::fmt(__e, f),
-			Self::Missing(__e) => ::core::fmt::Display::fmt(__e, f),
-			Self::Codec(__e) => ::core::fmt::Display::fmt(__e, f),
-			Self::Rpc(__e) => ::core::fmt::Display::fmt(__e, f),
-		}
-	}
-}
-
-impl ::core::error::Error for Error {
-	fn source(&self) -> ::core::option::Option<&(dyn ::core::error::Error + 'static)> {
-		match self {
-			Self::AuthDenied(__e) => ::core::error::Error::source(__e),
-			Self::RateLimited(__e) => ::core::error::Error::source(__e),
-			Self::Missing(__e) => ::core::error::Error::source(__e),
-			Self::Codec(__e) => ::core::option::Option::Some(__e),
-			Self::Rpc(__e) => ::core::error::Error::source(__e),
-		}
-	}
-}
-
-impl ::core::convert::From<super::super::AuthDenied> for Error {
-	fn from(__e: super::super::AuthDenied) -> Self {
-		Self::AuthDenied(__e)
-	}
-}
-
-impl ::core::convert::From<super::super::RateLimited> for Error {
-	fn from(__e: super::super::RateLimited) -> Self {
-		Self::RateLimited(__e)
-	}
-}
-
-impl ::core::convert::From<super::super::Missing> for Error {
-	fn from(__e: super::super::Missing) -> Self {
-		Self::Missing(__e)
-	}
 }
 
 impl ::core::convert::From<::bifrostlink::RpcError> for Error {
@@ -572,12 +446,6 @@ impl ::core::convert::From<::bifrostlink::RpcError> for Error {
 			::core::result::Result::Ok(__e) => Self::Codec(__e),
 			::core::result::Result::Err(__e) => Self::Rpc(__e),
 		}
-	}
-}
-
-impl ::core::convert::From<super::super::super::BytesError> for Error {
-	fn from(__e: super::super::super::BytesError) -> Self {
-		Self::Codec(__e)
 	}
 }
 

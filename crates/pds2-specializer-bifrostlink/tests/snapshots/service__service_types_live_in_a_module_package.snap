@@ -5,28 +5,12 @@ expression: "format!(\"=== /host/src/link/mod.rs ===\\n{}\\n=== /host/src/link/f
 === /host/src/link/mod.rs ===
 pub mod front;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
-	Codec(::app::BytesError),
+	#[error("{0}")]
+	Codec(#[from] ::app::BytesError),
+	#[error(transparent)]
 	Rpc(::bifrostlink::RpcError),
-}
-
-impl ::core::fmt::Display for Error {
-	fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-		match self {
-			Self::Codec(__e) => ::core::fmt::Display::fmt(__e, f),
-			Self::Rpc(__e) => ::core::fmt::Display::fmt(__e, f),
-		}
-	}
-}
-
-impl ::core::error::Error for Error {
-	fn source(&self) -> ::core::option::Option<&(dyn ::core::error::Error + 'static)> {
-		match self {
-			Self::Codec(__e) => ::core::option::Option::Some(__e),
-			Self::Rpc(__e) => ::core::error::Error::source(__e),
-		}
-	}
 }
 
 impl ::core::convert::From<::bifrostlink::RpcError> for Error {
@@ -35,12 +19,6 @@ impl ::core::convert::From<::bifrostlink::RpcError> for Error {
 			::core::result::Result::Ok(__e) => Self::Codec(__e),
 			::core::result::Result::Err(__e) => Self::Rpc(__e),
 		}
-	}
-}
-
-impl ::core::convert::From<::app::BytesError> for Error {
-	fn from(__e: ::app::BytesError) -> Self {
-		Self::Codec(__e)
 	}
 }
 
@@ -79,23 +57,19 @@ pub struct Request {
 	pub thing: ::app::Thing,
 }
 
-#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
 pub fn serialize_bytes<S>(_0: &Ty, output: &mut Output<S>) -> ::app::BytesResult<()> {
 	::app::thing::serialize_bytes(&_0.thing, output)?;
 	Ok(())
 }
 
-#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
 pub fn deserialize_bytes<B>(input: &mut Input<'static, B>) -> ::app::BytesResult<Ty> where B: Backing<'static> {
-	let __v0_thing = ::app::thing::deserialize_bytes(input)?;
-	Ok(super::Request { thing: __v0_thing })
+	input.expect(1)?;
+	let f_thing = ::app::thing::deserialize_bytes(input)?;
+	Ok(Ty { thing: f_thing })
 }
 
-#[allow(unused_variables, unused_mut, unreachable_code, unreachable_patterns, clippy::all)]
 pub fn size_of_bytes(_0: &Ty) -> usize {
-	let mut __size: usize = 0;
-	__size += ::app::thing::size_of_bytes(&_0.thing);
-	__size
+	::app::thing::size_of_bytes(&_0.thing)
 }
 
 pub use self::{
@@ -214,15 +188,10 @@ pub mod u8;
 pub use self::thing::Thing;
 pub use self::u8::Ty as U8;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum BytesError {
-	Error(crate::pds::Error),
-}
-
-impl ::core::convert::From<crate::pds::Error> for BytesError {
-	fn from(e: crate::pds::Error) -> Self {
-		Self::Error(e)
-	}
+	#[error(transparent)]
+	Error(#[from] crate::pds::Error),
 }
 
 impl ::core::convert::From<crate::pds::stack::TooDeep> for BytesError {
@@ -230,16 +199,6 @@ impl ::core::convert::From<crate::pds::stack::TooDeep> for BytesError {
 		Self::Error(crate::pds::Error::from(crate::pds::TooDeep {}))
 	}
 }
-
-impl ::core::fmt::Display for BytesError {
-	fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-		match self {
-			Self::Error(e) => ::core::fmt::Display::fmt(e, f),
-		}
-	}
-}
-
-impl ::core::error::Error for BytesError {}
 
 impl crate::pds::CodecError for BytesError {
 	fn is_not_enough_data(&self) -> bool {

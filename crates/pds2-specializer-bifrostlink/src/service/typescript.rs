@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use genco::prelude::*;
 use pds2_core::ast::Ident;
 use pds2_core::definition::DefinitionUse;
-use pds2_core::generator::GeneratorOutput;
+use pds2_core::generator::{GeneratorOutput, render};
 use pds2_core::generator::layout::{self, Layout as _};
 use pds2_core::generator::naming::{self, Modules};
 use pds2_core::hir::TypeId;
@@ -274,7 +274,7 @@ fn emit_error_file(
 	);
 	output.insert(
 		error_file,
-		pds2_core::generator::render(&tokens).context("formatting error.ts")?,
+		render(&tokens).context("formatting error.ts")?,
 	);
 	let index = output.entry(dir_file(here, "mod.ts")).or_default();
 	if !index.is_empty() && !index.ends_with('\n') {
@@ -718,7 +718,7 @@ fn service(
 	);
 	output.insert(
 		service_file,
-		pds2_core::generator::render(&tokens).context("formatting the service")?,
+		render(&tokens).context("formatting the service")?,
 	);
 	let index = output.entry(dir_file(&here, "mod.ts")).or_default();
 	if !index.is_empty() && !index.ends_with('\n') {
@@ -1144,7 +1144,7 @@ fn interface(
 
 	output.insert(
 		iface_file,
-		pds2_core::generator::render(&tokens).context("formatting the interface")?,
+		render(&tokens).context("formatting the interface")?,
 	);
 	Ok(())
 }

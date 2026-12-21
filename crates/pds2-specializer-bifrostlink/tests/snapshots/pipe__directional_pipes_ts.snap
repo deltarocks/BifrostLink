@@ -26,22 +26,25 @@ export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
 }
 
 export function deserialize_bytes(input: Input & DecodeInput): Ty {
-	const __v0_duplex = pds$pipe$duplex.deserialize_bytes(input);
-	const __v1_explicit_duplex = pds$pipe$duplex.deserialize_bytes(input);
-	const __v2_reader = pds$pipe$read.deserialize_bytes(input);
-	const __v3_writer = pds$pipe$write.deserialize_bytes(input);
-	const __v4_tag = pds$u8.deserialize_bytes(input);
-	return { duplex: __v0_duplex, explicit_duplex: __v1_explicit_duplex, reader: __v2_reader, writer: __v3_writer, tag: __v4_tag };
+	const f_duplex = pds$pipe$duplex.deserialize_bytes(input);
+	const f_explicit_duplex = pds$pipe$duplex.deserialize_bytes(input);
+	const f_reader = pds$pipe$read.deserialize_bytes(input);
+	const f_writer = pds$pipe$write.deserialize_bytes(input);
+	const f_tag = pds$u8.deserialize_bytes(input);
+	return {
+		duplex: f_duplex,
+		explicit_duplex: f_explicit_duplex,
+		reader: f_reader,
+		writer: f_writer,
+		tag: f_tag,
+	};
 }
 
 export function size_of_bytes(_0: Ty): number {
-	let __size = 0;
-	__size += pds$pipe$duplex.size_of_bytes(_0.duplex);
-	__size += pds$pipe$duplex.size_of_bytes(_0.explicit_duplex);
-	__size += pds$pipe$read.size_of_bytes(_0.reader);
-	__size += pds$pipe$write.size_of_bytes(_0.writer);
-	__size += pds$u8.size_of_bytes(_0.tag);
-	return __size;
+	return pds$pipe$duplex.size_of_bytes(_0.duplex) +
+		pds$pipe$duplex.size_of_bytes(_0.explicit_duplex) +
+		pds$pipe$read.size_of_bytes(_0.reader) +
+		pds$pipe$write.size_of_bytes(_0.writer) + pds$u8.size_of_bytes(_0.tag);
 }
 
 export {

@@ -17,7 +17,10 @@ pub struct ErrorDef;
 pub struct ThrowsDef;
 
 pub use pds2_specializer_bytes::error::ErrorData;
-use pds2_specializer_bytes::error::{fields, js_string, ts_display_expr, ts_module, type_of};
+use pds2_specializer_bytes::error::{
+	ErrorDef as BytesErrorDef, fields, generate_typescript_plain, js_string, ts_display_expr,
+	ts_module, type_of,
+};
 
 pub fn thrown_output(entries: &[ThrowsEntry]) -> Option<Statement> {
 	let paths: Vec<Path> = entries.iter().map(|e| e.path.clone()).collect();
@@ -262,7 +265,7 @@ impl Definition for ErrorDef {
 		chain: Vec<Value>,
 		ctx: &LowerCtx,
 	) -> Result<Lowered> {
-		pds2_specializer_bytes::error::ErrorDef.lower(attributes, item, chain, ctx)
+		BytesErrorDef.lower(attributes, item, chain, ctx)
 	}
 
 	fn generate_rust(
@@ -270,7 +273,7 @@ impl Definition for ErrorDef {
 		uses: &[&DefinitionUse],
 		ctx: &DefinitionRustCtx,
 	) -> Result<Vec<ExtraModule>> {
-		let mut out = pds2_specializer_bytes::error::ErrorDef.generate_rust(uses, ctx)?;
+		let mut out = BytesErrorDef.generate_rust(uses, ctx)?;
 		for u in uses {
 			let data = u.data::<ErrorData>()?;
 			let Ok(type_id) = ctx.type_id(&u.paths[0]) else {
@@ -298,7 +301,7 @@ impl Definition for ErrorDef {
 		all: &[DefinitionUse],
 		types: &TypeMap,
 	) -> Result<String> {
-		pds2_specializer_bytes::error::ErrorDef.import_library(uses, all, types)
+		BytesErrorDef.import_library(uses, all, types)
 	}
 
 	fn generate_typescript(
@@ -341,7 +344,7 @@ impl Definition for ErrorDef {
 				js_string(data.name.as_str()),
 			));
 		}
-		pds2_specializer_bytes::error::generate_typescript_plain(&plain, all, types, output)
+		generate_typescript_plain(&plain, all, types, output)
 	}
 }
 
