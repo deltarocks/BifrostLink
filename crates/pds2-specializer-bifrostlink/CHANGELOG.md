@@ -2,6 +2,33 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.2] 2026-12-22
+
+### Added features
+
+#### Codec ir
+
+refactor: use codec ir for lean
+refactor: view rust repr
+refactor: use codec ir for rust
+refactor: struct ir
+
+### Other features
+
+- Unodirectional pipes
+- Errors in pds core
+
+### Other changes
+
+- refactor: Drop DataShape in favor of ir
+- refactor: Deduplicate logic
+
+### Dependencies
+
+- Updated `pds2-core` to 0.4.2
+- Updated `pds2-specializer-bytes` to 0.3.2
+- Updated `pds2-specializer-protodef` to 0.3.2
+
 ## [v0.3.1] 2026-12-17
 
 ### Added features
