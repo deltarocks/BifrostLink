@@ -30,7 +30,9 @@ use crate::{PipeCarrier, WeakRpc};
 	unused_variables,
 	clippy::all
 )]
-pub mod generated;
+pub mod generated {
+	include!(concat!(env!("OUT_DIR"), "/test/mod.rs"));
+}
 
 pub mod clock;
 #[cfg(madsim)]

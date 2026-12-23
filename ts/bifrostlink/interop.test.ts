@@ -23,7 +23,7 @@ import {
 } from './testing/mod.ts';
 
 const BINARY = new URL(
-	'../../target/debug/examples/interop_peer',
+	'../../target/debug/interop_peer',
 	import.meta.url,
 ).pathname;
 
@@ -32,7 +32,7 @@ async function peer(me: number, rust: number) {
 		await Deno.stat(BINARY);
 	} catch {
 		throw new Error(
-			`${BINARY} is missing, run \`cargo build -p bifrostlink-ports --example interop_peer\``,
+			`${BINARY} is missing, run \`cargo build -p bifrostlink-interop\``,
 		);
 	}
 	const child = new Deno.Command(BINARY, {

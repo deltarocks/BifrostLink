@@ -136,12 +136,12 @@ impl HandlerError {
 				name,
 				message,
 				body,
-			} => generated::WireError::Thrown(generated::WireThrownError {
+			} => generated::WireError::Thrown(Box::new(generated::WireThrownError {
 				id,
 				name: name.into_owned(),
 				message,
 				body,
-			}),
+			})),
 			HandlerError::BadRequest(msg) => {
 				generated::WireError::Failure(generated::RpcFailure::BadRequest(msg))
 			}
@@ -156,12 +156,12 @@ impl HandlerError {
 				name,
 				message,
 				body,
-			} => generated::WireError::Thrown(generated::WireThrownError {
+			} => generated::WireError::Thrown(Box::new(generated::WireThrownError {
 				id: *id,
 				name: name.as_ref().to_owned(),
 				message: message.clone(),
 				body: body.clone(),
-			}),
+			})),
 			HandlerError::BadRequest(msg) => {
 				generated::WireError::Failure(generated::RpcFailure::BadRequest(msg.clone()))
 			}
@@ -207,12 +207,12 @@ pub(crate) fn rpc_error_to_wire_error(err: &RpcError) -> generated::WireError {
 			name,
 			message,
 			body,
-		} => generated::WireError::Thrown(generated::WireThrownError {
+		} => generated::WireError::Thrown(Box::new(generated::WireThrownError {
 			id: *id,
 			name: name.clone(),
 			message: message.clone(),
 			body: body.to_vec(),
-		}),
+		})),
 		RpcError::Disconnected => {
 			generated::WireError::Failure(generated::RpcFailure::Internal(
 				"peer disconnected".to_owned(),

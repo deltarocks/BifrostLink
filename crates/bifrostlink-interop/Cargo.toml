@@ -1,0 +1,31 @@
+[package]
+name = "bifrostlink-interop"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "interop_peer"
+path = "src/main.rs"
+
+[dependencies]
+bifrostlink.workspace = true
+bifrostlink-ports.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+	"io-util",
+	"macros",
+	"rt-multi-thread",
+	"sync",
+	"time",
+] }
+
+[build-dependencies]
+pds2-build.workspace = true
+pds2-specializer-bifrostlink.workspace = true
+pds2-specializer-bits.workspace = true
+pds2-specializer-bytes.workspace = true
+pds2-specializer-csn1.workspace = true
+pds2-specializer-generic.workspace = true
+pds2-specializer-protodef.workspace = true

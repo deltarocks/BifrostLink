@@ -18,8 +18,9 @@ mod pds_native {
 	unused_variables,
 	clippy::all
 )]
-#[path = "../src/testing/generated/mod.rs"]
-mod generated;
+mod generated {
+	include!(concat!(env!("OUT_DIR"), "/test/mod.rs"));
+}
 
 use generated::test::pinger;
 

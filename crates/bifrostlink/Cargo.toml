@@ -19,6 +19,15 @@ pds-bytes-runtime.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
+[build-dependencies]
+pds2-build.workspace = true
+pds2-specializer-bifrostlink.workspace = true
+pds2-specializer-bits.workspace = true
+pds2-specializer-bytes.workspace = true
+pds2-specializer-csn1.workspace = true
+pds2-specializer-generic.workspace = true
+pds2-specializer-protodef.workspace = true
+
 [target.'cfg(not(madsim))'.dependencies]
 tokio = { workspace = true, features = [
 	"rt",

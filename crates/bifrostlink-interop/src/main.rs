@@ -26,8 +26,9 @@ mod pds_native {
 	unused_variables,
 	clippy::all
 )]
-#[path = "../../bifrostlink/src/testing/generated/mod.rs"]
-mod generated;
+mod generated {
+	include!(concat!(env!("OUT_DIR"), "/test/mod.rs"));
+}
 
 use generated::test::{
 	Counter, CounterPair, Denied, FutureError, IoFailed, NoGrant, NotFound, Session, Stdio,

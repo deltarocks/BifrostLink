@@ -1664,12 +1664,12 @@ where
 			body,
 		}) => {
 			if let Some(anchor) = anchor {
-				anchor.commit_failed(WireError::Thrown(WireThrownError {
+				anchor.commit_failed(WireError::Thrown(Box::new(WireThrownError {
 					id,
 					name: name.as_ref().to_owned(),
 					message: message.clone(),
 					body: body.clone(),
-				}));
+				})));
 			}
 			Err(decode_err(
 				id,
@@ -2227,12 +2227,12 @@ impl<T: Send + 'static, E: Send + 'static, P> Drop for Promised<T, E, P> {
 									message,
 									body,
 								}) => {
-									anchor.commit_failed(WireError::Thrown(WireThrownError {
+									anchor.commit_failed(WireError::Thrown(Box::new(WireThrownError {
 										id,
 										name,
 										message,
 										body: body.to_vec(),
-									}));
+									})));
 								}
 								Ok(UnaryOutcome::Failed(e)) => {
 									anchor.commit_failed(rpc_error_to_wire_error(&e));
@@ -2372,12 +2372,12 @@ where
 							body,
 						}) => {
 							if let Some(anchor) = anchor {
-								anchor.commit_failed(WireError::Thrown(WireThrownError {
+								anchor.commit_failed(WireError::Thrown(Box::new(WireThrownError {
 									id,
 									name: name.clone(),
 									message: message.clone(),
 									body: body.to_vec(),
-								}));
+								})));
 							}
 							Err(decode_err(id, name, message, body))
 						}

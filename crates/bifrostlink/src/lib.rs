@@ -1,7 +1,9 @@
 extern crate self as bifrostlink;
 
 #[allow(unused, clippy::all)]
-mod errors;
+mod errors {
+	include!(concat!(env!("OUT_DIR"), "/errors/mod.rs"));
+}
 mod link_error;
 mod port;
 use std::{fmt, hash::Hash, sync::Arc};
@@ -103,7 +105,9 @@ pub mod pds_native;
 	unused_variables,
 	clippy::all
 )]
-mod generated;
+mod generated {
+	include!(concat!(env!("OUT_DIR"), "/bifrostlink/mod.rs"));
+}
 
 #[cfg(test)]
 mod resilience_tests;

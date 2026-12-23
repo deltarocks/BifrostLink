@@ -666,12 +666,12 @@ impl<C: Config> DynPeer for PeerHost<C> {
 					name,
 					message,
 					body,
-				} => Err(WireError::Thrown(crate::generated::WireThrownError {
+				} => Err(WireError::Thrown(Box::new(crate::generated::WireThrownError {
 					id,
 					name,
 					message,
 					body: body.to_vec(),
-				})),
+				}))),
 				UnaryOutcome::Failed(e) => Err(crate::error::rpc_error_to_wire_error(&e)),
 			}
 		})
