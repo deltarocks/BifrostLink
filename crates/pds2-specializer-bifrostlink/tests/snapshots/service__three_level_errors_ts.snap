@@ -152,9 +152,8 @@ export function isError(e: unknown): e is Error {
 }
 
 === app/Missing.ts ===
-import { BifrostError } from "../../pds.ts";
 import * as pds$u8 from "../u8.ts";
-import type { Input, Output } from "../../pds.ts";
+import { BifrostError, type Input, type Output } from "../../pds.ts";
 
 export type Ty = {
 	code: pds$u8.Ty;

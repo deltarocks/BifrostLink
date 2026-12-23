@@ -4,9 +4,9 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use genco::prelude::*;
 use pds2_core::ast::Ident;
 use pds2_core::definition::DefinitionUse;
-use pds2_core::generator::{GeneratorOutput, render};
 use pds2_core::generator::layout::{self, Layout as _};
 use pds2_core::generator::naming::{self, Modules};
+use pds2_core::generator::typescript::TypescriptFiles;
 use pds2_core::hir::TypeId;
 use pds2_core::lang::{JavaScript, js};
 use pds2_core::mir::TypeMap;
@@ -145,7 +145,7 @@ pub fn generate(
 	uses: &[&DefinitionUse],
 	all: &[DefinitionUse],
 	types: &TypeMap,
-	output: &mut GeneratorOutput,
+	files: &mut TypescriptFiles,
 	is_interface: bool,
 ) -> Result<()> {
 	if uses.is_empty() {
@@ -156,7 +156,7 @@ pub fn generate(
 
 	let proto_dir = located.ns_dir(&plan.protocol_ns)?;
 	if plan.emit_protocol_errors(is_interface) {
-		emit_error_file(&proto_dir, &plan.protocol_errors, &located, output)?;
+		emit_error_file(&proto_dir, &plan.protocol_errors, &located, files)?;
 	}
 
 	for svc in &plan.services {
@@ -164,10 +164,10 @@ pub fn generate(
 			continue;
 		}
 		if svc.is_interface {
-			interface(svc, &proto_dir, &located, output)
+			interface(svc, &proto_dir, &located, files)
 				.with_context(|| format!("interface {}", svc.full_name))?;
 		} else {
-			service(svc, &proto_dir, &located, output)
+			service(svc, &proto_dir, &located, files)
 				.with_context(|| format!("service {}", svc.full_name))?;
 		}
 	}
@@ -263,25 +263,24 @@ fn emit_error_file(
 	here: &[String],
 	errors: &[ResolvedError],
 	located: &Located,
-	output: &mut GeneratorOutput,
+	files: &mut TypescriptFiles,
 ) -> Result<()> {
 	let tokens = error_defs_tokens(here, errors, located);
 	let error_file = dir_file(here, "error.ts");
 	ensure!(
-		!output.contains_key(&error_file),
+		!files.contains_key(&error_file),
 		"{} is already generated",
 		error_file.display()
 	);
-	output.insert(
-		error_file,
-		render(&tokens).context("formatting error.ts")?,
-	);
-	let index = output.entry(dir_file(here, "mod.ts")).or_default();
-	if !index.is_empty() && !index.ends_with('\n') {
-		index.push('\n');
-	}
-	index.push_str("export * from \"./error.ts\";\n");
+	files.insert(error_file, tokens);
+	export(files, here, quote!(export * from "./error.ts";));
 	Ok(())
+}
+
+fn export(files: &mut TypescriptFiles, dir: &[String], tokens: js::Tokens) {
+	let index = files.entry(dir_file(dir, "mod.ts")).or_default();
+	index.push();
+	index.append(tokens);
 }
 
 fn prepare_method<'a>(
@@ -619,7 +618,7 @@ fn service(
 	svc: &RpcService,
 	proto_dir: &[String],
 	located: &Located,
-	output: &mut GeneratorOutput,
+	files: &mut TypescriptFiles,
 ) -> Result<()> {
 	let first = svc
 		.methods
@@ -632,14 +631,12 @@ fn service(
 		let method_dir = located.dir(m.request.type_id);
 		if let Some(err) = m.call.error() {
 			if err.own_enum {
-				emit_error_file(&method_dir, &err.errors, located, output)?;
+				emit_error_file(&method_dir, &err.errors, located, files)?;
 			} else {
-				let index = output.entry(dir_file(&method_dir, "mod.ts")).or_default();
-				if !index.is_empty() && !index.ends_with('\n') {
-					index.push('\n');
-				}
-				index.push_str(
-					"export { type Error, ERROR_DECODERS, ERROR_ENCODERS, isError } from \"../service.ts\";\n",
+				export(
+					files,
+					&method_dir,
+					quote!(export { type Error, ERROR_DECODERS, ERROR_ENCODERS, isError } from "../service.ts";),
 				);
 			}
 		}
@@ -712,19 +709,12 @@ fn service(
 	};
 	let service_file = dir_file(&here, "service.ts");
 	ensure!(
-		!output.contains_key(&service_file),
+		!files.contains_key(&service_file),
 		"{} is already generated",
 		service_file.display()
 	);
-	output.insert(
-		service_file,
-		render(&tokens).context("formatting the service")?,
-	);
-	let index = output.entry(dir_file(&here, "mod.ts")).or_default();
-	if !index.is_empty() && !index.ends_with('\n') {
-		index.push('\n');
-	}
-	index.push_str("export * from \"./service.ts\";\n");
+	files.insert(service_file, tokens);
+	export(files, &here, quote!(export * from "./service.ts";));
 	Ok(())
 }
 
@@ -732,7 +722,7 @@ fn interface(
 	svc: &RpcService,
 	proto_dir: &[String],
 	located: &Located,
-	output: &mut GeneratorOutput,
+	files: &mut TypescriptFiles,
 ) -> Result<()> {
 	let cap_id = svc
 		.cap_type
@@ -749,7 +739,7 @@ fn interface(
 		if let Some(err) = m.call.error()
 			&& err.own_enum
 		{
-			emit_error_file(&method_dir, &err.errors, located, output)?;
+			emit_error_file(&method_dir, &err.errors, located, files)?;
 		}
 		methods.push(
 			prepare_method(m, true, &method_dir, &here, located)
@@ -1142,10 +1132,7 @@ fn interface(
 		};
 	};
 
-	output.insert(
-		iface_file,
-		render(&tokens).context("formatting the interface")?,
-	);
+	files.insert(iface_file, tokens);
 	Ok(())
 }
 

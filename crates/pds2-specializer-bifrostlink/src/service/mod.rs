@@ -1,7 +1,7 @@
 use anyhow::Result;
 use pds2_core::ast::{Attributes, Ident, Item, Path, Value};
 use pds2_core::definition::{Definition, DefinitionUse, ExtraModule, LowerCtx, Lowered};
-use pds2_core::generator::GeneratorOutput;
+use pds2_core::generator::typescript::TypescriptFiles;
 use pds2_core::generator::rust::DefinitionRustCtx;
 use pds2_core::mir;
 use pds2_core::specializer::Registry;
@@ -128,9 +128,9 @@ impl Definition for Service {
 		all: &[DefinitionUse],
 		types: &mir::TypeMap,
 		_reg: &Registry,
-		output: &mut GeneratorOutput,
+		files: &mut TypescriptFiles,
 	) -> Result<()> {
-		typescript::generate(uses, all, types, output, false)
+		typescript::generate(uses, all, types, files, false)
 	}
 }
 
@@ -167,8 +167,8 @@ impl Definition for Interface {
 		all: &[DefinitionUse],
 		types: &mir::TypeMap,
 		_reg: &Registry,
-		output: &mut GeneratorOutput,
+		files: &mut TypescriptFiles,
 	) -> Result<()> {
-		typescript::generate(uses, all, types, output, true)
+		typescript::generate(uses, all, types, files, true)
 	}
 }

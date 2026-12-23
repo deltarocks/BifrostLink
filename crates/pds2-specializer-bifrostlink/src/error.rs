@@ -4,10 +4,11 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use genco::prelude::*;
 use pds2_core::ast::{Attributes, Ident, Item, ItemArgs, Path, Statement, Value};
 use pds2_core::definition::{Definition, DefinitionUse, ExtraModule, LowerCtx, Lowered};
-use pds2_core::generator::GeneratorOutput;
 use pds2_core::generator::naming::{self, Case};
 use pds2_core::generator::rust::DefinitionRustCtx;
+use pds2_core::generator::typescript::TypescriptFiles;
 use pds2_core::hir::TypeId;
+use pds2_core::lang::js;
 use pds2_core::mir::TypeMap;
 use pds2_core::specializer::Registry;
 
@@ -18,8 +19,8 @@ pub struct ThrowsDef;
 
 pub use pds2_specializer_bytes::error::ErrorData;
 use pds2_specializer_bytes::error::{
-	ErrorDef as BytesErrorDef, fields, generate_typescript_plain, js_string, ts_display_expr,
-	ts_module, type_of,
+	ErrorDef as BytesErrorDef, append_to_module, fields, generate_typescript_plain,
+	ts_data_param, ts_display_expr, ts_module, type_of,
 };
 
 pub fn thrown_output(entries: &[ThrowsEntry]) -> Option<Statement> {
@@ -300,7 +301,7 @@ impl Definition for ErrorDef {
 		uses: &[&DefinitionUse],
 		all: &[DefinitionUse],
 		types: &TypeMap,
-	) -> Result<String> {
+	) -> Result<Vec<Statement>> {
 		BytesErrorDef.import_library(uses, all, types)
 	}
 
@@ -310,7 +311,7 @@ impl Definition for ErrorDef {
 		all: &[DefinitionUse],
 		types: &TypeMap,
 		_reg: &Registry,
-		output: &mut GeneratorOutput,
+		files: &mut TypescriptFiles,
 	) -> Result<()> {
 		let sent = sent(all, types)?;
 		let mut plain = Vec::new();
@@ -328,23 +329,26 @@ impl Definition for ErrorDef {
 				ts_display_expr(data.name.as_str(), &field_names, data.display.as_deref())
 					.with_context(|| format!("in error {}", data.full_name))?;
 			let (file_path, up) = ts_module(types, type_id)?;
-			let ctor_param = if field_names.is_empty() {
-				"data: Ty = {}"
-			} else {
-				"data: Ty"
-			};
-			let existing = output
-				.get_mut(&file_path)
-				.ok_or_else(|| anyhow!("missing generated file {}", file_path.display()))?;
-			existing.insert_str(0, &format!("import {{ BifrostError }} from \"{up}pds.ts\";\n"));
-			existing.push_str(&format!(
-				"\nexport const ERROR_ID = {:#010x};\nexport const ERROR_NAME = {};\n\nexport class Error extends BifrostError<Ty> {{\n\tstatic readonly ERROR_ID = ERROR_ID;\n\tstatic readonly ERROR_NAME = ERROR_NAME;\n\treadonly kind = {} as const;\n\tconstructor({ctor_param}) {{\n\t\tsuper(ERROR_ID, ERROR_NAME, {display_expr}, data);\n\t}}\n}}\n",
-				error_id(&data.full_name),
-				js_string(&data.full_name),
-				js_string(data.name.as_str()),
-			));
+			let bifrost_error = js::import(format!("{up}pds.ts"), "BifrostError");
+			append_to_module(
+				files,
+				&file_path,
+				quote! {
+					export const ERROR_ID = $(format!("{:#010x}", error_id(&data.full_name)));
+					export const ERROR_NAME = $(quoted(&data.full_name));
+
+					export class Error extends $bifrost_error<Ty> {
+						static readonly ERROR_ID = ERROR_ID;
+						static readonly ERROR_NAME = ERROR_NAME;
+						readonly kind = $(quoted(data.name.as_str())) as const;
+						constructor($(ts_data_param(&field_names))) {
+							super(ERROR_ID, ERROR_NAME, $display_expr, data);
+						}
+					}
+				},
+			)?;
 		}
-		generate_typescript_plain(&plain, all, types, output)
+		generate_typescript_plain(&plain, all, types, files)
 	}
 }
 
@@ -384,7 +388,7 @@ impl Definition for ThrowsDef {
 		_all: &[DefinitionUse],
 		_types: &TypeMap,
 		_reg: &Registry,
-		_output: &mut GeneratorOutput,
+		_files: &mut TypescriptFiles,
 	) -> Result<()> {
 		Ok(())
 	}

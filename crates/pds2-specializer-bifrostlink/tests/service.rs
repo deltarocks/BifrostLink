@@ -55,8 +55,7 @@ fn compile_ts(schema: &str) -> Result<BTreeMap<PathBuf, String>> {
 	let reg = registry();
 	let (types, uses) = program(schema, &reg)?;
 	let mut out = Default::default();
-	typescript::generator(&types, &mut out, &reg)?;
-	definition::generate_typescript(&types, &uses, &reg, &mut out)?;
+	typescript::generate(&types, &mut out, &reg, &uses)?;
 	Ok(out.into_iter().collect())
 }
 
