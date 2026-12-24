@@ -10,14 +10,6 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    pds2 = {
-      url = "github:deltarocks/pds2";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.crane.follows = "crane";
-      inputs.shelly.follows = "shelly";
-      inputs.flake-parts.follows = "flake-parts";
-      inputs.rust-overlay.follows = "rust-overlay";
-    };
     crane.url = "github:ipetkov/crane";
     shelly.url = "github:CertainLach/shelly";
   };
@@ -30,7 +22,7 @@
         {
           system,
           pkgs,
-          inputs',
+          lib,
           ...
         }:
         let
@@ -42,6 +34,29 @@
             inherit system;
             overlays = [ inputs.rust-overlay.overlays.default ];
           };
+          packages =
+            let
+              bifrostlink-pds2 = craneLib.buildPackage {
+                inherit
+                  (craneLib.crateNameFromCargoToml { cargoToml = ./crates/bifrostlink-pds2/Cargo.toml; })
+                  pname
+                  version
+                  ;
+                src = lib.cleanSourceWith {
+                  src = ./.;
+                  filter =
+                    path: type: craneLib.filterCargoSources path type || lib.hasSuffix ".pds" path;
+                  name = "source";
+                };
+                cargoExtraArgs = "--locked -p bifrostlink-pds2";
+                strictDeps = true;
+                meta.mainProgram = "bifrostlink-pds2";
+              };
+            in
+            {
+              inherit bifrostlink-pds2;
+              default = bifrostlink-pds2;
+            };
           shelly.shells.default = {
             factory = craneLib.devShell;
             packages = with pkgs; [
@@ -56,8 +71,6 @@
               rustPlatform.bindgenHook
               pam
               lean4
-
-              inputs'.pds2.packages.pds2
             ];
           };
         };

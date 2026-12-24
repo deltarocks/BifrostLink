@@ -48,43 +48,11 @@
         "type": "github"
       }
     },
-    "pds2": {
-      "inputs": {
-        "crane": [
-          "crane"
-        ],
-        "flake-parts": [
-          "flake-parts"
-        ],
-        "nixpkgs": [
-          "nixpkgs"
-        ],
-        "rust-overlay": [
-          "rust-overlay"
-        ],
-        "shelly": [
-          "shelly"
-        ]
-      },
-      "locked": {
-        "lastModified": 1797956762,
-        "owner": "deltarocks",
-        "repo": "pds2",
-        "rev": "a619066f65e556621cbfb2d3e0e67ec26de61a28",
-        "type": "github"
-      },
-      "original": {
-        "owner": "deltarocks",
-        "repo": "pds2",
-        "type": "github"
-      }
-    },
     "root": {
       "inputs": {
         "crane": "crane",
         "flake-parts": "flake-parts",
         "nixpkgs": "nixpkgs",
-        "pds2": "pds2",
         "rust-overlay": "rust-overlay",
         "shelly": "shelly"
       }

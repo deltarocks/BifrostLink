@@ -1,4 +1,4 @@
-pds2 := "pds2"
+pds2 := "cargo run --quiet -p bifrostlink-pds2 --"
 schema := "crates/bifrostlink/schema/bifrostlink.pds"
 test_schema := "crates/bifrostlink/src/testing/test.pds"
 ts_out := "ts/bifrostlink/generated"
@@ -22,7 +22,14 @@ prove:
 	{{pds2}} compile {{schema}} lean --to target/proofs
 	lean target/proofs/model/Model.lean
 
-test: prove
+remowt:
+	rm -rf target/remowt
+	mkdir -p target/remowt
+	echo 'edition = "2024"' > target/remowt/rustfmt.toml
+	{{pds2}} compile crates/pds2-specializer-bifrostlink/tests/remowt.pds rust --to target/remowt
+	rustfmt --check target/remowt/mod.rs
+
+test: prove remowt
 	cargo test --workspace
 	RUSTFLAGS="--cfg madsim" CARGO_TARGET_DIR=target/madsim cargo test -p bifrostlink --lib
 	cargo build -p bifrostlink-interop

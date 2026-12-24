@@ -1,0 +1,22 @@
+[package]
+name = "bifrostlink-pds2"
+description = "PDS2 compiler with the bifrostlink service definitions"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+pds2-cli.workspace = true
+pds2-core.workspace = true
+pds2-specializer-asn1.workspace = true
+pds2-specializer-bifrostlink.workspace = true
+pds2-specializer-bits.workspace = true
+pds2-specializer-bytes.workspace = true
+pds2-specializer-csn1.workspace = true
+pds2-specializer-generic.workspace = true
+pds2-specializer-protobuf.workspace = true
+pds2-specializer-protodef.workspace = true

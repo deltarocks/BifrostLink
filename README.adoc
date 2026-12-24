@@ -32,7 +32,7 @@ namespace(remowt) {
 };
 ----
 
-`pds2 compile schema.pds rust --to src/generated` produces, per service, a `Server<C>` trait and a
+`bifrostlink-pds2 compile schema.pds rust --to src/generated` produces, per service, a `Server<C>` trait and a
 `Client<C>`. The crate holding the generated code provides the runtime as
 `pub mod pds { pub use bifrostlink::pds::*; }` and the natives its schema declares in `pds_native`
 (`bifrostlink::pds_native` has the common ones).
@@ -55,7 +55,7 @@ error type.
 == TypeScript
 
 `@deltarocks/bifrostlink` is the same runtime for Deno and browsers, wire compatible with the
-crate. `pds2 compile schema.pds typescript --to generated` produces, per service, a `Server`
+crate. `bifrostlink-pds2 compile schema.pds typescript --to generated` produces, per service, a `Server`
 interface, `register_endpoints` and a `Client`. Generated code imports its runtime from `pds.ts`
 and `pds_native.ts` next to the output directory:
 
