@@ -10,7 +10,9 @@ import { Stream } from './stream_cap.ts';
 import { lengthPrefixed } from './ports.ts';
 import { Resource } from './resource.ts';
 import type { Rpc } from './rpc.ts';
+import { connect, TRUSTED } from './hello.ts';
 import {
+	codec,
 	link,
 	node,
 	pattern,
@@ -45,9 +47,11 @@ async function peer(me: number, rust: number) {
 	const pinger = new Pinger();
 	test.Pinger.register_endpoints(pinger, rpc);
 	test.Piper.register_endpoints(new Piper(rpc), rpc);
-	rpc.addDirect(
-		rust,
-		lengthPrefixed({ readable: child.stdout, writable: child.stdin }),
+	rpc.addLink(
+		await connect(
+			lengthPrefixed({ readable: child.stdout, writable: child.stdin }),
+			{ codec, methods: [TRUSTED], me },
+		),
 	);
 	return {
 		rpc,

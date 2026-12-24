@@ -7,7 +7,7 @@ import {
 import type { PipeStream } from '../pipe/host.ts';
 import type { Pipe } from '../pipe/mod.ts';
 import type { Resource } from '../resource.ts';
-import { type AddressCodec, Rpc, type RpcOptions } from '../rpc.ts';
+import { type AddressCodec, type Port, Rpc, type RpcOptions } from '../rpc.ts';
 import { duplexPair } from '../stream.ts';
 import * as test from './generated/test/mod.ts';
 
@@ -33,10 +33,23 @@ export function node(
 	return new Rpc(me, { codec, ...options });
 }
 
+export function direct(rpc: Rpc<number>, peer: number, port: Port) {
+	return { me: rpc.me, peer, proof: {}, port };
+}
+
+export function attach(
+	rpc: Rpc<number>,
+	peer: number,
+	port: Port,
+	rtt = 0,
+): void {
+	rpc.addLink(direct(rpc, peer, port), rtt);
+}
+
 export function link(a: Rpc<number>, b: Rpc<number>, rtt = 0): void {
 	const [pa, pb] = duplexPair();
-	a.addDirect(b.me, pa, rtt);
-	b.addDirect(a.me, pb, rtt);
+	attach(a, b.me, pa, rtt);
+	attach(b, a.me, pb, rtt);
 }
 
 export function unlink(a: Rpc<number>, b: Rpc<number>): void {

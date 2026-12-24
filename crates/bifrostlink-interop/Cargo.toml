@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 bifrostlink.workspace = true
+bifrostlink-noise.workspace = true
 bifrostlink-ports.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [

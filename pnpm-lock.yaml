@@ -7,11 +7,14 @@ settings:
 catalogs:
   default:
     '@deltarocks/pds-bits-runtime':
-      specifier: ^0.2.4
-      version: 0.2.4
+      specifier: ^0.2.5
+      version: 0.2.5
     '@deltarocks/pds-bytes-runtime':
-      specifier: ^0.2.4
-      version: 0.2.4
+      specifier: ^0.2.6
+      version: 0.2.6
+    '@dodoland/wasmbuild':
+      specifier: ^0.1.0
+      version: 0.1.0
     '@std/assert':
       specifier: jsr:^1.0.19
       version: 1.0.19
@@ -38,10 +41,10 @@ importers:
     dependencies:
       '@deltarocks/pds-bits-runtime':
         specifier: 'catalog:'
-        version: 0.2.4
+        version: 0.2.5
       '@deltarocks/pds-bytes-runtime':
         specifier: 'catalog:'
-        version: 0.2.4
+        version: 0.2.6
     devDependencies:
       '@std/assert':
         specifier: 'catalog:'
@@ -49,6 +52,17 @@ importers:
       '@std/random':
         specifier: 'catalog:'
         version: '@jsr/std__random@0.1.5'
+    linkDirectory: false
+    publishDirectory: dist
+
+  ts/bifrostlink-noise:
+    devDependencies:
+      '@dodoland/wasmbuild':
+        specifier: 'catalog:'
+        version: 0.1.0
+      '@std/assert':
+        specifier: 'catalog:'
+        version: '@jsr/std__assert@1.0.19'
     linkDirectory: false
     publishDirectory: dist
 
@@ -203,14 +217,18 @@ packages:
     resolution: {integrity: sha512-w3mTVpalNxUkJYefGAdlRZv+58cxy/DbyR1/78a98hZosWRkGxWGy4Kj4kuMxB0N25vOrKo26G1TU4N+43Loqw==}
     engines: {node: ^22.18.0 || >=24.11.0}
 
-  '@deltarocks/pds-bits-runtime@0.2.4':
-    resolution: {integrity: sha512-t6giyeNpZOJySu/NbUqmY7r/OB32dv+0OBlwRIXdc1CgkaM8nNFsoQ5IY/9M0CKMN/jQMSqAjSyATVDmvYjDGA==, tarball: https://registry.npmjs.org/@deltarocks/pds-bits-runtime/-/pds-bits-runtime-0.2.4.tgz}
+  '@deltarocks/pds-bits-runtime@0.2.5':
+    resolution: {integrity: sha512-V6cmCko4772fccjbeuyQibOSrCGRJ/uY3RE7riadAhLImCOlwq9tzohsjxnJmlOy6mmAaJEvL2X5rpZZckA9Zg==, tarball: https://registry.npmjs.org/@deltarocks/pds-bits-runtime/-/pds-bits-runtime-0.2.5.tgz}
 
-  '@deltarocks/pds-bytes-runtime@0.2.4':
-    resolution: {integrity: sha512-QvBN4kXV+v9vrhXC013CnXY++5jzjxEm8kt1CxykU+enGnbkCiIaDguEeDi5U3g9AJ1pdpzt1+2PbuIqfDbvog==, tarball: https://registry.npmjs.org/@deltarocks/pds-bytes-runtime/-/pds-bytes-runtime-0.2.4.tgz}
+  '@deltarocks/pds-bytes-runtime@0.2.6':
+    resolution: {integrity: sha512-UVYeAJPJsrmUHg+Q0quh8kODsIodp/Iu8RzzESaHsd1ghGAFRzhc/wtw2Pa+i0hJAWm42qNRsNFvh0U7RAw5NQ==, tarball: https://registry.npmjs.org/@deltarocks/pds-bytes-runtime/-/pds-bytes-runtime-0.2.6.tgz}
 
   '@deltarocks/raphus@0.1.1':
     resolution: {integrity: sha512-TwP/a6PLKVBCFsmZOu6NBTk/lTJOn4JCHLvzIhVrQ2Q0ezf3xmcAM0FZOb3W/jq31jzxuPZVturijBT6maPUaQ==, tarball: https://registry.npmjs.org/@deltarocks/raphus/-/raphus-0.1.1.tgz}
+    hasBin: true
+
+  '@dodoland/wasmbuild@0.1.0':
+    resolution: {integrity: sha512-4B9VwAHVJCm851Kq5m1reYiwJXB6DnBQubb6Nc/7QQ/Pband/W5udtSrsHg8si+f/3uD0rG+x0WlkTkt27t8Dw==}
     hasBin: true
 
   '@jridgewell/gen-mapping@0.4.0-beta.0':
@@ -522,11 +540,11 @@ snapshots:
       '@babel/helper-string-parser': 8.1.8
       '@babel/helper-validator-identifier': 8.1.8
 
-  '@deltarocks/pds-bits-runtime@0.2.4':
+  '@deltarocks/pds-bits-runtime@0.2.5':
     dependencies:
-      '@deltarocks/pds-bytes-runtime': 0.2.4
+      '@deltarocks/pds-bytes-runtime': 0.2.6
 
-  '@deltarocks/pds-bytes-runtime@0.2.4': {}
+  '@deltarocks/pds-bytes-runtime@0.2.6': {}
 
   '@deltarocks/raphus@0.1.1':
     dependencies:
@@ -537,6 +555,8 @@ snapshots:
       '@std/fs': '@jsr/std__fs@1.0.24'
       '@std/yaml': '@jsr/std__yaml@1.3.0'
       typescript: 6.0.3
+
+  '@dodoland/wasmbuild@0.1.0': {}
 
   '@jridgewell/gen-mapping@0.4.0-beta.0':
     dependencies:

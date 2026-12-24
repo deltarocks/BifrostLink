@@ -19,8 +19,8 @@ export type Ty =
 	| { kind: "none" }
 	| { kind: "stream"; value: Stream<pds$u8.Ty> };
 
-export function virtual_tag(_0: Ty): pds$u8.Ty {
-	switch (_0.kind) {
+export function virtual_tag(value: Ty): pds$u8.Ty {
+	switch (value.kind) {
 		case "none":
 			return 0;
 		case "stream":

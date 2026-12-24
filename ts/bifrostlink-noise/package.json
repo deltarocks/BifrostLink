@@ -1,0 +1,27 @@
+{
+	"name": "@deltarocks/bifrostlink-noise",
+	"version": "0.1.0",
+	"description": "Noise handshake and encryption for bifrostlink",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/CertainLach/BifrostLink"
+	},
+	"license": "MIT",
+	"type": "module",
+	"exports": {
+		".": "./mod.ts"
+	},
+	"scripts": {
+		"wasmbuild": "cd ../.. && wasmbuild -p bifrostlink-noise --skip-opt --out ts/bifrostlink-noise/lib",
+		"prepack": "pnpm run wasmbuild && raphus"
+	},
+	"devDependencies": {
+		"@dodoland/wasmbuild": "catalog:",
+		"@std/assert": "catalog:"
+	},
+	"publishConfig": {
+		"access": "public",
+		"directory": "dist",
+		"linkDirectory": false
+	}
+}

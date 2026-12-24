@@ -1,6 +1,6 @@
 {
 	"name": "@deltarocks/bifrostlink",
-	"version": "0.3.7",
+	"version": "0.3.8",
 	"description": "Topology-aware RPC library",
 	"repository": {
 		"type": "git",
@@ -10,6 +10,7 @@
 	"type": "module",
 	"exports": {
 		".": "./mod.ts",
+		"./hello": "./hello.ts",
 		"./k8": "./k8.ts",
 		"./pds": "./runtime.ts",
 		"./pds_native": "./pds_native.ts",
@@ -17,10 +18,11 @@
 	},
 	"scripts": {
 		"pds2": "cargo run --quiet -p bifrostlink-pds2 --",
-		"generate": "pnpm run generate:clean && pnpm run generate:errors && pnpm run generate:wire && pnpm run generate:testing && pnpm run generate:workoholic",
-		"generate:clean": "rm -rf errors generated testing/generated examples/workoholic/generated",
+		"generate": "pnpm run generate:clean && pnpm run generate:errors && pnpm run generate:wire && pnpm run generate:hello && pnpm run generate:testing && pnpm run generate:workoholic",
+		"generate:clean": "rm -rf errors generated hello_wire testing/generated examples/workoholic/generated",
 		"generate:errors": "pnpm run pds2 compile ../../crates/bifrostlink/schema/errors.pds typescript --to errors",
 		"generate:wire": "pnpm run pds2 compile ../../crates/bifrostlink/schema/bifrostlink.pds typescript --to generated",
+		"generate:hello": "pnpm run pds2 compile ../../crates/bifrostlink/schema/hello.pds typescript --to hello_wire",
 		"generate:testing": "pnpm run pds2 compile ../../crates/bifrostlink/src/testing/test.pds typescript --to testing/generated",
 		"generate:workoholic": "pnpm run pds2 compile examples/workoholic/schema.pds typescript --to examples/workoholic/generated",
 		"prepack": "pnpm run generate && raphus"

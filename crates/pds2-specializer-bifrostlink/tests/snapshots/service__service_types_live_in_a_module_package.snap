@@ -57,19 +57,20 @@ pub struct Request {
 	pub thing: ::app::Thing,
 }
 
-pub fn serialize_bytes<S>(_0: &Ty, output: &mut Output<S>) -> ::app::BytesResult<()> {
-	::app::thing::serialize_bytes(&_0.thing, output)?;
+pub fn serialize_bytes<S>(value: &Ty, output: &mut Output<S>) -> ::app::BytesResult<()> {
+	::app::u8::serialize_bytes(&value.thing.x, output)?;
 	Ok(())
 }
 
 pub fn deserialize_bytes<B>(input: &mut Input<'static, B>) -> ::app::BytesResult<Ty> where B: Backing<'static> {
-	input.expect(1)?;
-	let f_thing = ::app::thing::deserialize_bytes(input)?;
-	Ok(Ty { thing: f_thing })
+	let thing = ::app::Thing {
+		x: ::app::u8::deserialize_bytes(input)?,
+	};
+	Ok(Ty { thing })
 }
 
-pub fn size_of_bytes(_0: &Ty) -> usize {
-	::app::thing::size_of_bytes(&_0.thing)
+pub fn size_of_bytes(_value: &Ty) -> usize {
+	1
 }
 
 pub use self::{

@@ -11,24 +11,21 @@ pub struct Holder {
 	pub tag: super::U8,
 }
 
-pub fn serialize_bytes(_0: &Ty, output: &mut Output) -> super::BytesResult<()> {
-	super::pipe::serialize_bytes(&_0.io, output)?;
-	super::u8::serialize_bytes(&_0.tag, output)?;
+pub fn serialize_bytes(value: &Ty, output: &mut Output) -> super::BytesResult<()> {
+	super::pipe::serialize_bytes(&value.io, output)?;
+	super::u8::serialize_bytes(&value.tag, output)?;
 	Ok(())
 }
 
 pub fn deserialize_bytes(input: &mut Input) -> super::BytesResult<Ty> {
 	input.expect(1)?;
-	let f_io = super::pipe::deserialize_bytes(input)?;
-	let f_tag = super::u8::deserialize_bytes(input)?;
-	Ok(Ty {
-		io: f_io,
-		tag: f_tag,
-	})
+	let io = super::pipe::deserialize_bytes(input)?;
+	let tag = super::u8::deserialize_bytes(input)?;
+	Ok(Ty { io, tag })
 }
 
-pub fn size_of_bytes(_0: &Ty) -> usize {
-	super::pipe::size_of_bytes(&_0.io) + super::u8::size_of_bytes(&_0.tag)
+pub fn size_of_bytes(value: &Ty) -> usize {
+	1 + super::pipe::size_of_bytes(&value.io)
 }
 
 pub use self::{
@@ -67,15 +64,15 @@ pub enum Stdio {
 	Pipe(::bifrostlink::Pipe),
 }
 
-pub fn name(_0: &Ty) -> &'static str {
-	match _0 {
+pub fn name(value: &Ty) -> &'static str {
+	match value {
 		Ty::Null => "null",
 		Ty::Pipe(_) => "pipe",
 	}
 }
 
-pub fn virtual_tag(_0: &Ty) -> super::U8 {
-	match _0 {
+pub fn virtual_tag(value: &Ty) -> super::U8 {
+	match value {
 		Ty::Null => 0_u8,
 		Ty::Pipe(_) => 1_u8,
 	}

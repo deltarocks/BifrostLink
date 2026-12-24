@@ -1,9 +1,11 @@
 packages:
   - ts/bifrostlink
+  - ts/bifrostlink-noise
 
 catalog:
-  '@deltarocks/pds-bits-runtime': ^0.2.4
-  '@deltarocks/pds-bytes-runtime': ^0.2.4
+  '@deltarocks/pds-bits-runtime': ^0.2.5
+  '@deltarocks/pds-bytes-runtime': ^0.2.6
+  '@dodoland/wasmbuild': ^0.1.0
   '@std/assert': jsr:^1.0.19
   '@std/random': jsr:^0.1.5
 

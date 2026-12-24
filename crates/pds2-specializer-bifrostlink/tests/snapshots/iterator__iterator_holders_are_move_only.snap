@@ -18,15 +18,15 @@ pub enum Choice {
 	Stream(::bifrostlink::Stream<super::U8>),
 }
 
-pub fn name(_0: &Ty) -> &'static str {
-	match _0 {
+pub fn name(value: &Ty) -> &'static str {
+	match value {
 		Ty::None => "none",
 		Ty::Stream(_) => "stream",
 	}
 }
 
-pub fn virtual_tag(_0: &Ty) -> super::U8 {
-	match _0 {
+pub fn virtual_tag(value: &Ty) -> super::U8 {
+	match value {
 		Ty::None => 0_u8,
 		Ty::Stream(_) => 1_u8,
 	}

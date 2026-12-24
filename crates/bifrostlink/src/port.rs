@@ -31,4 +31,14 @@ impl Port {
 			abort_handle,
 		}
 	}
+	#[cfg(test)]
+	pub(crate) fn pair() -> (Self, Self) {
+		let ((a_out, a_in), (b_out, b_in)) = (channel(INBOUND), channel(INBOUND));
+		let port = |sender, receiver| Self {
+			sender,
+			receiver,
+			abort_handle: AbortOnDrop(tokio::spawn(async {}).abort_handle()),
+		};
+		(port(a_out, b_in), port(b_out, a_in))
+	}
 }

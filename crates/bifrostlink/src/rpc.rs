@@ -1603,6 +1603,7 @@ impl<C: Config> RpcInner<C> {
 			let _ = self.tx.send(out.into());
 		}
 	}
+	#[cfg(test)]
 	fn add_direct(&mut self, to: C::Address, port: Port, rtt: Rtt) -> Result<(), AlreadyConnected> {
 		if self.connection(&to).is_some() {
 			return Err(AlreadyConnected(port));
@@ -4231,11 +4232,49 @@ impl<C: Config> Rpc<C> {
 		let mut inner = self.inner.write().expect("read");
 		inner.remove_direct(to);
 	}
-	pub fn add_direct(&self, to: C::Address, port: Port, rtt: Rtt) -> Result<(), AlreadyConnected> {
+	/// Fails if there is a link to the peer already.
+	pub fn add_link(
+		&self,
+		link: crate::hello::Link<C::Address>,
+		rtt: Rtt,
+	) -> Result<(), AddLinkError<C::Address>> {
+		let mut inner = self.inner.write().expect("write");
+		if link.me != inner.me {
+			return Err(AddLinkError::OtherAddress(link));
+		}
+		if inner.connection(&link.peer).is_some() {
+			return Err(AddLinkError::AlreadyConnected(link));
+		}
+		inner.connect(link.peer, link.port, rtt);
+		Ok(())
+	}
+
+	/// Closes the link to the peer that is there already, if any.
+	pub fn replace_link(
+		&self,
+		link: crate::hello::Link<C::Address>,
+		rtt: Rtt,
+	) -> Result<(), AddLinkError<C::Address>> {
+		let mut inner = self.inner.write().expect("write");
+		if link.me != inner.me {
+			return Err(AddLinkError::OtherAddress(link));
+		}
+		inner.replace_direct(link.peer, link.port, rtt);
+		Ok(())
+	}
+
+	#[cfg(test)]
+	pub(crate) fn add_direct(
+		&self,
+		to: C::Address,
+		port: Port,
+		rtt: Rtt,
+	) -> Result<(), AlreadyConnected> {
 		let mut inner = self.inner.write().expect("write");
 		inner.add_direct(to, port, rtt)
 	}
-	pub fn replace_direct(&self, to: C::Address, port: Port, rtt: Rtt) {
+	#[cfg(test)]
+	pub(crate) fn replace_direct(&self, to: C::Address, port: Port, rtt: Rtt) {
 		let mut inner = self.inner.write().expect("write");
 		inner.replace_direct(to, port, rtt);
 	}
@@ -4538,16 +4577,17 @@ impl<C: Config> Rpc<C> {
 
 pub struct WaitError;
 
+#[cfg(test)]
 #[derive(Debug)]
-pub struct AlreadyConnected(pub Port);
+pub(crate) struct AlreadyConnected(pub Port);
 
-impl std::fmt::Display for AlreadyConnected {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("a connection to this address already exists")
-	}
+#[derive(Debug, thiserror::Error)]
+pub enum AddLinkError<A: AddressT> {
+	#[error("there is a link to {:?} already", .0.peer)]
+	AlreadyConnected(crate::hello::Link<A>),
+	#[error("the link is one of {:?}", .0.me)]
+	OtherAddress(crate::hello::Link<A>),
 }
-
-impl std::error::Error for AlreadyConnected {}
 
 #[cfg(test)]
 mod tests {

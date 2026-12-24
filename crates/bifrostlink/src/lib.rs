@@ -16,6 +16,7 @@ mod util;
 pub use route::Rtt;
 
 mod event;
+pub mod hello;
 mod internal;
 mod link;
 mod packet;
@@ -55,7 +56,7 @@ pub use clock::{Clock, TokioClock};
 // pub use polling::request::PollingRequest;
 
 mod rpc;
-pub use rpc::{AlreadyConnected, DEFAULT_CAP_GRACE, Reachability, Remote, Rpc, WaitError, WeakRpc};
+pub use rpc::{AddLinkError, DEFAULT_CAP_GRACE, Reachability, Remote, Rpc, WaitError, WeakRpc};
 
 pub mod error;
 pub use error::{PushResult, RpcError, StreamClosed, TrySendError};
@@ -107,6 +108,19 @@ pub mod pds_native;
 )]
 mod generated {
 	include!(concat!(env!("OUT_DIR"), "/bifrostlink/mod.rs"));
+}
+
+#[allow(
+	dead_code,
+	non_camel_case_types,
+	non_snake_case,
+	unused_imports,
+	unused_parens,
+	unused_variables,
+	clippy::all
+)]
+mod hello_wire {
+	include!(concat!(env!("OUT_DIR"), "/hello/mod.rs"));
 }
 
 #[cfg(test)]

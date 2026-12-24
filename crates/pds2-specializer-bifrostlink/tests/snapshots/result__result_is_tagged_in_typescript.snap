@@ -12,17 +12,16 @@ export type Ty = {
 	outcome: { kind: "ok"; value: pds$u16.Ty } | { kind: "err"; value: pds$u8.Ty };
 };
 
-export function serialize_bytes(_0: Ty, output: Output): void {
-	pds$result_u8_u16.serialize_bytes(_0.outcome, output);
+export function serialize_bytes(value: Ty, output: Output): void {
+	pds$result_u8_u16.serialize_bytes(value.outcome, output);
 }
 
 export function deserialize_bytes(input: Input): Ty {
-	const f_outcome = pds$result_u8_u16.deserialize_bytes(input);
-	return { outcome: f_outcome };
+	return { outcome: pds$result_u8_u16.deserialize_bytes(input) };
 }
 
-export function size_of_bytes(_0: Ty): number {
-	return pds$result_u8_u16.size_of_bytes(_0.outcome);
+export function size_of_bytes(value: Ty): number {
+	return pds$result_u8_u16.size_of_bytes(value.outcome);
 }
 
 export {

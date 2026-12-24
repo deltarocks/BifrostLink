@@ -1,11 +1,14 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bifrostlink::hello::{Methods, accept};
 use bifrostlink::pds::protobuf::{read_varint, write_varint};
 use bifrostlink::{
 	AddressT, CollectionFrame, CollectionSink, Config, Pipe, PipeStream, Resource, Rpc,
 	RpcError, Rtt, Stream, WeakRpc,
 };
+use bifrostlink_noise::KeyPair;
+use bifrostlink_noise::method::Responder;
 use bifrostlink_ports::stdio::from_stdio;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -654,7 +657,23 @@ async fn main() {
 			Ok(cap)
 		}
 	});
-	rpc.add_direct(peer, from_stdio(), Rtt(0))
-		.expect("first connection");
+	let methods = match args.next() {
+		None => Methods::new().trusted(),
+		Some(known) => {
+			let key = KeyPair::generate();
+			let mut out = tokio::io::stdout();
+			out.write_all(&key.public()).await.expect("stdout");
+			out.flush().await.expect("stdout");
+			let hex = |key: &[u8]| key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+			Methods::new().method(Responder::new(key, move |key| hex(key) == known))
+		}
+	};
+	let link = accept(from_stdio(), &methods, &me, |_, asked| {
+		asked
+			.filter(|asked| *asked == peer)
+			.ok_or_else(|| "another peer is expected".to_owned())
+	});
+	rpc.add_link(link.await.expect("a peer that says hello"), Rtt(0))
+		.expect("first link");
 	std::future::pending::<()>().await;
 }

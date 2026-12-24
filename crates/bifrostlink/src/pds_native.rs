@@ -1,7 +1,9 @@
 #![allow(non_snake_case)]
 
 pub use pds_bytes_runtime::natives::{pds_bool, pds_u8, pds_u16be, pds_u32be, pds_void};
-pub use pds_bytes_runtime::protobuf::natives::pds_uint64 as pds_varu64;
+pub use pds_bytes_runtime::protobuf::natives::{
+	pds_bytes, pds_string, pds_uint32, pds_uint64 as pds_varu64,
+};
 
 pub trait SharedBacking:
 	pds_bytes_runtime::Backing<'static, Slice: pds_restBuffer::Shared>

@@ -2,6 +2,17 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.6.9] 2026-12-24
+
+### Added features
+
+- Rpc::set_pipe_grace
+- Optional noise encryption
+
+### Dependencies
+
+- Updated `pds2-specializer-bifrostlink` to 0.3.6
+
 ## [v0.6.8] 2026-12-24
 
 ### Added features

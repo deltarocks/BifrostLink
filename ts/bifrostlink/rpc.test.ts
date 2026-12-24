@@ -21,7 +21,9 @@ import {
 } from './rpc.ts';
 import { duplexPair } from './stream.ts';
 import {
+	attach,
 	codec,
+	direct,
 	echo,
 	Giver,
 	link,
@@ -103,9 +105,9 @@ Deno.test('a stale connection is refused until replaced', async () => {
 
 	a.removeDirect(2);
 	const [pa, pb] = duplexPair();
-	a.addDirect(2, pa);
-	assertThrows(() => b.addDirect(1, pb), AlreadyConnectedError);
-	b.replaceDirect(1, pb);
+	attach(a, 2, pa);
+	assertThrows(() => attach(b, 1, pb), AlreadyConnectedError);
+	b.replaceLink(direct(b, 1, pb));
 
 	assertEquals(await within(pinger(a, 2).ping({ value: 10n })), 11n);
 	assertEquals(await within(pinger(b, 1).ping({ value: 20n })), 21n);
@@ -353,7 +355,7 @@ Deno.test('a sender which was not offered is dropped', async () => {
 	const server = new Pinger();
 	test.Pinger.register_endpoints(server, b);
 	const [ours, theirs] = duplexPair();
-	b.addDirect(2, theirs);
+	attach(b, 2, theirs);
 	const hub = ours.writable.getWriter();
 
 	await hub.write(seen(1n, 1));
@@ -935,7 +937,7 @@ Deno.test('one way session drains and closes', async () => {
 
 Deno.test('a peer that stops reading is dropped', async () => {
 	const a = node(1);
-	a.addDirect(2, {
+	attach(a, 2, {
 		readable: new ReadableStream({ pull: () => new Promise(() => {}) }),
 		writable: new WritableStream({ write: () => new Promise(() => {}) }),
 	});
@@ -970,7 +972,7 @@ Deno.test('inbound is bounded while the rpc is busy', async () => {
 			body.into_inner(),
 		);
 	};
-	b.addDirect(1, {
+	attach(b, 1, {
 		readable: new ReadableStream({
 			pull(controller) {
 				controller.enqueue(packet(BigInt(pulls++)));

@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.6] 2026-12-24
+
+### Added features
+
+- Optional noise encryption
+
 ## [v0.3.5] 2026-12-24
 
 ### Added features

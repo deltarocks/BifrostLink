@@ -10,18 +10,19 @@ pub struct Holder {
 	pub outcome: ::core::result::Result<super::U16, super::U8>,
 }
 
-pub fn serialize_bytes(_0: &Ty, output: &mut Output) -> super::BytesResult<()> {
-	super::result_u8_u16::serialize_bytes(&_0.outcome, output)?;
+pub fn serialize_bytes(value: &Ty, output: &mut Output) -> super::BytesResult<()> {
+	super::result_u8_u16::serialize_bytes(&value.outcome, output)?;
 	Ok(())
 }
 
 pub fn deserialize_bytes(input: &mut Input) -> super::BytesResult<Ty> {
-	let f_outcome = super::result_u8_u16::deserialize_bytes(input)?;
-	Ok(Ty { outcome: f_outcome })
+	Ok(Ty {
+		outcome: super::result_u8_u16::deserialize_bytes(input)?,
+	})
 }
 
-pub fn size_of_bytes(_0: &Ty) -> usize {
-	super::result_u8_u16::size_of_bytes(&_0.outcome)
+pub fn size_of_bytes(value: &Ty) -> usize {
+	super::result_u8_u16::size_of_bytes(&value.outcome)
 }
 
 pub use self::{

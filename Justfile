@@ -20,6 +20,7 @@ test: prove remowt gen
 	cargo test --workspace
 	RUSTFLAGS="--cfg madsim" CARGO_TARGET_DIR=target/madsim cargo test -p bifrostlink --lib
 	cargo build -p bifrostlink-interop
+	pnpm -C ts/bifrostlink-noise run wasmbuild
 	deno test --allow-run --allow-read --allow-env --allow-net=127.0.0.1 ts
 
 sim seeds="500" seed="1":

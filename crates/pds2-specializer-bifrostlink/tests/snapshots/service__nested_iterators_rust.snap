@@ -10,18 +10,19 @@ pub struct Nested {
 	pub xs: ::bifrostlink::Stream<super::U8>,
 }
 
-pub fn serialize_bytes<S>(_0: &Ty, output: &mut Output<S>) -> super::BytesResult<()> where S: ::bifrostlink::pds::EncodeSink {
-	super::u8_iterator::serialize_bytes(&_0.xs, output)?;
+pub fn serialize_bytes<S>(value: &Ty, output: &mut Output<S>) -> super::BytesResult<()> where S: ::bifrostlink::pds::EncodeSink {
+	super::u8_iterator::serialize_bytes(&value.xs, output)?;
 	Ok(())
 }
 
 pub fn deserialize_bytes<B>(input: &mut Input<'static, B>) -> super::BytesResult<Ty> where B: Backing<'static> + ::bifrostlink::pds::DecodeBacking {
-	let f_xs = super::u8_iterator::deserialize_bytes(input)?;
-	Ok(Ty { xs: f_xs })
+	Ok(Ty {
+		xs: super::u8_iterator::deserialize_bytes(input)?,
+	})
 }
 
-pub fn size_of_bytes(_0: &Ty) -> usize {
-	super::u8_iterator::size_of_bytes(&_0.xs)
+pub fn size_of_bytes(value: &Ty) -> usize {
+	super::u8_iterator::size_of_bytes(&value.xs)
 }
 
 pub use self::{

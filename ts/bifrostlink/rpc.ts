@@ -32,6 +32,7 @@ import type { Ty as CapId } from './generated/CapId.ts';
 import type * as ResponseStatus from './generated/ResponseStatus.ts';
 import type * as RpcFailure from './generated/RpcFailure.ts';
 import type * as ThrownError from './generated/ThrownError.ts';
+import type { Link } from './hello.ts';
 import * as internal from './internal.ts';
 import type { CallTarget } from './internal.ts';
 import { bytesOf, type Key, keyOf } from './key.ts';
@@ -921,24 +922,31 @@ export class Rpc<A> {
 		return new Remote(this, address);
 	}
 
-	addDirect(to: A, port: Port, rtt = 0): void {
-		if (this.#closed) {
-			throw new Error('rpc is closed');
-		}
-		const key = keyOf(this.#encodeAddress(to));
+	/** Fails if there is a link to the peer already. */
+	addLink(link: Link<A>, rtt = 0): void {
+		const key = this.#linkKey(link);
 		if (this.#connections.has(key)) {
 			throw new AlreadyConnectedError();
 		}
-		this.#connect(key, port, rtt);
+		this.#connect(key, link.port, rtt);
 	}
 
-	replaceDirect(to: A, port: Port, rtt = 0): void {
+	/** Closes the link to the peer that is there already, if any. */
+	replaceLink(link: Link<A>, rtt = 0): void {
+		const key = this.#linkKey(link);
+		this.#removeDirect(key);
+		this.#connect(key, link.port, rtt);
+	}
+
+	#linkKey(link: Link<A>): Key {
 		if (this.#closed) {
 			throw new Error('rpc is closed');
 		}
-		const key = keyOf(this.#encodeAddress(to));
-		this.#removeDirect(key);
-		this.#connect(key, port, rtt);
+		const me = keyOf(this.#encodeAddress(this.#me));
+		if (keyOf(this.#encodeAddress(link.me)) !== me) {
+			throw new Error('the link is one of another address');
+		}
+		return keyOf(this.#encodeAddress(link.peer));
 	}
 
 	#connect(key: Key, port: Port, rtt: number): void {

@@ -3,7 +3,8 @@
 	"private": true,
 	"type": "module",
 	"workspaces": [
-		"ts/bifrostlink"
+		"ts/bifrostlink",
+		"ts/bifrostlink-noise"
 	],
 	"scripts": {
 		"generate": "pnpm -r run generate",

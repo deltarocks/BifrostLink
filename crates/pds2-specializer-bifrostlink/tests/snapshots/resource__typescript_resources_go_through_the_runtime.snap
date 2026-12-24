@@ -12,20 +12,19 @@ export type Ty = {
 	tag: pds$u8.Ty;
 };
 
-export function serialize_bytes(_0: Ty, output: Output & EncodeOutput): void {
-	pds$u8_resource.serialize_bytes(_0.handle, output);
-	pds$u8.serialize_bytes(_0.tag, output);
+export function serialize_bytes(value: Ty, output: Output & EncodeOutput): void {
+	pds$u8_resource.serialize_bytes(value.handle, output);
+	pds$u8.serialize_bytes(value.tag, output);
 }
 
 export function deserialize_bytes(input: Input & DecodeInput): Ty {
-	const f_handle = pds$u8_resource.deserialize_bytes(input);
-	const f_tag = pds$u8.deserialize_bytes(input);
-	return { handle: f_handle, tag: f_tag };
+	const handle = pds$u8_resource.deserialize_bytes(input);
+	const tag = pds$u8.deserialize_bytes(input);
+	return { handle, tag };
 }
 
-export function size_of_bytes(_0: Ty, context: EncodeOutput): number {
-	return pds$u8_resource.size_of_bytes(_0.handle, context) +
-		pds$u8.size_of_bytes(_0.tag);
+export function size_of_bytes(value: Ty, context: EncodeOutput): number {
+	return 1 + pds$u8_resource.size_of_bytes(value.handle, context);
 }
 
 export {

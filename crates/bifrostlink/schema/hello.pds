@@ -1,0 +1,41 @@
+import("specializer:protobuf", message, bool, bytes, string, uint32);
+
+output() {
+	repr(rust::default) {
+		codec(bytes) {
+			def(HelloHeader);
+			def(LinkMessage);
+		};
+	};
+	repr(ts::default) {
+		codec(bytes) {
+			def(HelloHeader);
+			def(LinkMessage);
+		};
+	};
+};
+
+def(HelloHeader) => message {
+	implicit(responder, number: 1) => bool;
+	implicit(oldest, number: 2) => uint32;
+	implicit(newest, number: 3) => uint32;
+	optional(me, number: 4) => bytes;
+	repeated(methods, number: 5) => string;
+};
+
+def(Hello) => message {
+	implicit(header, number: 1) => bytes;
+	optional(step, number: 2) => bytes;
+};
+
+def(Ready) => message {
+	implicit(responder_header, number: 1) => bytes;
+	optional(you, number: 2) => bytes;
+};
+
+def(LinkMessage) => message {
+	oneof(hello, number: 1, group: "message") => Hello;
+	oneof(step, number: 2, group: "message") => bytes;
+	oneof(ready, number: 3, group: "message") => Ready;
+	oneof(refused, number: 4, group: "message") => string;
+};

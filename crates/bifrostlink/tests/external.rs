@@ -1,3 +1,4 @@
+use bifrostlink::hello::{self, Methods};
 use bifrostlink::{AddressT, Config, Port, Rpc, Rtt};
 use bytes::Bytes;
 use tokio::sync::mpsc::unbounded_channel;
@@ -88,11 +89,17 @@ async fn generated_services_work_outside_bifrostlink() {
 	let agent = Rpc::<Link>::new(Address::Agent);
 	pinger::Server::register_endpoints(Pinger, &agent);
 	let (pu, pa) = connect();
-	user.add_direct(Address::Agent, pu, Rtt(0))
-		.expect("first connection");
+	let methods = Methods::new().trusted();
+	let (near, far) = tokio::join!(
+		hello::connect(pu, &methods, Some(&Address::User)),
+		hello::accept(pa, &methods, &Address::Agent, |_, asked| asked
+			.ok_or_else(|| "no address".to_owned()))
+	);
+	user.add_link(near.expect("linked"), Rtt(0))
+		.expect("first link");
 	agent
-		.add_direct(Address::User, pa, Rtt(0))
-		.expect("first connection");
+		.add_link(far.expect("linked"), Rtt(0))
+		.expect("first link");
 
 	let client = pinger::Client::new(user.remote(Address::Agent));
 	let answer = client.ping(21).await.expect("response");

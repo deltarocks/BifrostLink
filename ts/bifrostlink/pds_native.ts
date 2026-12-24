@@ -14,7 +14,10 @@ import {
 	writeVarint,
 } from '@deltarocks/pds-bytes-runtime/protobuf';
 export {
+	pds_bytes,
 	pds_bytes as pds_restBuffer,
+	pds_string,
+	pds_uint32,
 	pds_uint64 as pds_varu64,
 } from '@deltarocks/pds-bytes-runtime/protobuf';
 

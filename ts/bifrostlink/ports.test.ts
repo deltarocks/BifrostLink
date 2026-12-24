@@ -11,7 +11,15 @@ import {
 	webSocket,
 } from './ports.ts';
 import { duplexPair } from './stream.ts';
-import { node, Pinger, Piper, sleep, test, within } from './testing/mod.ts';
+import {
+	attach,
+	node,
+	Pinger,
+	Piper,
+	sleep,
+	test,
+	within,
+} from './testing/mod.ts';
 
 class FakeExtensionPort {
 	#messages = new Set<(message: unknown) => void>();
@@ -281,8 +289,8 @@ async function floodOverWire(
 	const b = node(2);
 	test.Pinger.register_endpoints(new Pinger(), b);
 	test.Piper.register_endpoints(new Piper(b), b);
-	a.addDirect(2, webSocket(net.a as unknown as WebSocket));
-	b.addDirect(1, webSocket(net.b as unknown as WebSocket));
+	attach(a, 2, webSocket(net.a as unknown as WebSocket));
+	attach(b, 1, webSocket(net.b as unknown as WebSocket));
 	await within(a.waitForConnectionTo(2));
 	const piper = new test.Piper.Client(a.remote(2));
 	let flooding = true;
@@ -335,8 +343,8 @@ Deno.test('pipes flooding a slow websocket keep its buffer bounded and requests 
 		const b = node(2);
 		test.Pinger.register_endpoints(new Pinger(), b);
 		test.Piper.register_endpoints(new Piper(b), b);
-		a.addDirect(2, webSocket(net.a as unknown as WebSocket));
-		b.addDirect(1, webSocket(net.b as unknown as WebSocket));
+		attach(a, 2, webSocket(net.a as unknown as WebSocket));
+		attach(b, 1, webSocket(net.b as unknown as WebSocket));
 		await within(a.waitForConnectionTo(2));
 		const piper = new test.Piper.Client(a.remote(2));
 		let flooding = true;
@@ -525,7 +533,7 @@ Deno.test('a link removed while its websocket is paused neither hangs nor throws
 		const socket = new FakeSocket();
 		socket.bufferedAmount = SOCKET_HIGH + 1;
 		const a = node(1);
-		a.addDirect(2, webSocket(socket as unknown as WebSocket));
+		attach(a, 2, webSocket(socket as unknown as WebSocket));
 		const pinged = new test.Pinger.Client(a.remote(2)).ping({ value: 1n })
 			.catch(() => 0n);
 		await sleep(30);
@@ -651,11 +659,12 @@ Deno.test('a message port can be handed over after the link is added', async () 
 	test.Pinger.register_endpoints(new Pinger(), b);
 	const channel = new MessageChannel();
 	let offer!: (port: MessagePort) => void;
-	a.addDirect(
+	attach(
+		a,
 		2,
 		messagePort(new Promise<MessagePort>((resolve) => offer = resolve)),
 	);
-	b.addDirect(1, messagePort(channel.port2));
+	attach(b, 1, messagePort(channel.port2));
 	const pending = new test.Pinger.Client(a.remote(2)).ping({ value: 1n });
 	await sleep(50);
 	offer(channel.port1);

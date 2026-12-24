@@ -3,8 +3,10 @@
 node_modules
 dist
 /docs
+/ts/bifrostlink-noise/lib
 /ts/bifrostlink/errors
 /ts/bifrostlink/generated
+/ts/bifrostlink/hello_wire
 /ts/bifrostlink/testing/generated
 /ts/bifrostlink/examples/workoholic/generated
 
