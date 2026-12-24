@@ -2,6 +2,21 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.6.8] 2026-12-24
+
+### Added features
+
+- Codec errors
+
+### Other changes
+
+- Update codegenerated
+- build: Generate rust code in build.rs
+
+### Dependencies
+
+- Updated `pds2-specializer-bifrostlink` to 0.3.5
+
 ## [v0.6.7] 2026-12-17
 
 ### Other changes

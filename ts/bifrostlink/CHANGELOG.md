@@ -2,6 +2,18 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.7] 2026-12-24
+
+### Added features
+
+- Codec errors
+
+### Other changes
+
+- Update codegenerated
+- build: Generate rust code in build.rs
+- build: Generate typescript code in package.json
+
 ## [v0.3.6] 2026-12-17
 
 ### Other changes

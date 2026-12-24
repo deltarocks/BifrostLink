@@ -2,6 +2,21 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.4.8] 2026-12-24
+
+### Added features
+
+- Codec errors
+
+### Other changes
+
+- Update codegenerated
+- build: Generate rust code in build.rs
+
+### Dependencies
+
+- Updated `bifrostlink` to 0.6.8
+
 ## [v0.4.7] 2026-12-17
 
 ### Other changes

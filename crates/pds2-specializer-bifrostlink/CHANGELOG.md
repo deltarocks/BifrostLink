@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.3.5] 2026-12-24
+
+### Added features
+
+- Bifrostlink-pds2, compiler with the service definitions
+
 ## [v0.3.4] 2026-12-23
 
 ### Other changes
