@@ -16,7 +16,14 @@
 		"./ports": "./ports.ts"
 	},
 	"scripts": {
-		"prepack": "raphus"
+		"pds2": "cargo run --quiet -p bifrostlink-pds2 --",
+		"generate": "pnpm run generate:clean && pnpm run generate:errors && pnpm run generate:wire && pnpm run generate:testing && pnpm run generate:workoholic",
+		"generate:clean": "rm -rf errors generated testing/generated examples/workoholic/generated",
+		"generate:errors": "pnpm run pds2 compile ../../crates/bifrostlink/schema/errors.pds typescript --to errors",
+		"generate:wire": "pnpm run pds2 compile ../../crates/bifrostlink/schema/bifrostlink.pds typescript --to generated",
+		"generate:testing": "pnpm run pds2 compile ../../crates/bifrostlink/src/testing/test.pds typescript --to testing/generated",
+		"generate:workoholic": "pnpm run pds2 compile examples/workoholic/schema.pds typescript --to examples/workoholic/generated",
+		"prepack": "pnpm run generate && raphus"
 	},
 	"dependencies": {
 		"@deltarocks/pds-bits-runtime": "catalog:",

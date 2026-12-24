@@ -6,6 +6,7 @@
 		"ts/bifrostlink"
 	],
 	"scripts": {
+		"generate": "pnpm -r run generate",
 		"build": "pnpm -r run prepack"
 	},
 	"devDependencies": {
