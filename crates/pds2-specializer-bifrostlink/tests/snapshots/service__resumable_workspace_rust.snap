@@ -1,0 +1,579 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: "rs[&PathBuf::from(\"app/workspace.rs\")]"
+---
+use crate::pds::{Backing, Input, Output};
+
+pub type Ty = Client;
+
+pub fn serialize_bytes<S>(_0: &Ty, output: &mut Output<S>) -> super::super::BytesResult<()> where S: ::bifrostlink::pds::EncodeSink {
+	Ok(::bifrostlink::pds::cap::serialize(_0.__handle(), output)?)
+}
+
+pub fn deserialize_bytes<B>(input: &mut Input<'static, B>) -> super::super::BytesResult<Ty> where B: Backing<'static> + ::bifrostlink::pds::DecodeBacking {
+	::core::result::Result::Ok(Client::__from_handle(
+		::bifrostlink::pds::cap::deserialize(input)?,
+	))
+}
+
+pub fn size_of_bytes(_0: &Ty) -> usize {
+	::bifrostlink::pds::cap::size_of(_0.__handle())
+}
+
+pub use self::{
+	deserialize_bytes as deserialize, serialize_bytes as serialize,
+	size_of_bytes as size_of,
+};
+
+pub const INTERFACE_NAME: &str = "app::Workspace";
+pub const INTERFACE_ID: u32 = 0xc6cc82ae;
+
+pub type Error = super::Error;
+
+pub mod method {
+	pub const ENV: u32 = 1;
+	pub const AGENTS: u32 = 2;
+	pub const BUILD_LOG: u32 = 3;
+	pub const OT: u32 = 4;
+	pub const TERM: u32 = 5;
+	pub const PLAIN_WATCH: u32 = 6;
+	pub const PLAIN_COLL: u32 = 7;
+}
+
+pub mod env {
+	pub type Error = super::Error;
+
+	pub type Response = super::super::workspace_rpc::env::Response;
+}
+
+pub mod agents {
+	pub type Error = super::Error;
+
+	pub type Response = super::super::workspace_rpc::agents::Response;
+}
+
+pub mod build_log {
+	pub type Error = super::Error;
+
+	pub type Response = super::super::workspace_rpc::build_log::Response;
+}
+
+pub mod ot {
+	pub type Error = super::Error;
+
+	pub type Response = super::super::workspace_rpc::ot::Response;
+}
+
+pub mod term {
+	pub type Error = super::Error;
+
+	pub type Response = super::super::workspace_rpc::term::Response;
+}
+
+pub mod plain_watch {
+	pub type Error = super::Error;
+
+	pub type Response = super::super::workspace_rpc::plain_watch::Response;
+}
+
+pub mod plain_coll {
+	pub type Error = super::Error;
+
+	pub type Response = super::super::workspace_rpc::plain_coll::Response;
+}
+
+pub trait Server: Send + Sync + 'static {
+	fn env(
+		&self,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<::bifrostlink::Stream<super::workspace_rpc::env::Response, self::env::Error>, self::env::Error>,
+	> + Send;
+	fn agents(
+		&self,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<::bifrostlink::Stream<::bifrostlink::CollectionFrame<super::workspace_rpc::agents::StreamKey, super::workspace_rpc::agents::Response>, self::agents::Error>, self::agents::Error>,
+	> + Send;
+	fn build_log(
+		&self,
+		after: ::core::option::Option<super::workspace_rpc::build_log::StreamCursor>,
+		build: super::super::U8,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<::bifrostlink::Stream<(super::workspace_rpc::build_log::StreamCursor, super::workspace_rpc::build_log::Response), self::build_log::Error>, self::build_log::Error>,
+	> + Send;
+	fn ot(
+		&self,
+		after: ::core::option::Option<super::workspace_rpc::ot::StreamCursor>,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<::bifrostlink::Stream<(super::workspace_rpc::ot::StreamCursor, super::workspace_rpc::ot::Response), self::ot::Error>, self::ot::Error>,
+	> + Send;
+	fn term(
+		&self,
+		after: ::core::option::Option<super::workspace_rpc::term::StreamCursor>,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<::bifrostlink::Stream<(super::workspace_rpc::term::StreamCursor, super::workspace_rpc::term::Response), self::term::Error>, self::term::Error>,
+	> + Send;
+	fn plain_watch(
+		&self,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<::bifrostlink::Stream<super::workspace_rpc::plain_watch::Response, self::plain_watch::Error>, self::plain_watch::Error>,
+	> + Send;
+	fn plain_coll(
+		&self,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<::bifrostlink::Stream<::bifrostlink::CollectionFrame<super::workspace_rpc::plain_coll::StreamKey, super::workspace_rpc::plain_coll::Response>, self::plain_coll::Error>, self::plain_coll::Error>,
+	> + Send;
+
+	fn on_release(&self) {}
+
+	fn resume_id(&self) -> ::core::option::Option<::std::vec::Vec<u8>> {
+		::core::option::Option::None
+	}
+}
+
+struct __Server<S>(::std::sync::Arc<S>);
+
+impl<S: Server> ::bifrostlink::pds::DynCapServer for __Server<S> {
+	fn interface_id(&self) -> u32 {
+		INTERFACE_ID
+	}
+
+	fn interface_name(&self) -> &'static str {
+		INTERFACE_NAME
+	}
+
+	fn on_release(&self) {
+		self.0.on_release();
+	}
+
+	fn is_resumable(&self) -> bool {
+		true
+	}
+
+	fn resume_id(&self) -> ::core::option::Option<::std::vec::Vec<u8>> {
+		self.0.resume_id()
+	}
+
+	fn method_flags(&self, method: u32) -> ::core::option::Option<::bifrostlink::pds::CapMethodFlags> {
+		match method {
+			method::ENV => ::core::option::Option::Some(::bifrostlink::pds::CapMethodFlags::Request { cancel: true, bulk: false }),
+			method::AGENTS => ::core::option::Option::Some(::bifrostlink::pds::CapMethodFlags::Request { cancel: true, bulk: false }),
+			method::BUILD_LOG => ::core::option::Option::Some(::bifrostlink::pds::CapMethodFlags::Request { cancel: true, bulk: false }),
+			method::OT => ::core::option::Option::Some(::bifrostlink::pds::CapMethodFlags::Request { cancel: true, bulk: false }),
+			method::TERM => ::core::option::Option::Some(::bifrostlink::pds::CapMethodFlags::Request { cancel: true, bulk: false }),
+			method::PLAIN_WATCH => ::core::option::Option::Some(::bifrostlink::pds::CapMethodFlags::Request { cancel: true, bulk: false }),
+			method::PLAIN_COLL => ::core::option::Option::Some(::bifrostlink::pds::CapMethodFlags::Request { cancel: true, bulk: false }),
+			_ => ::core::option::Option::None,
+		}
+	}
+
+	fn dispatch_request(
+		&self,
+		method: u32,
+		__call: ::bifrostlink::pds::DynCall,
+	) -> ::bifrostlink::pds::BoxFuture<
+		'static,
+		::core::result::Result<
+			::bifrostlink::pds::Encoded,
+			::bifrostlink::pds::HandlerError,
+		>,
+	> {
+		let __this = self.0.clone();
+		match method {
+			method::ENV => ::std::boxed::Box::pin(async move {
+				let super::workspace_rpc::env::Request {} = __call.decode((|__i| super::workspace_rpc::env::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+				let __response = __this.env().await.map_err(self::env::Error::__into_wire)?;
+				let __response = __response.__with_default_overflow(::bifrostlink::Overflow::Conflate);
+				let __stream_handle = __response.__into_server_handle(|__v, __output| (|__v, __o| super::workspace_rpc::env::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__v, __output), self::env::Error::__into_wire);
+				__call.encode_promise(
+					|__output| ::bifrostlink::pds::cap::serialize(&__stream_handle, __output),
+					|__caps| {
+						__caps.push((::std::vec![], __stream_handle.clone()));
+					},
+				)
+			}),
+			method::AGENTS => ::std::boxed::Box::pin(async move {
+				let super::workspace_rpc::agents::Request {} = __call.decode((|__i| super::workspace_rpc::agents::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+				let __response = __this.agents().await.map_err(self::agents::Error::__into_wire)?;
+				let __response = __response.__with_collection_compact(128usize);
+				let __stream_handle = __response.__into_server_handle(|__v, __output| ::bifrostlink::pds::collection::serialize_frame(
+					__v,
+					__output,
+					|__k, __output| (|__v, __o| super::workspace_rpc::agents::stream_key::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__k, __output),
+					|__val, __output| (|__v, __o| super::workspace_rpc::agents::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__val, __output),
+				), self::agents::Error::__into_wire);
+				__call.encode_promise(
+					|__output| ::bifrostlink::pds::cap::serialize(&__stream_handle, __output),
+					|__caps| {
+						__caps.push((::std::vec![], __stream_handle.clone()));
+					},
+				)
+			}),
+			method::BUILD_LOG => ::std::boxed::Box::pin(async move {
+				let (__after, super::workspace_rpc::build_log::Request { build: __0 }) = __call.decode(|__input| {
+					let __after = ::bifrostlink::pds::decode_opt_cursor(__input, |__input| (|__i| super::workspace_rpc::build_log::stream_cursor::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input))?;
+					let __req = (|__i| super::workspace_rpc::build_log::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)?;
+					::bifrostlink::pds::LinkResult::<_>::Ok((__after, __req))
+				})?;
+				let __response = __this.build_log(__after, __0).await.map_err(self::build_log::Error::__into_wire)?;
+				let __response = __response.__with_default_overflow(::bifrostlink::Overflow::Block);
+				let __response = __response.__with_cursor_encoder(|__c, __output| (|__v, __o| super::workspace_rpc::build_log::stream_cursor::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__c, __output));
+				let __stream_handle = __response.__into_server_handle(|__v, __output| {
+					(|__v, __o| super::workspace_rpc::build_log::stream_cursor::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__v.0, __output)?;
+					(|__v, __o| super::workspace_rpc::build_log::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__v.1, __output)
+				}, self::build_log::Error::__into_wire);
+				__call.encode_promise(
+					|__output| ::bifrostlink::pds::cap::serialize(&__stream_handle, __output),
+					|__caps| {
+						__caps.push((::std::vec![], __stream_handle.clone()));
+					},
+				)
+			}),
+			method::OT => ::std::boxed::Box::pin(async move {
+				let (__after, super::workspace_rpc::ot::Request {}) = __call.decode(|__input| {
+					let __after = ::bifrostlink::pds::decode_opt_cursor(__input, |__input| (|__i| super::workspace_rpc::ot::stream_cursor::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input))?;
+					let __req = (|__i| super::workspace_rpc::ot::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)?;
+					::bifrostlink::pds::LinkResult::<_>::Ok((__after, __req))
+				})?;
+				let __response = __this.ot(__after).await.map_err(self::ot::Error::__into_wire)?;
+				let __response = __response.__with_default_overflow(::bifrostlink::Overflow::Lag(256usize));
+				let __response = __response.__with_cursor_encoder(|__c, __output| (|__v, __o| super::workspace_rpc::ot::stream_cursor::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__c, __output));
+				let __stream_handle = __response.__into_server_handle(|__v, __output| {
+					(|__v, __o| super::workspace_rpc::ot::stream_cursor::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__v.0, __output)?;
+					(|__v, __o| super::workspace_rpc::ot::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__v.1, __output)
+				}, self::ot::Error::__into_wire);
+				__call.encode_promise(
+					|__output| ::bifrostlink::pds::cap::serialize(&__stream_handle, __output),
+					|__caps| {
+						__caps.push((::std::vec![], __stream_handle.clone()));
+					},
+				)
+			}),
+			method::TERM => ::std::boxed::Box::pin(async move {
+				let (__after, super::workspace_rpc::term::Request {}) = __call.decode(|__input| {
+					let __after = ::bifrostlink::pds::decode_opt_cursor(__input, |__input| (|__i| super::workspace_rpc::term::stream_cursor::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input))?;
+					let __req = (|__i| super::workspace_rpc::term::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)?;
+					::bifrostlink::pds::LinkResult::<_>::Ok((__after, __req))
+				})?;
+				let __response = __this.term(__after).await.map_err(self::term::Error::__into_wire)?;
+				let __response = __response.__with_coalesce(65536usize);
+				let __response = __response.__with_cursor_encoder(|__c, __output| (|__v, __o| super::workspace_rpc::term::stream_cursor::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__c, __output));
+				let __stream_handle = __response.__into_server_handle(|__v, __output| {
+					(|__v, __o| super::workspace_rpc::term::stream_cursor::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__v.0, __output)?;
+					(|__v, __o| super::workspace_rpc::term::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__v.1, __output)
+				}, self::term::Error::__into_wire);
+				__call.encode_promise(
+					|__output| ::bifrostlink::pds::cap::serialize(&__stream_handle, __output),
+					|__caps| {
+						__caps.push((::std::vec![], __stream_handle.clone()));
+					},
+				)
+			}),
+			method::PLAIN_WATCH => ::std::boxed::Box::pin(async move {
+				let super::workspace_rpc::plain_watch::Request {} = __call.decode((|__i| super::workspace_rpc::plain_watch::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+				let __response = __this.plain_watch().await.map_err(self::plain_watch::Error::__into_wire)?;
+				let __response = __response.__with_default_overflow(::bifrostlink::Overflow::Conflate);
+				let __stream_handle = __response.__into_server_handle(|__v, __output| (|__v, __o| super::workspace_rpc::plain_watch::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__v, __output), self::plain_watch::Error::__into_wire);
+				__call.encode_promise(
+					|__output| ::bifrostlink::pds::cap::serialize(&__stream_handle, __output),
+					|__caps| {
+						__caps.push((::std::vec![], __stream_handle.clone()));
+					},
+				)
+			}),
+			method::PLAIN_COLL => ::std::boxed::Box::pin(async move {
+				let super::workspace_rpc::plain_coll::Request {} = __call.decode((|__i| super::workspace_rpc::plain_coll::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+				let __response = __this.plain_coll().await.map_err(self::plain_coll::Error::__into_wire)?;
+				let __response = __response.__with_collection_compact(::bifrostlink::DEFAULT_COMPACT_MAX);
+				let __stream_handle = __response.__into_server_handle(|__v, __output| ::bifrostlink::pds::collection::serialize_frame(
+					__v,
+					__output,
+					|__k, __output| (|__v, __o| super::workspace_rpc::plain_coll::stream_key::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__k, __output),
+					|__val, __output| (|__v, __o| super::workspace_rpc::plain_coll::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__val, __output),
+				), self::plain_coll::Error::__into_wire);
+				__call.encode_promise(
+					|__output| ::bifrostlink::pds::cap::serialize(&__stream_handle, __output),
+					|__caps| {
+						__caps.push((::std::vec![], __stream_handle.clone()));
+					},
+				)
+			}),
+			_ => ::std::boxed::Box::pin(async {
+				::core::result::Result::Err(::bifrostlink::pds::HandlerError::Rpc(
+					::bifrostlink::RpcError::UnknownMethod,
+				))
+			}),
+		}
+	}
+
+	fn dispatch_notification(
+		&self,
+		method: u32,
+		__call: ::bifrostlink::pds::DynCall,
+	) -> ::bifrostlink::pds::BoxFuture<'static, ()> {
+		let __this = self.0.clone();
+		match method {
+			_ => ::std::boxed::Box::pin(async {}),
+		}
+	}
+}
+
+#[derive(Clone, Debug)]
+pub struct Client {
+	handle: ::bifrostlink::CapHandle,
+	stream_window: u32,
+}
+
+impl Client {
+	pub fn new<S: Server>(server: S) -> Self {
+		Self::from_arc(::std::sync::Arc::new(server))
+	}
+
+	pub fn from_arc<S: Server>(server: ::std::sync::Arc<S>) -> Self {
+		let concrete: ::std::sync::Arc<dyn ::core::any::Any + Send + Sync> = server.clone();
+		let dyn_server: ::std::sync::Arc<dyn ::bifrostlink::pds::DynCapServer> =
+			::std::sync::Arc::new(__Server(server));
+		Self {
+			handle: ::bifrostlink::CapHandle::__local(dyn_server, concrete),
+			stream_window: ::bifrostlink::DEFAULT_STREAM_WINDOW,
+		}
+	}
+
+	pub fn controlled<S: Server>(server: S) -> (Self, ::bifrostlink::CapControl<Error>) {
+		Self::controlled_arc(::std::sync::Arc::new(server))
+	}
+
+	pub fn controlled_arc<S: Server>(
+		server: ::std::sync::Arc<S>,
+	) -> (Self, ::bifrostlink::CapControl<Error>) {
+		let concrete: ::std::sync::Arc<dyn ::core::any::Any + Send + Sync> = server.clone();
+		let dyn_server: ::std::sync::Arc<dyn ::bifrostlink::pds::DynCapServer> =
+			::std::sync::Arc::new(__Server(server));
+		let (handle, raw_ctrl) =
+			::bifrostlink::CapHandle::__local_controlled(dyn_server, concrete);
+		(
+			Self {
+				handle,
+				stream_window: ::bifrostlink::DEFAULT_STREAM_WINDOW,
+			},
+			::bifrostlink::CapControl::__new(raw_ctrl, Error::__into_wire),
+		)
+	}
+
+	pub fn as_local<S: ::core::any::Any + Send + Sync + 'static>(
+		&self,
+	) -> ::core::option::Option<::std::sync::Arc<S>> {
+		self.handle.as_local::<S>()
+	}
+
+	pub fn with_stream_window(mut self, window: u32) -> Self {
+		self.stream_window = window.max(1);
+		self
+	}
+
+	pub fn resume_id(&self) -> ::core::option::Option<::bifrostlink::pds::Bytes> {
+		self.handle.resume_id()
+	}
+
+	pub async fn resume<C: ::bifrostlink::Config>(
+		remote: &::bifrostlink::Remote<C>,
+		resume_id: impl ::core::convert::Into<::bifrostlink::pds::Bytes>,
+	) -> ::core::result::Result<Self, Error> {
+		let handle = remote
+			.__resume_cap(INTERFACE_ID, resume_id.into(), Error::__from_thrown)
+			.await?;
+		::core::result::Result::Ok(Self::__from_handle(handle))
+	}
+
+	pub fn register_resume<C, F, Fut>(rpc: &::bifrostlink::Rpc<C>, handler: F)
+	where
+		C: ::bifrostlink::Config,
+		F: Fn(C::Address, ::bifrostlink::pds::Bytes) -> Fut + Send + Sync + 'static,
+		Fut: ::core::future::Future<Output = ::core::result::Result<Self, Error>> + Send + 'static,
+	{
+		rpc.__register_resume_cap(INTERFACE_ID, move |__from, __resume_id| {
+			let __fut = handler(__from, __resume_id);
+			::std::boxed::Box::pin(async move {
+				match __fut.await {
+					::core::result::Result::Ok(__client) => {
+						::core::result::Result::Ok(__client.__handle().clone())
+					}
+					::core::result::Result::Err(__e) => {
+						::core::result::Result::Err(__e.__into_wire())
+					}
+				}
+			})
+		});
+	}
+
+	#[doc(hidden)]
+	pub fn __from_handle(handle: ::bifrostlink::CapHandle) -> Self {
+		Self {
+			handle,
+			stream_window: ::bifrostlink::DEFAULT_STREAM_WINDOW,
+		}
+	}
+
+	#[doc(hidden)]
+	pub fn __handle(&self) -> &::bifrostlink::CapHandle {
+		&self.handle
+	}
+
+	pub fn env(
+		&self,
+	) -> ::bifrostlink::WatchStream<super::workspace_rpc::env::Response, self::env::Error> {
+		let __request = super::workspace_rpc::env::Request {};
+		let __target = self.handle.clone();
+		let __waiter = __target.__reconnect_waiter();
+		::bifrostlink::WatchStream::__resumable(
+			__waiter,
+			1u32,
+			move |__win| __target.__request_stream_cap(
+				method::ENV,
+				__win,
+				|__output| (|__v, __o| super::workspace_rpc::env::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output),
+				|__input| (|__i| super::workspace_rpc::env::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+				self::env::Error::__from_thrown,
+			),
+			self::env::Error::__from_thrown,
+		)
+	}
+
+	pub fn agents(
+		&self,
+	) -> ::bifrostlink::CollectionStream<super::workspace_rpc::agents::StreamKey, super::workspace_rpc::agents::Response, self::agents::Error> {
+		let __request = super::workspace_rpc::agents::Request {};
+		let __target = self.handle.clone();
+		let __waiter = __target.__reconnect_waiter();
+		::bifrostlink::CollectionStream::__resumable(
+			__waiter,
+			16u32,
+			move |__win| __target.__request_stream_cap(
+				method::AGENTS,
+				__win,
+				|__output| (|__v, __o| super::workspace_rpc::agents::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output),
+				|__input| ::bifrostlink::pds::collection::deserialize_frame(
+					__input,
+					|__input| (|__i| super::workspace_rpc::agents::stream_key::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+					|__input| (|__i| super::workspace_rpc::agents::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+				),
+				self::agents::Error::__from_thrown,
+			),
+			self::agents::Error::__from_thrown,
+		)
+	}
+
+	pub fn build_log(
+		&self,
+		build: super::super::U8,
+	) -> ::bifrostlink::ResumableStream<super::workspace_rpc::build_log::Response, super::workspace_rpc::build_log::StreamCursor, self::build_log::Error> {
+		let __request = super::workspace_rpc::build_log::Request { build };
+		let __target = self.handle.clone();
+		let __waiter = __target.__reconnect_waiter();
+		::bifrostlink::ResumableStream::__new(
+			__waiter,
+			self.stream_window,
+			move |__after, __win| __target.__request_stream_cap(
+				method::BUILD_LOG,
+				__win,
+				|__output| {
+					::bifrostlink::pds::encode_opt_cursor(__after, __output, |__c, __o| (|__v, __o| super::workspace_rpc::build_log::stream_cursor::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__c, __o))?;
+					(|__v, __o| super::workspace_rpc::build_log::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output)
+				},
+				|__input| {
+					let __c = (|__i| super::workspace_rpc::build_log::stream_cursor::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)?;
+					let __v = (|__i| super::workspace_rpc::build_log::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)?;
+					::core::result::Result::Ok((__c, __v))
+				},
+				self::build_log::Error::__from_thrown,
+			),
+			|__bytes| ::bifrostlink::pds::decode_cursor(__bytes, |__input| (|__i| super::workspace_rpc::build_log::stream_cursor::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)),
+			self::build_log::Error::__from_thrown,
+		)
+	}
+
+	pub fn ot(
+		&self,
+	) -> ::bifrostlink::ResumableStream<super::workspace_rpc::ot::Response, super::workspace_rpc::ot::StreamCursor, self::ot::Error> {
+		let __request = super::workspace_rpc::ot::Request {};
+		let __target = self.handle.clone();
+		let __waiter = __target.__reconnect_waiter();
+		::bifrostlink::ResumableStream::__new(
+			__waiter,
+			32u32,
+			move |__after, __win| __target.__request_stream_cap(
+				method::OT,
+				__win,
+				|__output| {
+					::bifrostlink::pds::encode_opt_cursor(__after, __output, |__c, __o| (|__v, __o| super::workspace_rpc::ot::stream_cursor::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__c, __o))?;
+					(|__v, __o| super::workspace_rpc::ot::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output)
+				},
+				|__input| {
+					let __c = (|__i| super::workspace_rpc::ot::stream_cursor::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)?;
+					let __v = (|__i| super::workspace_rpc::ot::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)?;
+					::core::result::Result::Ok((__c, __v))
+				},
+				self::ot::Error::__from_thrown,
+			),
+			|__bytes| ::bifrostlink::pds::decode_cursor(__bytes, |__input| (|__i| super::workspace_rpc::ot::stream_cursor::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)),
+			self::ot::Error::__from_thrown,
+		)
+	}
+
+	pub fn term(
+		&self,
+	) -> ::bifrostlink::ResumableStream<super::workspace_rpc::term::Response, super::workspace_rpc::term::StreamCursor, self::term::Error> {
+		let __request = super::workspace_rpc::term::Request {};
+		let __target = self.handle.clone();
+		let __waiter = __target.__reconnect_waiter();
+		::bifrostlink::ResumableStream::__new(
+			__waiter,
+			self.stream_window,
+			move |__after, __win| __target.__request_stream_cap(
+				method::TERM,
+				__win,
+				|__output| {
+					::bifrostlink::pds::encode_opt_cursor(__after, __output, |__c, __o| (|__v, __o| super::workspace_rpc::term::stream_cursor::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__c, __o))?;
+					(|__v, __o| super::workspace_rpc::term::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output)
+				},
+				|__input| {
+					let __c = (|__i| super::workspace_rpc::term::stream_cursor::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)?;
+					let __v = (|__i| super::workspace_rpc::term::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)?;
+					::core::result::Result::Ok((__c, __v))
+				},
+				self::term::Error::__from_thrown,
+			),
+			|__bytes| ::bifrostlink::pds::decode_cursor(__bytes, |__input| (|__i| super::workspace_rpc::term::stream_cursor::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)),
+			self::term::Error::__from_thrown,
+		)
+	}
+
+	pub fn plain_watch(
+		&self,
+	) -> ::bifrostlink::WatchStream<super::workspace_rpc::plain_watch::Response, self::plain_watch::Error> {
+		let __request = super::workspace_rpc::plain_watch::Request {};
+		::bifrostlink::WatchStream::__from_stream(self.handle.__request_stream_cap(
+			method::PLAIN_WATCH,
+			1u32,
+			|__output| (|__v, __o| super::workspace_rpc::plain_watch::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output),
+			|__input| (|__i| super::workspace_rpc::plain_watch::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+			self::plain_watch::Error::__from_thrown,
+		))
+	}
+
+	pub fn plain_coll(
+		&self,
+	) -> ::bifrostlink::CollectionStream<super::workspace_rpc::plain_coll::StreamKey, super::workspace_rpc::plain_coll::Response, self::plain_coll::Error> {
+		let __request = super::workspace_rpc::plain_coll::Request {};
+		::bifrostlink::CollectionStream::__from_stream(self.handle.__request_stream_cap(
+			method::PLAIN_COLL,
+			self.stream_window,
+			|__output| (|__v, __o| super::workspace_rpc::plain_coll::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output),
+			|__input| ::bifrostlink::pds::collection::deserialize_frame(
+				__input,
+				|__input| (|__i| super::workspace_rpc::plain_coll::stream_key::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+				|__input| (|__i| super::workspace_rpc::plain_coll::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+			),
+			self::plain_coll::Error::__from_thrown,
+		))
+	}
+}

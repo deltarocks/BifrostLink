@@ -1,0 +1,36 @@
+import("specializer:bytes", u8, u16be, i32be, bool);
+import("specializer:protodef", pstring, option, container);
+import("specializer:bifrostlink", resource);
+
+@scalar u64 @encoding bytes::varint64
+def_native(varint);
+
+namespace(remowt) {
+	def(ShellId) { export; } => varint;
+
+	def(TunnelAddr) => container {
+		field(host) => pstring(Count: varint);
+		field(port) => u16be;
+	};
+
+	service(Pty) {
+
+		request(open_shell, id: 1, cancel: true) {
+			field(tunnel) => TunnelAddr;
+			field(term) => pstring(Count: varint);
+			field(cols) => u16be;
+			field(rows) => u16be;
+		} => ShellId;
+
+		request(resize, id: 2) {
+			field(id) => ShellId;
+			field(cols) => u16be;
+			field(rows) => u16be;
+		};
+
+		notification(exited, id: 3, blocking: true) {
+			field(id) => ShellId;
+			field(code) => i32be;
+		};
+	};
+};

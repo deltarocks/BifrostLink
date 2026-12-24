@@ -1,0 +1,84 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: "out[&PathBuf::from(\"S/service.ts\")]"
+---
+import * as pds$protocol$error from "../error.ts";
+import * as pds$S$a$Request from "./a/Request.ts";
+import * as pds$S$a$Response from "./a/Response.ts";
+import * as pds$S$b$Request from "./b/Request.ts";
+import type { Call, Remote, Rpc } from "../../pds.ts";
+
+export const SERVICE_NAME = "S";
+export const SERVICE_ID = 0x164a93c6;
+
+export type Error = pds$protocol$error.Error;
+export const ERROR_DECODERS = pds$protocol$error.ERROR_DECODERS;
+export const ERROR_ENCODERS = pds$protocol$error.ERROR_ENCODERS;
+export const isError = pds$protocol$error.isError;
+
+export const method = {
+	a: 1,
+	b: 2,
+} as const;
+
+export interface Server<A> {
+	a(
+		from: A,
+		request: pds$S$a$Request.Ty,
+		signal: AbortSignal,
+	): Promise<pds$S$a$Response.Ty> | pds$S$a$Response.Ty;
+	b(from: A, request: pds$S$b$Request.Ty): Promise<void> | void;
+}
+
+export function register_endpoints<A>(server: Server<A>, rpc: Rpc<A>): void {
+	rpc.registerService(SERVICE_ID, SERVICE_NAME);
+	rpc.registerRequest(
+		SERVICE_ID,
+		method.a,
+		false,
+		ERROR_ENCODERS,
+		async (from: A, call: Call<A>, signal: AbortSignal) => {
+			const request = call.decode(pds$S$a$Request.deserialize);
+			const response = await server.a(from, request, signal);
+			return call.encode((output) =>
+				pds$S$a$Response.serialize(response, output)
+			);
+		},
+	);
+	rpc.registerNotification(
+		SERVICE_ID,
+		method.b,
+		false,
+		async (from: A, call: Call<A>) => {
+			const request = call.decode(pds$S$b$Request.deserialize);
+			await server.b(from, request);
+		},
+	);
+}
+
+export class Client<A> {
+	constructor(readonly remote: Remote<A>) {}
+
+	withStreamWindow(window: number): Client<A> {
+		return new Client(this.remote.withStreamWindow(window));
+	}
+
+	a(signal?: AbortSignal): Promise<pds$S$a$Response.Ty> {
+		return this.remote.request(
+			SERVICE_ID,
+			method.a,
+			(output) => pds$S$a$Request.serialize({}, output),
+			pds$S$a$Response.deserialize,
+			ERROR_DECODERS,
+			signal,
+		);
+	}
+
+	b(): void {
+		this.remote.notify(
+			SERVICE_ID,
+			method.b,
+			(output) => pds$S$b$Request.serialize({}, output),
+		);
+	}
+}

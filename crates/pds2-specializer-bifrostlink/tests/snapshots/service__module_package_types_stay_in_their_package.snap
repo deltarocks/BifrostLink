@@ -1,0 +1,9 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: "format!(\"[direct]\\n{direct_err:#}\\n\\n[through_root]\\n{indirect_err:#}\")"
+---
+[direct]
+other_Outer uses link_Inner of module package link, which only that package can use
+
+[through_root]
+other_Outer uses Middle of module package link, which only that package can use

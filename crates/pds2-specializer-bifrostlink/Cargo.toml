@@ -1,0 +1,18 @@
+[package]
+name = "pds2-specializer-bifrostlink"
+version = "0.3.4"
+edition.workspace = true
+license.workspace = true
+description = "PDS2 specializer for bifrostlink"
+
+[dependencies]
+anyhow.workspace = true
+genco.workspace = true
+pds2-core.workspace = true
+pds2-specializer-bytes.workspace = true
+pds2-specializer-protodef.workspace = true
+sha3.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+pds2-specializer-generic.workspace = true

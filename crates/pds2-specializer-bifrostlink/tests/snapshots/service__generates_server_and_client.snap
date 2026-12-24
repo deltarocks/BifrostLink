@@ -1,0 +1,208 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: "out[&PathBuf::from(\"remowt/pty/mod.rs\")]"
+---
+pub mod exited;
+pub mod open_shell;
+pub mod resize;
+
+pub const SERVICE_NAME: &str = "remowt::Pty";
+pub const SERVICE_ID: u32 = 0xd6496871;
+
+pub type Error = super::Error;
+
+pub mod method {
+	pub const OPEN_SHELL: u32 = 1;
+	pub const RESIZE: u32 = 2;
+	pub const EXITED: u32 = 3;
+}
+
+pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
+	fn open_shell(
+		&self,
+		from: C::Address,
+		tunnel: super::TunnelAddr,
+		term: String,
+		cols: super::super::U16be,
+		rows: super::super::U16be,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<self::open_shell::Response, self::open_shell::Error>,
+	> + Send;
+	fn resize(
+		&self,
+		from: C::Address,
+		id: super::ShellId,
+		cols: super::super::U16be,
+		rows: super::super::U16be,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<(), self::resize::Error>,
+	> + Send;
+	fn exited(
+		&self,
+		from: C::Address,
+		id: super::ShellId,
+		code: super::super::I32be,
+	) -> impl ::core::future::Future<Output = ()> + Send;
+
+	fn register_endpoints(self, rpc: &::bifrostlink::Rpc<C>)
+	where
+		Self: Sized,
+	{
+		let __this = ::std::sync::Arc::new(self);
+		rpc.__register_service(SERVICE_ID, SERVICE_NAME);
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::OPEN_SHELL,
+				true,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::open_shell::Request {
+							tunnel: __0,
+							term: __1,
+							cols: __2,
+							rows: __3,
+						} = __call.decode((|__i| self::open_shell::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						let __response = __this.open_shell(__from, __0, __1, __2, __3).await.map_err(self::open_shell::Error::__into_wire)?;
+						__call.encode(|__output| {
+							(|__v, __o| self::open_shell::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__response, __output)
+						})
+					}
+				},
+			);
+		}
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::RESIZE,
+				false,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::resize::Request {
+							id: __0,
+							cols: __1,
+							rows: __2,
+						} = __call.decode((|__i| self::resize::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						__this.resize(__from, __0, __1, __2).await.map_err(self::resize::Error::__into_wire)?;
+						__call.encode(|_| ::core::result::Result::Ok(()))
+					}
+				},
+			);
+		}
+		{
+			let __this = __this.clone();
+			rpc.__register_notification(
+				SERVICE_ID,
+				method::EXITED,
+				true,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let ::core::result::Result::Ok(self::exited::Request {
+							id: __0,
+							code: __1,
+						}) = __call.decode((|__i| self::exited::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))
+						else {
+							return;
+						};
+						__this.exited(__from, __0, __1).await
+					}
+				},
+			);
+		}
+	}
+}
+
+pub struct Client<C: ::bifrostlink::Config> {
+	remote: ::bifrostlink::Remote<C>,
+}
+
+impl<C: ::bifrostlink::Config> ::core::clone::Clone for Client<C> {
+	fn clone(&self) -> Self {
+		Self {
+			remote: self.remote.clone(),
+		}
+	}
+}
+
+impl<C: ::bifrostlink::Config> ::core::convert::From<::bifrostlink::Remote<C>> for Client<C> {
+	fn from(remote: ::bifrostlink::Remote<C>) -> Self {
+		Self { remote }
+	}
+}
+
+impl<C: ::bifrostlink::Config> Client<C> {
+	pub fn new(remote: ::bifrostlink::Remote<C>) -> Self {
+		Self { remote }
+	}
+
+	pub fn with_stream_window(self, window: u32) -> Self {
+		Self {
+			remote: self.remote.with_stream_window(window),
+		}
+	}
+
+	pub async fn open_shell(
+		&self,
+		tunnel: super::TunnelAddr,
+		term: String,
+		cols: super::super::U16be,
+		rows: super::super::U16be,
+	) -> ::core::result::Result<self::open_shell::Response, self::open_shell::Error> {
+		let __request = self::open_shell::Request {
+			tunnel,
+			term,
+			cols,
+			rows,
+		};
+		self.remote
+			.__request(
+				SERVICE_ID,
+				method::OPEN_SHELL,
+				|__output| {
+					(|__v, __o| self::open_shell::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output)
+				},
+				|__input| {
+					(|__i| self::open_shell::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)
+				},
+				self::open_shell::Error::__from_thrown,
+			)
+			.await
+	}
+
+	pub async fn resize(
+		&self,
+		id: super::ShellId,
+		cols: super::super::U16be,
+		rows: super::super::U16be,
+	) -> ::core::result::Result<(), self::resize::Error> {
+		let __request = self::resize::Request { id, cols, rows };
+		self.remote
+			.__request(
+				SERVICE_ID,
+				method::RESIZE,
+				|__output| {
+					(|__v, __o| self::resize::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output)
+				},
+				|_| ::core::result::Result::Ok(()),
+				self::resize::Error::__from_thrown,
+			)
+			.await
+	}
+
+	pub fn exited(
+		&self,
+		id: super::ShellId,
+		code: super::super::I32be,
+	) -> ::core::result::Result<(), ::bifrostlink::RpcError> {
+		let __request = self::exited::Request { id, code };
+		self.remote
+			.__notify(SERVICE_ID, method::EXITED, |__output| {
+				(|__v, __o| self::exited::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output)
+			})
+	}
+}

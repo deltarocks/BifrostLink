@@ -1,0 +1,15 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: errors
+---
+[resume_on_service]
+schema.pds: lowering custom definitions: in `service(S)`: `resume` is only valid on an `interface`, not a `service`
+
+[iterator_resume_missing_cursor]
+schema.pds: lowering custom definitions: in `service(S)`: in the response of `request a`: `iterator` requires a cursor type: `iterator(resume: CursorType)` (use `watch(resume)` or `collection(..., resume)` for cursorless resume)
+
+[reserved_after_field]
+generating `service` definitions: service S: method a: a: a cursor-resumable request field can't be named `after`
+
+[watch_in_error]
+generating `service` definitions: error Bad cannot contain `watch`

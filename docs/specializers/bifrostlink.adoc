@@ -1,0 +1,118 @@
+= bifrostlink
+:order: 7
+
+`pds2-specializer-bifrostlink` describes RPC services of
+https://github.com/CertainLach/BifrostLink[bifrostlink]:
+
+[source,pds]
+----
+namespace(remowt) {
+    service(Pty) {
+        request(open_shell, id: 1, cancel: true) {
+            field(tunnel) => TunnelAddr;
+            field(term) => pstring(Count: varint);
+        } => ShellId;
+        notification(exited, id: 3, blocking: true) {
+            field(id) => ShellId;
+        };
+    };
+};
+----
+
+The messages and errors of a service are roots of `rust::shared` and
+`ts::default` with the codec `bytes`, the forms the bifrostlink runtimes read,
+so a schema of services needs no `output` block.
+
+A `request` answers with the type after `=>` (nothing for none), a
+`notification` never answers. The block of either holds the fields of a
+protodef `container`, so the schema declares or imports `container`. Every method needs an
+`id`, unique within its service: it is sent as a varint after the service id,
+the first 4 bytes (big endian) of the SHA3-256 of the service's full name
+(`remowt::Pty`). Two services of one schema with the same id fail to generate.
+`cancel: true` lets the caller abort a running request, `blocking: true` makes
+the receiver handle the notification before reading further messages.
+
+Each method becomes a namespace with the types `Request` and, when it answers,
+`Response`, so a method body has to qualify its own types named `Request` or
+`Response`. A service in a package written with `--module` keeps these types
+and its code in that module, so only the crate hosting it needs bifrostlink.
+The service's `mod.rs` then holds:
+
+[cols="1,3"]
+|===
+| Item | Is
+
+| `SERVICE_NAME`, `SERVICE_ID` | the full name and its id
+| `method::OPEN_SHELL` | each method's id
+| `Server<C>` | a trait with a method per request and notification, taking the sender and the request's fields; `register_endpoints(self, &rpc)` serves it
+| `Client<C>` | built from a `Remote<C>`, sends requests and notifications
+|===
+
+Generated code expects the crate to provide `pds` as bifrostlink's runtime
+(`pub mod pds { pub use bifrostlink::pds::*; }`).
+
+`specializer:bifrostlink` declares `resource`, `pipe` and `result`. `resource => T` is a `bifrostlink::Resource<T>`: a value whose cleanup runs
+where it came from once its receiver drops it. It can't be cloned or compared,
+so every type holding one derives only `Debug`, and views can't include it.
+
+`pipe` is a `bifrostlink::Pipe`: a byte stream offered by the sender and
+connected by the receiver over a transport bifrostlink sets up. It is move-only
+like `resource`.
+
+`result(Ok: T, Err: E)` is a `std::result::Result<T, E>`, sent as a `u8` tag
+(0 for `Ok`, 1 for `Err`) and the value, so a method can answer with an error of
+its own besides the transport error of `Client` calls. It needs the `u8` native.
+
+[#errors]
+== Errors
+
+`error(Name) { ... }`, a definition of `pds2-specializer-bytes`, declares an
+error: a `container` of the fields in its block, which the schema declares or
+imports, that is also a Rust `std::error::Error` and, in TypeScript, has a
+class `Name.Error` to throw and catch. `@display("text {field}")` gives its
+message, `{field:?}` formatting a field with `Debug`; without it the message
+is the name and the fields. It needs no other library: `bifrostlink` adds to
+it what follows.
+
+An error whose block lists other errors, `error(Failure) { nested(Denied);
+nested(Missing); };`, is a parent: it has no fields of its own and is one of
+its nested errors, an `enum Failure { Denied(Denied), Missing(Missing) }`
+converting from each in Rust, and in TypeScript a class the classes of its
+nested errors extend, so `instanceof Failure.Error` catches them all. A nested
+error may itself be a parent. In a `def_native` the same is written
+`error { nested(Denied); nested(Missing); };`, which is what
+`pds2 compile <schema> import-library` writes for a schema's errors: natives
+bound to the types generated for that schema, for other schemas to import.
+
+`throws(A, B as C)` at the top level, in a service or in a request lists the
+errors a request may answer with. A listed error is sent: it is a root like the
+messages, and its TypeScript class extends `BifrostError`. Every error has an
+`ERROR_ID` and an `ERROR_NAME` in Rust.
+
+The `Error` of a protocol, service or request has, besides its listed errors
+and `Rpc`, a `Codec` variant holding the codec error of the schema,
+`BytesError`: what a message of the call failed to encode or decode with.
+The runtime carries it as its own `LinkError`, which generated code converts
+to and from, and the codec error of a schema using `resource`, `pipe`,
+`iterator` or a capability has a `LinkError` variant for the failures of the
+runtime's own encoding.
+
+An error no `throws` lists is thrown by `throw`, see
+xref:generic.adoc[Generic]: its TypeScript class extends `ThrownError` of the
+bytes runtime, and it becomes a variant of the error of every codec that
+reaches the `throw`. With `--crates` such an error is declared outside
+packages, where the codec errors are.
+
+== TypeScript
+
+A service also generates `service.ts` next to its method namespaces, re-exported
+from the namespace `mod.ts`: `SERVICE_NAME`, `SERVICE_ID`, `method` (ids as
+`bigint`), a `Server<A>` interface whose methods take the sender and the whole
+request object (requests also get an `AbortSignal`), `register_endpoints(server,
+rpc)` and a `Client<A>` class. Client methods take the request object, except
+for requests without fields, and requests take an optional `AbortSignal`.
+Generated code imports `Rpc`, `Remote`, `Call`, `Resource`, `Pipe` and the
+`resource`/`pipe` helpers from `pds.ts`, which re-exports
+`@deltarocks/bifrostlink/pds`. `resource => T` is a `Resource<T>`, `pipe` a
+`Pipe`, and `result` is `{ kind: "ok"; value: T } | { kind: "err"; value: E }`.
+

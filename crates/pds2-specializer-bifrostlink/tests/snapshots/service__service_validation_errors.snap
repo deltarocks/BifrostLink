@@ -1,0 +1,39 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: rendered
+---
+[ts_reserved_name]
+generating `service` definitions: service S: method remote: the name `remote` is taken by the generated client
+
+[missing_id]
+schema.pds: lowering custom definitions: in `service(S)`: `request a` needs an explicit `id: <number>`
+
+[duplicate_id]
+schema.pds: lowering custom definitions: in `service(S)`: method id 1 is used by both a and b
+
+[duplicate_name]
+schema.pds: lowering custom definitions: in `service(S)`: method a is defined twice
+
+[notification_response]
+schema.pds: lowering custom definitions: in `service(S)`: notification a has no response
+
+[unused_flag]
+schema.pds: lowering custom definitions: in `service(S)`: in `request a`: unused argument blocking: Item(Item { name: true, args: ItemArgs { unnamed: [], named: {}, order: [], used_unnamed: RefCell { value: {} }, used_named: RefCell { value: {} } }, block: Block { attributes: {}, statements: [], root: false } })
+
+[shadowed_request]
+schema.pds: lowering custom definitions: in `service(S)`: in `request a`: `Request` would refer to the method's own lowered type here, qualify the path
+
+[empty_service]
+schema.pds: lowering custom definitions: in `service(S)`: service S has no methods
+
+[reserved_method_name]
+schema.pds: lowering custom definitions: in `service(S)`: `request method`: the name `method` is taken by the generated id constants
+
+[unknown_statement]
+schema.pds: lowering custom definitions: in `service(S)`: unknown statement `bogus` in a service, expected `request`, `notification`, or `throws`
+
+[reserved_field_from]
+generating `service` definitions: service S: method a: a: a request field can't be named `from`
+
+[service_id_collision]
+generating `service` definitions: services S30568 and S32069 have the same id 0x45fff196

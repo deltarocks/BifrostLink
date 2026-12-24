@@ -1,0 +1,469 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: "snapshot_files(&ts, &[\"demo/Counter.ts\", \"demo/Factory/service.ts\"])"
+---
+=== demo/Counter.ts ===
+import * as pds$demo$Counter__rpc$fork$Request from "./Counter__rpc/fork/Request.ts";
+import * as pds$demo$Counter__rpc$fork$Response from "./Counter__rpc/fork/Response.ts";
+import * as pds$demo$Counter__rpc$inc$Request from "./Counter__rpc/inc/Request.ts";
+import * as pds$demo$Counter__rpc$inc$Response from "./Counter__rpc/inc/Response.ts";
+import * as pds$demo$Counter__rpc$reset$Request from "./Counter__rpc/reset/Request.ts";
+import * as pds$demo$Counter__rpc$ticks$Request from "./Counter__rpc/ticks/Request.ts";
+import * as pds$demo$Counter__rpc$ticks$Response from "./Counter__rpc/ticks/Response.ts";
+import * as pds$protocol$error from "./error.ts";
+import { cap, CapControl, CapHandle, type CapMethodFlags, type CapPromise, type DecodeInput, DEFAULT_STREAM_WINDOW, type DynCall, type DynCapServer, type Encoded, type EncodeOutput, type ErrorEncoder, type Input, type Output, RpcError, Stream, type StreamOptions } from "../../pds.ts";
+
+export const INTERFACE_NAME = "demo::Counter";
+export const INTERFACE_ID = 0xdb7edca7;
+
+export type Error = pds$protocol$error.Error;
+export const ERROR_DECODERS = pds$protocol$error.ERROR_DECODERS;
+export const ERROR_ENCODERS = pds$protocol$error.ERROR_ENCODERS;
+export const isError = pds$protocol$error.isError;
+
+export const method = {
+	inc: 1,
+	fork: 2,
+	ticks: 3,
+	reset: 4,
+} as const;
+
+export interface Server {
+	inc(
+		request: pds$demo$Counter__rpc$inc$Request.Ty,
+		signal: AbortSignal,
+	):
+		| Promise<pds$demo$Counter__rpc$inc$Response.Ty>
+		| pds$demo$Counter__rpc$inc$Response.Ty;
+	fork(
+		request: pds$demo$Counter__rpc$fork$Request.Ty,
+		signal: AbortSignal,
+	):
+		| Promise<pds$demo$Counter__rpc$fork$Response.Ty>
+		| pds$demo$Counter__rpc$fork$Response.Ty;
+	ticks(
+		request: pds$demo$Counter__rpc$ticks$Request.Ty,
+		signal: AbortSignal,
+	):
+		| Promise<Stream<pds$demo$Counter__rpc$ticks$Response.Ty> | AsyncIterable<pds$demo$Counter__rpc$ticks$Response.Ty>>
+		| Stream<pds$demo$Counter__rpc$ticks$Response.Ty> | AsyncIterable<pds$demo$Counter__rpc$ticks$Response.Ty>;
+	reset(request: pds$demo$Counter__rpc$reset$Request.Ty): Promise<void> | void;
+	onRelease?(): void;
+}
+
+export interface Pipeline {
+	inc(
+		request: pds$demo$Counter__rpc$inc$Request.Ty,
+		signal?: AbortSignal,
+	): Promise<pds$demo$Counter__rpc$inc$Response.Ty>;
+	fork(
+		signal?: AbortSignal,
+	): CapPromise<pds$demo$Counter__rpc$fork$Response.Ty> & Pipeline;
+	ticks(
+		request: pds$demo$Counter__rpc$ticks$Request.Ty,
+		options?: StreamOptions,
+	): Stream<pds$demo$Counter__rpc$ticks$Response.Ty>;
+	reset(): void;
+}
+
+function createDynServer(server: Server): DynCapServer {
+	return {
+		interfaceId: INTERFACE_ID,
+		interfaceName: INTERFACE_NAME,
+		onRelease(): void {
+			server.onRelease?.();
+		},
+		methodFlags(id: number): CapMethodFlags | undefined {
+			switch (id) {
+				case method.inc: return { kind: "request", cancel: false, bulk: false };
+				case method.fork: return { kind: "request", cancel: false, bulk: false };
+				case method.ticks: return { kind: "request", cancel: true, bulk: false };
+				case method.reset: return { kind: "notification", blocking: false, bulk: false };
+				default:
+					return undefined;
+			}
+		},
+		errorEncoders(id: number): ReadonlyMap<number, ErrorEncoder> {
+			switch (id) {
+				case method.inc: return ERROR_ENCODERS;
+				case method.fork: return ERROR_ENCODERS;
+				case method.ticks: return ERROR_ENCODERS;
+				default:
+					return ERROR_ENCODERS;
+			}
+		},
+		async dispatchRequest(id: number, call: DynCall, signal: AbortSignal): Promise<Encoded> {
+			switch (id) {
+				case method.inc: {
+					const request = call.decode(pds$demo$Counter__rpc$inc$Request.deserialize);
+					const response = await server.inc(request, signal);
+					return call.encode((output) => pds$demo$Counter__rpc$inc$Response.serialize(response, output));
+				}
+				case method.fork: {
+					const request = call.decode(pds$demo$Counter__rpc$fork$Request.deserialize);
+					const response = await server.fork(request, signal);
+					return call.encodePromise((output) => pds$demo$Counter__rpc$fork$Response.serialize(response, output), (collect) => ((response, collect) => {
+						collect([], response.__handle());
+					})(response, collect));
+				}
+				case method.ticks: {
+					const request = call.decode(pds$demo$Counter__rpc$ticks$Request.deserialize);
+					const __streamAbort = new AbortController();
+					if (signal.aborted) __streamAbort.abort(signal.reason);
+					else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+					const __response = await server.ticks(request, __streamAbort.signal);
+					const __stream = Stream.from(__response);
+					__stream.__linkAbort(__streamAbort);
+					__stream.__withDefaultOverflow({ kind: "block" });
+					const __handle = __stream.__intoServerHandle((item, output) => pds$demo$Counter__rpc$ticks$Response.serialize(item as pds$demo$Counter__rpc$ticks$Response.Ty, output), ERROR_ENCODERS);
+					return call.encodePromise(
+						(output) => cap.serialize(__handle, output),
+						(collect) => collect([], __handle),
+					);
+				}
+				default:
+					throw new RpcError("unknown_method", "unknown method");
+			}
+		},
+		async dispatchNotification(id: number, call: DynCall): Promise<void> {
+			switch (id) {
+				case method.reset: {
+					const request = call.decode(pds$demo$Counter__rpc$reset$Request.deserialize);
+					await server.reset(request);
+					return;
+				}
+				default:
+					return;
+			}
+		},
+	};
+}
+
+export class Client implements Disposable {
+	private readonly handle: CapHandle;
+	private readonly streamWindow: number;
+
+	private constructor(handle: CapHandle, streamWindow: number = DEFAULT_STREAM_WINDOW) {
+		this.handle = handle;
+		this.streamWindow = Math.max(1, streamWindow);
+	}
+
+	static local(server: Server): Client {
+		return new Client(CapHandle.local(createDynServer(server), server));
+	}
+
+	static controlled(server: Server): [Client, CapControl<Error>] {
+		const [handle, rawCtrl] = CapHandle.localControlled(createDynServer(server), server);
+		return [new Client(handle), new CapControl<Error>(rawCtrl, ERROR_ENCODERS)];
+	}
+
+	static __fromHandle(handle: CapHandle): Client {
+		return new Client(handle);
+	}
+
+	__handle(): CapHandle {
+		return this.handle;
+	}
+
+	asLocal<S = Server>(): S | undefined {
+		return this.handle.asLocal<S>();
+	}
+
+	withStreamWindow(window: number): Client {
+		return new Client(this.handle, window);
+	}
+
+	dispose(): void {
+		this.handle.dispose();
+	}
+
+	[Symbol.dispose](): void {
+		this.handle.dispose();
+	}
+
+	inc(
+		request: pds$demo$Counter__rpc$inc$Request.Ty,
+		signal?: AbortSignal,
+	): Promise<pds$demo$Counter__rpc$inc$Response.Ty> {
+		return this.handle.request(
+			method.inc,
+			(output) => pds$demo$Counter__rpc$inc$Request.serialize(request, output),
+			pds$demo$Counter__rpc$inc$Response.deserialize,
+			ERROR_DECODERS,
+			signal,
+		);
+	}
+
+	fork(
+		signal?: AbortSignal,
+	): CapPromise<pds$demo$Counter__rpc$fork$Response.Ty> & Pipeline {
+		const __call = this.handle.requestPipelined(method.fork,
+		(output) => pds$demo$Counter__rpc$fork$Request.serialize({}, output),
+		pds$demo$Counter__rpc$fork$Response.deserialize,
+		ERROR_DECODERS,
+		(__resp, __resolve) => {
+			__resolve([], __resp.__handle());
+		},
+		signal,);
+		return __attachPipeline(__call, __call.__capAt([]));
+	}
+
+	ticks(
+		request: pds$demo$Counter__rpc$ticks$Request.Ty,
+		options?: StreamOptions,
+	): Stream<pds$demo$Counter__rpc$ticks$Response.Ty> {
+		return this.handle.requestStreamCap(
+			method.ticks,
+			this.streamWindow,
+			(output) => pds$demo$Counter__rpc$ticks$Request.serialize(request, output),
+			pds$demo$Counter__rpc$ticks$Response.deserialize,
+			ERROR_DECODERS,
+			options,
+		);
+	}
+
+	reset(): void {
+		this.handle.notify(
+			method.reset,
+			(output) => pds$demo$Counter__rpc$reset$Request.serialize({}, output),
+		);
+	}
+}
+
+export function createClient(server: Server): Client {
+	return Client.local(server);
+}
+
+export function __attachPipeline<T>(
+	promise: CapPromise<T>,
+	handle: CapHandle,
+): CapPromise<T> & Pipeline {
+	const __client = Client.__fromHandle(handle);
+	const __target = promise as CapPromise<T> & Record<string, unknown>;
+	__target.inc = (request: pds$demo$Counter__rpc$inc$Request.Ty, signal?: AbortSignal) => __client.inc(request, signal);
+	__target.fork = (signal?: AbortSignal) => __client.fork(signal);
+	__target.ticks = (request: pds$demo$Counter__rpc$ticks$Request.Ty, options?: StreamOptions) => __client.ticks(request, options);
+	__target.reset = () => __client.reset();
+	return promise as CapPromise<T> & Pipeline;
+}
+
+export type Ty = Client;
+
+export function serialize(_0: Ty, output: Output & EncodeOutput): void {
+	cap.serialize(_0.__handle(), output);
+}
+
+export function deserialize(input: Input & DecodeInput): Ty {
+	return Client.__fromHandle(cap.deserialize(input));
+}
+
+export function size_of(_0: Ty): number {
+	return cap.size_of(_0.__handle());
+}
+
+export {
+	deserialize as deserialize_bytes,
+	serialize as serialize_bytes,
+	size_of as size_of_bytes,
+};
+
+=== demo/Factory/service.ts ===
+import * as pds$demo$Counter from "../Counter.ts";
+import * as pds$protocol$error from "../error.ts";
+import * as pds$demo$Factory$create$Request from "./create/Request.ts";
+import * as pds$demo$Factory$create$Response from "./create/Response.ts";
+import * as pds$demo$Factory$create_pair$Request from "./create_pair/Request.ts";
+import * as pds$demo$Factory$create_pair$Response from "./create_pair/Response.ts";
+import * as pds$demo$Factory$ping$Request from "./ping/Request.ts";
+import * as pds$demo$Factory$ping$Response from "./ping/Response.ts";
+import * as pds$demo$Factory$stream_counters$Request from "./stream_counters/Request.ts";
+import * as pds$demo$Factory$stream_counters$Response from "./stream_counters/Response.ts";
+import { type Call, cap, type CapPromise, type Remote, type Rpc, Stream, type StreamOptions } from "../../../pds.ts";
+
+export const SERVICE_NAME = "demo::Factory";
+export const SERVICE_ID = 0x6c62139d;
+
+export type Error = pds$protocol$error.Error;
+export const ERROR_DECODERS = pds$protocol$error.ERROR_DECODERS;
+export const ERROR_ENCODERS = pds$protocol$error.ERROR_ENCODERS;
+export const isError = pds$protocol$error.isError;
+
+export const method = {
+	ping: 1,
+	create: 2,
+	create_pair: 3,
+	stream_counters: 4,
+} as const;
+
+export interface Server<A> {
+	ping(
+		from: A,
+		request: pds$demo$Factory$ping$Request.Ty,
+		signal: AbortSignal,
+	):
+		| Promise<pds$demo$Factory$ping$Response.Ty>
+		| pds$demo$Factory$ping$Response.Ty;
+	create(
+		from: A,
+		request: pds$demo$Factory$create$Request.Ty,
+		signal: AbortSignal,
+	):
+		| Promise<pds$demo$Factory$create$Response.Ty>
+		| pds$demo$Factory$create$Response.Ty;
+	create_pair(
+		from: A,
+		request: pds$demo$Factory$create_pair$Request.Ty,
+		signal: AbortSignal,
+	):
+		| Promise<pds$demo$Factory$create_pair$Response.Ty>
+		| pds$demo$Factory$create_pair$Response.Ty;
+	stream_counters(
+		from: A,
+		request: pds$demo$Factory$stream_counters$Request.Ty,
+		signal: AbortSignal,
+	):
+		| Promise<Stream<pds$demo$Factory$stream_counters$Response.Ty> | AsyncIterable<pds$demo$Factory$stream_counters$Response.Ty>>
+		| Stream<pds$demo$Factory$stream_counters$Response.Ty> | AsyncIterable<pds$demo$Factory$stream_counters$Response.Ty>;
+}
+
+export function register_endpoints<A>(server: Server<A>, rpc: Rpc<A>): void {
+	rpc.registerService(SERVICE_ID, SERVICE_NAME);
+	rpc.registerRequest(
+		SERVICE_ID,
+		method.ping,
+		false,
+		ERROR_ENCODERS,
+		async (from: A, call: Call<A>, signal: AbortSignal) => {
+			const request = call.decode(pds$demo$Factory$ping$Request.deserialize);
+			const response = await server.ping(from, request, signal);
+			return call.encode((output) =>
+				pds$demo$Factory$ping$Response.serialize(response, output)
+			);
+		},
+	);
+	rpc.registerRequest(
+		SERVICE_ID,
+		method.create,
+		false,
+		ERROR_ENCODERS,
+		async (from: A, call: Call<A>, signal: AbortSignal) => {
+			const request = call.decode(pds$demo$Factory$create$Request.deserialize);
+			const response = await server.create(from, request, signal);
+			return call.encodePromise((output) => pds$demo$Factory$create$Response.serialize(response, output), (collect) => ((response, collect) => {
+				collect([], response.__handle());
+			})(response, collect));
+		},
+	);
+	rpc.registerRequest(
+		SERVICE_ID,
+		method.create_pair,
+		false,
+		ERROR_ENCODERS,
+		async (from: A, call: Call<A>, signal: AbortSignal) => {
+			const request = call.decode(
+				pds$demo$Factory$create_pair$Request.deserialize,
+			);
+			const response = await server.create_pair(from, request, signal);
+			return call.encodePromise((output) => pds$demo$Factory$create_pair$Response.serialize(response, output), (collect) => ((response, collect) => {
+				collect([1], response.first.__handle());
+				collect([2], response.second.__handle());
+			})(response, collect));
+		},
+	);
+	rpc.registerRequest(
+		SERVICE_ID,
+		method.stream_counters,
+		true,
+		ERROR_ENCODERS,
+		async (from: A, call: Call<A>, signal: AbortSignal) => {
+			const request = call.decode(
+				pds$demo$Factory$stream_counters$Request.deserialize,
+			);
+			const __streamAbort = new AbortController();
+			if (signal.aborted) __streamAbort.abort(signal.reason);
+			else signal.addEventListener("abort", () => __streamAbort.abort(signal.reason), { once: true });
+			const __response = await server.stream_counters(
+				from,
+				request,
+				__streamAbort.signal,
+			);
+			const __stream = Stream.from(__response);
+			__stream.__linkAbort(__streamAbort);
+			__stream.__withDefaultOverflow({ kind: "block" });
+			const __handle = __stream.__intoServerHandle((item, output) => pds$demo$Factory$stream_counters$Response.serialize(item as pds$demo$Factory$stream_counters$Response.Ty, output), ERROR_ENCODERS);
+			return call.encodePromise(
+				(output) => cap.serialize(__handle, output),
+				(collect) => collect([], __handle),
+			);
+		},
+	);
+}
+
+export class Client<A> {
+	constructor(readonly remote: Remote<A>) {}
+
+	withStreamWindow(window: number): Client<A> {
+		return new Client(this.remote.withStreamWindow(window));
+	}
+
+	ping(
+		request: pds$demo$Factory$ping$Request.Ty,
+		signal?: AbortSignal,
+	): Promise<pds$demo$Factory$ping$Response.Ty> {
+		return this.remote.request(
+			SERVICE_ID,
+			method.ping,
+			(output) => pds$demo$Factory$ping$Request.serialize(request, output),
+			pds$demo$Factory$ping$Response.deserialize,
+			ERROR_DECODERS,
+			signal,
+		);
+	}
+
+	create(
+		request: pds$demo$Factory$create$Request.Ty,
+		signal?: AbortSignal,
+	): CapPromise<pds$demo$Factory$create$Response.Ty> & pds$demo$Counter.Pipeline {
+		const __call = this.remote.requestPipelined(SERVICE_ID,
+		method.create,
+		(output) => pds$demo$Factory$create$Request.serialize(request, output),
+		pds$demo$Factory$create$Response.deserialize,
+		ERROR_DECODERS,
+		(__resp, __resolve) => {
+			__resolve([], __resp.__handle());
+		},
+		signal,);
+		return pds$demo$Counter.__attachPipeline(__call, __call.__capAt([]));
+	}
+
+	create_pair(
+		signal?: AbortSignal,
+	): CapPromise<pds$demo$Factory$create_pair$Response.Ty> & { readonly first: pds$demo$Counter.Client; readonly second: pds$demo$Counter.Client; } {
+		const __call = this.remote.requestPipelined(SERVICE_ID,
+		method.create_pair,
+		(output) => pds$demo$Factory$create_pair$Request.serialize({}, output),
+		pds$demo$Factory$create_pair$Response.deserialize,
+		ERROR_DECODERS,
+		(__resp, __resolve) => {
+			__resolve([1], __resp.first.__handle());
+			__resolve([2], __resp.second.__handle());
+		},
+		signal,);
+		return Object.assign(__call, {first: pds$demo$Counter.Client.__fromHandle(__call.__capAt([1])),
+		second: pds$demo$Counter.Client.__fromHandle(__call.__capAt([2])),});
+	}
+
+	stream_counters(
+		options?: StreamOptions,
+	): Stream<pds$demo$Factory$stream_counters$Response.Ty> {
+		return this.remote.requestStreamCap(
+			SERVICE_ID,
+			method.stream_counters,
+			this.remote.streamWindow,
+			(output) => pds$demo$Factory$stream_counters$Request.serialize({}, output),
+			pds$demo$Factory$stream_counters$Response.deserialize,
+			ERROR_DECODERS,
+			options,
+		);
+	}
+}

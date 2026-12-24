@@ -1,0 +1,5 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/pipe.rs
+expression: "format!(\"{err:#}\")"
+---
+resolving paths: item Bad: overload of root::pipe: unknown variant "bogus"; expected one of ["duplex", "read", "write"]

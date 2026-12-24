@@ -1,0 +1,21 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: errors
+---
+[non_error_in_throws]
+generating `service` definitions: in service S: `NotErr` is not declared with `error(...)`; only `error(...)` types can be used in `throws(...)`
+
+[throws_on_notification]
+schema.pds: lowering custom definitions: in `service(S)`: `notification a`: notifications cannot declare `throws(...)`
+
+[uncancellable_stream]
+schema.pds: lowering custom definitions: in `service(S)`: `request a`: streaming response requests are always cancellable
+
+[iterator_in_error]
+generating `service` definitions: error Bad cannot contain `iterator`
+
+[duplicate_error_variant]
+generating `service` definitions: service S: errors a::Fail and b::Fail share variant name `Fail`; disambiguate with `as`
+
+[interface_in_error]
+generating `interface` definitions: error Bad cannot contain a capability (`interface`)

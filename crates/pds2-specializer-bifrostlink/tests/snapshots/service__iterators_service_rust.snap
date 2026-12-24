@@ -1,0 +1,200 @@
+---
+source: crates/pds2-specializer-bifrostlink/tests/service.rs
+expression: "out[&PathBuf::from(\"stream/mod.rs\")]"
+---
+pub mod chat;
+pub mod download;
+pub mod upload;
+
+pub const SERVICE_NAME: &str = "Stream";
+pub const SERVICE_ID: u32 = 0x4659f9fc;
+
+pub type Error = super::Error;
+
+pub mod method {
+	pub const DOWNLOAD: u32 = 1;
+	pub const UPLOAD: u32 = 2;
+	pub const CHAT: u32 = 3;
+}
+
+pub trait Server<C: ::bifrostlink::Config>: Send + Sync + 'static {
+	fn download(
+		&self,
+		from: C::Address,
+		id: super::U8,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<::bifrostlink::Stream<self::download::Response, self::download::Error>, self::download::Error>,
+	> + Send;
+	fn upload(
+		&self,
+		from: C::Address,
+		chunks: ::bifrostlink::Stream<super::U8>,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<self::upload::Response, self::upload::Error>,
+	> + Send;
+	fn chat(
+		&self,
+		from: C::Address,
+		incoming: ::bifrostlink::Stream<super::U8>,
+	) -> impl ::core::future::Future<
+		Output = ::core::result::Result<::bifrostlink::Stream<self::chat::Response, self::chat::Error>, self::chat::Error>,
+	> + Send;
+
+	fn register_endpoints(self, rpc: &::bifrostlink::Rpc<C>)
+	where
+		Self: Sized,
+	{
+		let __this = ::std::sync::Arc::new(self);
+		rpc.__register_service(SERVICE_ID, SERVICE_NAME);
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::DOWNLOAD,
+				true,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::download::Request {
+							id: __0,
+						} = __call.decode((|__i| self::download::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						let __response = __this.download(__from, __0).await.map_err(self::download::Error::__into_wire)?;
+						let __response = __response.__with_default_overflow(::bifrostlink::Overflow::Block);
+						let __stream_handle = __response.__into_server_handle(|__v, __output| (|__v, __o| self::download::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__v, __output), self::download::Error::__into_wire);
+						__call.encode_promise(
+							|__output| ::bifrostlink::pds::cap::serialize(&__stream_handle, __output),
+							|__caps| {
+								__caps.push((::std::vec![], __stream_handle.clone()));
+							},
+						)
+					}
+				},
+			);
+		}
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::UPLOAD,
+				false,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::upload::Request {
+							chunks: __0,
+						} = __call.decode((|__i| self::upload::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						let __response = __this.upload(__from, __0).await.map_err(self::upload::Error::__into_wire)?;
+						__call.encode(|__output| {
+							(|__v, __o| self::upload::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__response, __output)
+						})
+					}
+				},
+			);
+		}
+		{
+			let __this = __this.clone();
+			rpc.__register_request(
+				SERVICE_ID,
+				method::CHAT,
+				true,
+				move |__from: C::Address, __call: ::bifrostlink::pds::Call<C>| {
+					let __this = __this.clone();
+					async move {
+						let self::chat::Request {
+							incoming: __0,
+						} = __call.decode((|__i| self::chat::request::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec)))?;
+						let __response = __this.chat(__from, __0).await.map_err(self::chat::Error::__into_wire)?;
+						let __response = __response.__with_default_overflow(::bifrostlink::Overflow::Block);
+						let __stream_handle = __response.__into_server_handle(|__v, __output| (|__v, __o| self::chat::response::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(__v, __output), self::chat::Error::__into_wire);
+						__call.encode_promise(
+							|__output| ::bifrostlink::pds::cap::serialize(&__stream_handle, __output),
+							|__caps| {
+								__caps.push((::std::vec![], __stream_handle.clone()));
+							},
+						)
+					}
+				},
+			);
+		}
+	}
+}
+
+pub struct Client<C: ::bifrostlink::Config> {
+	remote: ::bifrostlink::Remote<C>,
+}
+
+impl<C: ::bifrostlink::Config> ::core::clone::Clone for Client<C> {
+	fn clone(&self) -> Self {
+		Self {
+			remote: self.remote.clone(),
+		}
+	}
+}
+
+impl<C: ::bifrostlink::Config> ::core::convert::From<::bifrostlink::Remote<C>> for Client<C> {
+	fn from(remote: ::bifrostlink::Remote<C>) -> Self {
+		Self { remote }
+	}
+}
+
+impl<C: ::bifrostlink::Config> Client<C> {
+	pub fn new(remote: ::bifrostlink::Remote<C>) -> Self {
+		Self { remote }
+	}
+
+	pub fn with_stream_window(self, window: u32) -> Self {
+		Self {
+			remote: self.remote.with_stream_window(window),
+		}
+	}
+
+	pub fn download(
+		&self,
+		id: super::U8,
+	) -> ::bifrostlink::Stream<self::download::Response, self::download::Error> {
+		let __request = self::download::Request { id };
+		self.remote.__request_stream_cap(
+			SERVICE_ID,
+			method::DOWNLOAD,
+			self.remote.stream_window(),
+			|__output| (|__v, __o| self::download::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output),
+			|__input| (|__i| self::download::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+			self::download::Error::__from_thrown,
+		)
+	}
+
+	pub async fn upload(
+		&self,
+		chunks: ::bifrostlink::Stream<super::U8>,
+	) -> ::core::result::Result<self::upload::Response, self::upload::Error> {
+		let __request = self::upload::Request { chunks };
+		self.remote
+			.__request(
+				SERVICE_ID,
+				method::UPLOAD,
+				|__output| {
+					(|__v, __o| self::upload::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output)
+				},
+				|__input| {
+					(|__i| self::upload::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input)
+				},
+				self::upload::Error::__from_thrown,
+			)
+			.await
+	}
+
+	pub fn chat(
+		&self,
+		incoming: ::bifrostlink::Stream<super::U8>,
+	) -> ::bifrostlink::Stream<self::chat::Response, self::chat::Error> {
+		let __request = self::chat::Request { incoming };
+		self.remote.__request_stream_cap(
+			SERVICE_ID,
+			method::CHAT,
+			self.remote.stream_window(),
+			|__output| (|__v, __o| self::chat::request::serialize_bytes(__v, __o).map_err(::bifrostlink::pds::LinkError::codec))(&__request, __output),
+			|__input| (|__i| self::chat::response::deserialize_bytes(__i).map_err(::bifrostlink::pds::LinkError::codec))(__input),
+			self::chat::Error::__from_thrown,
+		)
+	}
+}
