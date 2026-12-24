@@ -775,9 +775,13 @@ pub mod wire_writer {
 
 #[cfg(test)]
 mod tests {
+	#[cfg(madsim)]
+	use std::sync::atomic::{AtomicBool, Ordering};
 	use std::sync::{Arc, Mutex};
 	use std::time::Duration;
 
+	#[cfg(madsim)]
+	use bytes::Bytes;
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 	use super::{Pipe, PipeStream};
@@ -791,6 +795,8 @@ mod tests {
 	#[cfg(madsim)]
 	use crate::testing::{FailingProvider, MemCarrier};
 	use crate::testing::{MemProvider, TestConfig, linked};
+	#[cfg(madsim)]
+	use crate::{Port, Rtt};
 	use crate::{Rpc, WeakRpc};
 
 	#[cfg(madsim)]
@@ -1047,6 +1053,106 @@ mod tests {
 		sleep(Duration::from_millis(50)).await;
 		link(&a, &b);
 		assert_eq!(round_trip(&mut stream, b"still here").await, b"still here");
+	}
+
+	/// A link that can be made to lose everything without either end noticing.
+	#[cfg(madsim)]
+	fn silent_link() -> (Port, Port, Arc<AtomicBool>) {
+		let lost = Arc::new(AtomicBool::new(false));
+		let (to_b, from_a) = tokio::sync::mpsc::channel::<Bytes>(64);
+		let (to_a, from_b) = tokio::sync::mpsc::channel::<Bytes>(64);
+		let end = |to: tokio::sync::mpsc::Sender<Bytes>,
+		           mut from: tokio::sync::mpsc::Receiver<Bytes>| {
+			let lost = lost.clone();
+			Port::new(move |mut outgoing, incoming| async move {
+				loop {
+					tokio::select! {
+						message = outgoing.recv() => match message {
+							Some(message) if !lost.load(Ordering::SeqCst) => {
+								let _ = to.send(message).await;
+							}
+							Some(_) => {}
+							None => return,
+						},
+						Some(message) = from.recv() => {
+							if incoming.send(message).await.is_err() {
+								return;
+							}
+						}
+					}
+				}
+			})
+		};
+		(end(to_b, from_b), end(to_a, from_a), lost)
+	}
+
+	#[cfg(madsim)]
+	#[tokio::test]
+	async fn data_flows_at_once_after_a_silent_outage() {
+		let a = Rpc::<TestConfig>::new(1);
+		let b = Rpc::<TestConfig>::new(2);
+		let (port_a, port_b, lost) = silent_link();
+		a.add_direct(2, port_a, Rtt(0)).expect("fresh link");
+		b.add_direct(1, port_b, Rtt(0)).expect("fresh link");
+		assert!(a.wait_for_connection_to(2).await.is_ok());
+		serve(&b);
+		let (pipe, accept) = a.remote(2).pipe("silent").await.expect("offered");
+		client(&a, 2).echo(pipe).await.expect("echo");
+		let mut stream = timeout(WAIT, accept.accept())
+			.await
+			.expect("accepted")
+			.expect("stream");
+		let mut before = [0; 6];
+		stream.write_all(b"before").await.expect("written");
+		stream.read_exact(&mut before).await.expect("echoed");
+
+		lost.store(true, Ordering::SeqCst);
+		for second in 0..26u8 {
+			stream.write_all(&[second]).await.expect("written");
+			if second == 20 {
+				b.remove_direct(1);
+			}
+			sleep(Duration::from_secs(1)).await;
+		}
+
+		let (port_a, port_b, _lost) = silent_link();
+		a.replace_direct(2, port_a, Rtt(0));
+		b.replace_direct(1, port_b, Rtt(0));
+		let mut echoed = [0; 26];
+		timeout(Duration::from_secs(1), stream.read_exact(&mut echoed))
+			.await
+			.expect("at once")
+			.expect("read");
+		assert!(echoed.iter().copied().eq(0..26));
+	}
+
+	#[cfg(madsim)]
+	#[tokio::test]
+	async fn a_longer_grace_outlasts_a_longer_outage() {
+		for (grace, survives) in [(60, false), (600, true)] {
+			let (a, b) = linked();
+			a.set_pipe_grace(Duration::from_secs(grace));
+			b.set_pipe_grace(Duration::from_secs(grace));
+			serve(&b);
+			let (pipe, accept) = a.remote(2).pipe("outage").await.expect("offered");
+			client(&a, 2).echo(pipe).await.expect("echo");
+			let mut stream = timeout(WAIT, accept.accept())
+				.await
+				.expect("accepted")
+				.expect("stream");
+			a.remove_direct(2);
+			b.remove_direct(1);
+			sleep(Duration::from_secs(300)).await;
+			link(&a, &b);
+			let mut answer = [0; 4];
+			let answered = async {
+				stream.write_all(b"back").await?;
+				stream.read_exact(&mut answer).await
+			}
+			.await;
+			assert_eq!(answered.is_ok(), survives, "{answered:?}");
+			assert!(!survives || answer == *b"back");
+		}
 	}
 
 	#[cfg(madsim)]

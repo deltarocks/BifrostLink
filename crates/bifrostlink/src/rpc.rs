@@ -4294,6 +4294,12 @@ impl<C: Config> Rpc<C> {
 		self.inner.write().expect("write").cap_grace = grace;
 	}
 
+	/// How long a pipe opened from now on waits for a transport before it fails (defaults to 60
+	/// seconds). Each side of a pipe has its own.
+	pub fn set_pipe_grace(&self, grace: Duration) {
+		self.inner.write().expect("write").session_config.grace = grace;
+	}
+
 	#[doc(hidden)]
 	pub fn __register_resume_cap<F>(&self, interface_id: u32, handler: F)
 	where
