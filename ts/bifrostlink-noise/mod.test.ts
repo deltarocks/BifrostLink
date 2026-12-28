@@ -23,6 +23,44 @@ Deno.test('both sides know each other after two steps', () => {
 	assertEquals(near.open(far.seal(text('back'))), text('back'));
 });
 
+Deno.test('a key is saved and loaded', () => {
+	const key = KeyPair.generate();
+	const loaded = KeyPair.fromSecret(key.secret);
+	assertEquals(loaded.publicKey, key.publicKey);
+	assertEquals(loaded.secret, key.secret);
+	for (const len of [0, 31, 33]) {
+		assertThrows(
+			() => KeyPair.fromSecret(new Uint8Array(len)),
+			Error,
+			'a secret key has 32 bytes',
+		);
+	}
+});
+
+Deno.test('loaded keys link with the saved ones', () => {
+	const clientKey = KeyPair.generate();
+	const agentKey = KeyPair.generate();
+	const loadedClient = KeyPair.fromSecret(clientKey.secret);
+	const loadedAgent = KeyPair.fromSecret(agentKey.secret);
+	for (
+		const [ours, theirs] of [
+			[loadedClient, agentKey],
+			[clientKey, loadedAgent],
+			[loadedClient, loadedAgent],
+		]
+	) {
+		const client = Handshake.initiator(hello, ours, agentKey.publicKey);
+		const agent = Handshake.responder(hello, theirs);
+		agent.read(client.write(text('')));
+		client.read(agent.write(text('')));
+		assertEquals(client.peer, agentKey.publicKey);
+		assertEquals(agent.peer, clientKey.publicKey);
+		const near = client.finish();
+		const far = agent.finish();
+		assertEquals(far.open(near.seal(text('ready'))), text('ready'));
+	}
+});
+
 Deno.test('another hello, key or message is refused', () => {
 	const clientKey = KeyPair.generate();
 	const agentKey = KeyPair.generate();

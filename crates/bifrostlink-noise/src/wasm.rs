@@ -20,9 +20,22 @@ impl KeyPair {
 		Self(crate::KeyPair::generate())
 	}
 
+	#[wasm_bindgen(js_name = fromSecret)]
+	pub fn from_secret(secret: &[u8]) -> Result<KeyPair, JsError> {
+		let secret = secret
+			.try_into()
+			.map_err(|_| JsError::new(&format!("a secret key has {KEY_LEN} bytes")))?;
+		Ok(Self(crate::KeyPair::from_secret(secret)))
+	}
+
 	#[wasm_bindgen(getter, js_name = publicKey)]
 	pub fn public_key(&self) -> Vec<u8> {
 		self.0.public().to_vec()
+	}
+
+	#[wasm_bindgen(getter)]
+	pub fn secret(&self) -> Vec<u8> {
+		self.0.secret().to_vec()
 	}
 }
 

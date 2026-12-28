@@ -4,7 +4,10 @@
 //! [`method`] makes it a way to link. The rest reads or writes no transport, and is compiled to wasm
 //! for TypeScript.
 
+use std::fmt;
+
 use clatter::NqHandshake;
+use clatter::bytearray::SensitiveByteArray;
 use clatter::cipherstate::CipherState;
 use clatter::crypto::cipher::ChaChaPoly;
 use clatter::crypto::dh::X25519;
@@ -51,8 +54,30 @@ impl KeyPair {
 	}
 
 	#[must_use]
+	pub fn from_secret(secret: [u8; KEY_LEN]) -> Self {
+		let secret = SensitiveByteArray::new(secret);
+		Self(clatter::KeyPair {
+			public: X25519::pubkey(&secret),
+			secret,
+		})
+	}
+
+	#[must_use]
 	pub fn public(&self) -> PublicKey {
 		self.0.public
+	}
+
+	#[must_use]
+	pub fn secret(&self) -> [u8; KEY_LEN] {
+		*self.0.secret
+	}
+}
+
+impl fmt::Debug for KeyPair {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("KeyPair")
+			.field("public", &self.0.public)
+			.finish_non_exhaustive()
 	}
 }
 

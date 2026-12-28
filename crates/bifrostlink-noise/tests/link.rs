@@ -16,6 +16,13 @@ impl Keys {
 		}
 	}
 
+	fn loaded(&self) -> Self {
+		Self {
+			client: KeyPair::from_secret(self.client.secret()),
+			agent: KeyPair::from_secret(self.agent.secret()),
+		}
+	}
+
 	fn client(&self) -> Handshake {
 		Handshake::initiator(HELLO, &self.client, self.agent.public())
 	}
@@ -60,6 +67,56 @@ fn both_sides_know_each_other_after_two_steps() {
 	assert_eq!(agent_open.open(&sealed).expect("opened"), b"ready");
 	let sealed = agent_seal.seal(b"ready too").expect("sealed");
 	assert_eq!(client_open.open(&sealed).expect("opened"), b"ready too");
+}
+
+#[test]
+fn a_key_is_saved_and_loaded() {
+	let key = KeyPair::generate();
+	let loaded = KeyPair::from_secret(key.secret());
+	assert_eq!(loaded.public(), key.public());
+	assert_eq!(loaded.secret(), key.secret());
+}
+
+/// <https://www.rfc-editor.org/rfc/rfc7748#section-6.1>
+#[test]
+fn the_public_key_is_derived_as_in_rfc_7748() {
+	let secret = [
+		0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2, 0x66,
+		0x45, 0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5, 0x1d, 0xb9,
+		0x2c, 0x2a,
+	];
+	let public = [
+		0x85, 0x20, 0xf0, 0x09, 0x89, 0x30, 0xa7, 0x54, 0x74, 0x8b, 0x7d, 0xdc, 0xb4, 0x3e, 0xf7,
+		0x5a, 0x0d, 0xbf, 0x3a, 0x0d, 0x26, 0x38, 0x1a, 0xf4, 0xeb, 0xa4, 0xa9, 0x8e, 0xaa, 0x9b,
+		0x4e, 0x6a,
+	];
+	assert_eq!(KeyPair::from_secret(secret).public(), public);
+}
+
+#[test]
+fn debug_shows_only_the_public_key() {
+	let key = KeyPair::from_secret([7; 32]);
+	let expected = format!("KeyPair {{ public: {:?}, .. }}", key.public());
+	assert_eq!(format!("{key:?}"), expected);
+}
+
+#[test]
+fn loaded_keys_link_with_the_saved_ones() {
+	let keys = Keys::new();
+	let loaded = keys.loaded();
+	for (near, far) in [(&loaded, &keys), (&keys, &loaded), (&loaded, &loaded)] {
+		let (mut client, mut agent) = (near.client(), far.agent());
+		let step = client.write(b"").expect("step 1");
+		agent.read(&step).expect("step 1");
+		let step = agent.write(b"").expect("step 2");
+		client.read(&step).expect("step 2");
+		assert_eq!(client.peer(), Some(keys.agent.public()));
+		assert_eq!(agent.peer(), Some(keys.client.public()));
+		let (mut seal, _) = client.finish().expect("finished");
+		let (_, mut open) = agent.finish().expect("finished");
+		let sealed = seal.seal(b"ready").expect("sealed");
+		assert_eq!(open.open(&sealed).expect("opened"), b"ready");
+	}
 }
 
 #[test]

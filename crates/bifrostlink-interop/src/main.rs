@@ -1,16 +1,18 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bifrostlink::hello::{Methods, accept};
+use bifrostlink::hello::{self, Methods, accept, connect};
 use bifrostlink::pds::protobuf::{read_varint, write_varint};
 use bifrostlink::{
 	AddressT, CollectionFrame, CollectionSink, Config, Pipe, PipeStream, Resource, Rpc,
 	RpcError, Rtt, Stream, WeakRpc,
 };
-use bifrostlink_noise::KeyPair;
-use bifrostlink_noise::method::Responder;
+use bifrostlink_noise::method::{Initiator, Responder};
+use bifrostlink_noise::{KeyPair, PublicKey};
 use bifrostlink_ports::stdio::from_stdio;
+use bifrostlink_ports::unix_socket::from_socket;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::UnixStream;
 
 mod pds {
 	pub use bifrostlink::pds::*;
@@ -610,6 +612,41 @@ fn address(arg: Option<String>) -> Address {
 	)
 }
 
+async fn initiate(me: Address, mut args: impl Iterator<Item = String>) -> hello::Link<Address> {
+	let usage = "usage: interop_peer <me> <peer> connect <socket> <secret file> <responder>";
+	let [socket, secret, responder] = std::array::from_fn(|_| args.next().expect(usage));
+	let secret = std::fs::read(secret).expect("a secret key");
+	let key = KeyPair::from_secret(secret.try_into().expect("a secret key has 32 bytes"));
+	let responder: PublicKey = std::array::from_fn(|at| {
+		u8::from_str_radix(&responder[at * 2..][..2], 16).expect("a public key in hex")
+	});
+	let methods = Methods::new().method(Initiator::new(key, responder));
+	let socket = UnixStream::connect(socket).await.expect("a socket");
+	connect(from_socket(socket), &methods, Some(&me))
+		.await
+		.expect("a peer that says hello")
+}
+
+async fn respond(me: Address, peer: Address, known: Option<String>) -> hello::Link<Address> {
+	let methods = match known {
+		None => Methods::new().trusted(),
+		Some(known) => {
+			let key = KeyPair::generate();
+			let mut out = tokio::io::stdout();
+			out.write_all(&key.public()).await.expect("stdout");
+			out.flush().await.expect("stdout");
+			let hex = |key: &[u8]| key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+			Methods::new().method(Responder::new(key, move |key| hex(key) == known))
+		}
+	};
+	let link = accept(from_stdio(), &methods, &me, |_, asked| {
+		asked
+			.filter(|asked| *asked == peer)
+			.ok_or_else(|| "another peer is expected".to_owned())
+	});
+	link.await.expect("a peer that says hello")
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
 	let mut args = std::env::args().skip(1);
@@ -657,23 +694,10 @@ async fn main() {
 			Ok(cap)
 		}
 	});
-	let methods = match args.next() {
-		None => Methods::new().trusted(),
-		Some(known) => {
-			let key = KeyPair::generate();
-			let mut out = tokio::io::stdout();
-			out.write_all(&key.public()).await.expect("stdout");
-			out.flush().await.expect("stdout");
-			let hex = |key: &[u8]| key.iter().map(|b| format!("{b:02x}")).collect::<String>();
-			Methods::new().method(Responder::new(key, move |key| hex(key) == known))
-		}
+	let link = match args.next() {
+		Some(mode) if mode == "connect" => initiate(me, args).await,
+		known => respond(me, peer, known).await,
 	};
-	let link = accept(from_stdio(), &methods, &me, |_, asked| {
-		asked
-			.filter(|asked| *asked == peer)
-			.ok_or_else(|| "another peer is expected".to_owned())
-	});
-	rpc.add_link(link.await.expect("a peer that says hello"), Rtt(0))
-		.expect("first link");
+	rpc.add_link(link, Rtt(0)).expect("first link");
 	std::future::pending::<()>().await;
 }

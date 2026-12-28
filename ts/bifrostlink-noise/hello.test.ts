@@ -51,11 +51,13 @@ const BINARY = new URL(
 	import.meta.url,
 ).pathname;
 
+const hex = (key: Uint8Array) =>
+	[...key].map((b) => b.toString(16).padStart(2, '0')).join('');
+
 Deno.test('an encrypted link to a rust peer', async () => {
 	const key = KeyPair.generate();
-	const hex = [...key.publicKey].map((b) => b.toString(16).padStart(2, '0'));
 	const child = new Deno.Command(BINARY, {
-		args: ['2', '1', hex.join('')],
+		args: ['2', '1', hex(key.publicKey)],
 		stdin: 'piped',
 		stdout: 'piped',
 	}).spawn();
@@ -83,4 +85,42 @@ Deno.test('an encrypted link to a rust peer', async () => {
 	rpc.close();
 	child.kill();
 	await child.status;
+});
+
+Deno.test('an encrypted link from a rust peer over a unix socket', async () => {
+	const client = KeyPair.generate();
+	const agent = KeyPair.fromSecret(KeyPair.generate().secret);
+	const dir = await Deno.makeTempDir();
+	try {
+		const secret = `${dir}/secret`;
+		await Deno.writeFile(secret, client.secret, { mode: 0o600 });
+		const path = `${dir}/socket`;
+		using listener = Deno.listen({ transport: 'unix', path });
+		const child = new Deno.Command(BINARY, {
+			args: ['2', '1', 'connect', path, secret, hex(agent.publicKey)],
+			stdin: 'null',
+			stdout: 'null',
+		}).spawn();
+		const rpc = node(1);
+		try {
+			const methods = [noiseResponder(agent, same(client.publicKey))];
+			const port = lengthPrefixed(await within(listener.accept()));
+			const link = await within(
+				accept(port, { codec, methods, me: 1, admit: asked }),
+			);
+			assertEquals(link.proof.key, client.publicKey);
+			test.Pinger.register_endpoints(new Pinger(), rpc);
+			rpc.addLink(link);
+			const pinger = new test.Pinger.Client(rpc.remote(2));
+			for (const value of [1n, 2n, 1003n]) {
+				assertEquals(await within(pinger.ping({ value })), value + 1n);
+			}
+		} finally {
+			rpc.close();
+			child.kill();
+			await child.status;
+		}
+	} finally {
+		await Deno.remove(dir, { recursive: true });
+	}
 });
