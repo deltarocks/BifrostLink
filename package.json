@@ -11,7 +11,7 @@
 		"build": "pnpm -r run prepack"
 	},
 	"devDependencies": {
-		"@deltarocks/raphus": "^0.1.1"
+		"@deltarocks/raphus": "catalog:"
 	},
 	"dependencies": {
 		"@deltarocks/pds-bits-runtime": "link:../../Projects/deltarocks/pds2/ts/pds-bits-runtime",
