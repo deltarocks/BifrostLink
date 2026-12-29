@@ -70,6 +70,13 @@ fn both_sides_know_each_other_after_two_steps() {
 }
 
 #[test]
+fn every_generated_key_and_first_step_is_another() {
+	let keys = Keys::new();
+	assert_ne!(keys.client.secret(), keys.agent.secret());
+	assert_ne!(keys.client().write(b""), keys.client().write(b""));
+}
+
+#[test]
 fn a_key_is_saved_and_loaded() {
 	let key = KeyPair::generate();
 	let loaded = KeyPair::from_secret(key.secret());

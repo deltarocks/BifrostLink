@@ -1,6 +1,6 @@
 {
 	"name": "@deltarocks/bifrostlink-noise",
-	"version": "0.1.1",
+	"version": "0.1.2",
 	"description": "Noise handshake and encryption for bifrostlink",
 	"repository": {
 		"type": "git",

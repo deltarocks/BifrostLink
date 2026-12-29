@@ -1,4 +1,9 @@
-import { assert, assertEquals, assertThrows } from '@std/assert';
+import {
+	assert,
+	assertEquals,
+	assertNotEquals,
+	assertThrows,
+} from '@std/assert';
 import { Handshake, KeyPair, method } from './mod.ts';
 
 const text = (text: string) => new TextEncoder().encode(text);
@@ -21,6 +26,13 @@ Deno.test('both sides know each other after two steps', () => {
 	const long = new Uint8Array(200_000).map((_, i) => i);
 	assertEquals(far.open(near.seal(long)), long);
 	assertEquals(near.open(far.seal(text('back'))), text('back'));
+});
+
+Deno.test('every generated key and first step is another', () => {
+	const [a, b] = [KeyPair.generate(), KeyPair.generate()];
+	assertNotEquals(a.secret, b.secret);
+	const step = () => Handshake.initiator(hello, a, b.publicKey).write(text(''));
+	assertNotEquals(step(), step());
 });
 
 Deno.test('a key is saved and loaded', () => {

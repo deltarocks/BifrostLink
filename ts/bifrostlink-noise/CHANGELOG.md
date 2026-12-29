@@ -2,6 +2,12 @@
 
 <!-- bureaucrate goes here -->
 
+## [v0.1.2] 2026-12-29
+
+### Other changes
+
+- refactor: Drop getrandom
+
 ## [v0.1.1] 2026-12-29
 
 ### Added features

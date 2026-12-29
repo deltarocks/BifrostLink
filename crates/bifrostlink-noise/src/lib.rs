@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use clatter::NqHandshake;
+use clatter::NqHandshakeCore;
 use clatter::bytearray::SensitiveByteArray;
 use clatter::cipherstate::CipherState;
 use clatter::crypto::cipher::ChaChaPoly;
@@ -15,8 +15,11 @@ use clatter::crypto::hash::Blake2s;
 use clatter::handshakepattern::noise_ik;
 use clatter::traits::{Dh, Handshaker};
 
+use crate::random::SystemRng;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod method;
+mod random;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
@@ -50,7 +53,7 @@ impl KeyPair {
 	/// If the system has no randomness.
 	#[must_use]
 	pub fn generate() -> Self {
-		Self(X25519::genkey().expect("x25519 keys can be made of any bytes"))
+		Self(X25519::genkey_rng(&mut SystemRng).expect("x25519 keys can be made of any bytes"))
 	}
 
 	#[must_use]
@@ -81,7 +84,7 @@ impl fmt::Debug for KeyPair {
 	}
 }
 
-type Noise = NqHandshake<X25519, ChaChaPoly, Blake2s>;
+type Noise = NqHandshakeCore<X25519, ChaChaPoly, Blake2s, SystemRng>;
 
 /// The initiator writes a step and reads one, the responder the other way around.
 ///
