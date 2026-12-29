@@ -19,6 +19,9 @@
 		"@dodoland/wasmbuild": "catalog:",
 		"@std/assert": "catalog:"
 	},
+	"bureaucrate-extra-dirs": [
+		"../../crates/bifrostlink-noise"
+	],
 	"publishConfig": {
 		"access": "public",
 		"directory": "dist",

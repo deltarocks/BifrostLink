@@ -35,6 +35,9 @@
 		"@std/assert": "catalog:",
 		"@std/random": "catalog:"
 	},
+	"bureaucrate-extra-dirs": [
+		"../../crates/bifrostlink/schema"
+	],
 	"publishConfig": {
 		"access": "public",
 		"directory": "dist",
